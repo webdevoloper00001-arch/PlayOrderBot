@@ -69,15 +69,41 @@ class GooglePlayService:
 
     def __init__(
         self,
-        service_account_path: Path,
-        owned_packages: Set[str],
+        service_account_path: Optional[Path] = None,
+        service_account_info: Optional[Dict[str, Any]] = None,
+        owned_packages: Optional[Set[str]] = None,
         allowed_skus: Optional[Set[str]] = None,
         service_client: Optional[Resource] = None,
+        credential_source: Optional[str] = None,
     ) -> None:
-        self.service_account_path = Path(service_account_path)
-        self.owned_packages = {p.strip() for p in owned_packages if p.strip()}
+        self.service_account_path = Path(service_account_path) if service_account_path else None
+        self.service_account_info = service_account_info
+        self.owned_packages = {p.strip() for p in owned_packages if p.strip()} if owned_packages else set()
         self.allowed_skus = {s.strip() for s in allowed_skus if s.strip()} if allowed_skus else set()
         self._client: Optional[Resource] = service_client
+        self._credential_source = credential_source
+
+    @property
+    def credential_source(self) -> str:
+        """Safe diagnostic identifying which credential source is selected."""
+        if self._credential_source:
+            return self._credential_source
+        if self._client is not None:
+            return "injected_client"
+        if self.service_account_info is not None:
+            if bool(
+                self.service_account_info.get("client_email")
+                or self.service_account_info.get("private_key")
+                or self.service_account_info.get("type")
+            ):
+                return "JSON environment variable"
+        if self.service_account_path is not None:
+            try:
+                if self.service_account_path.is_file():
+                    return "file"
+            except OSError:
+                pass
+        return "missing"
 
     def is_owned_package(self, package_name: str) -> bool:
         """Checks if a given package belongs to the verified owned-app allowlist."""
@@ -91,19 +117,48 @@ class GooglePlayService:
             return True  # If no specific SKU list configured, any SKU under owned package is acceptable
         return sku.strip() in self.allowed_skus
 
+    def has_credentials(self) -> bool:
+        """Checks if service account credentials file exists, JSON info provided, or client is already injected."""
+        return self.credential_source != "missing"
+
     def _get_client(self) -> Resource:
         """Instantiates the Google Play API client safely using service account credentials."""
         if self._client is not None:
             return self._client
 
-        if not self.service_account_path.exists():
-            raise FileNotFoundError(
-                f"Google service account key file not found at: {self.service_account_path}"
-            )
+        credentials = None
 
-        credentials = service_account.Credentials.from_service_account_file(
-            str(self.service_account_path), scopes=SCOPES
-        )
+        # 1. Prefer parsed JSON dictionary from environment variable (GOOGLE_SERVICE_ACCOUNT_JSON)
+        if self.service_account_info is not None:
+            try:
+                info_copy = dict(self.service_account_info)
+                if "private_key" in info_copy and isinstance(info_copy["private_key"], str):
+                    info_copy["private_key"] = info_copy["private_key"].replace("\\n", "\n")
+                credentials = service_account.Credentials.from_service_account_info(
+                    info_copy, scopes=SCOPES
+                )
+                logger.info("Initializing Google Play API client from JSON environment variable.")
+            except Exception as exc:
+                logger.error("Configuration Error: Failed to initialize credentials from service account JSON info: %s", type(exc).__name__)
+                raise ValueError("Invalid Google service account JSON credential data.") from exc
+
+        # 2. Fall back to credential file (GOOGLE_SERVICE_ACCOUNT_FILE or local secrets/...)
+        elif self.service_account_path is not None:
+            if not self.service_account_path.exists():
+                raise FileNotFoundError(
+                    f"Google service account key file not found at: {self.service_account_path}"
+                )
+            try:
+                credentials = service_account.Credentials.from_service_account_file(
+                    str(self.service_account_path), scopes=SCOPES
+                )
+                logger.info("Initializing Google Play API client from file at: %s", self.service_account_path.name)
+            except Exception as exc:
+                logger.error("Configuration Error: Failed to read Google service account file: %s", type(exc).__name__)
+                raise ValueError("Invalid Google service account credential file.") from exc
+        else:
+            raise FileNotFoundError("No Google service account credential file or JSON info provided.")
+
         self._client = build(
             "androidpublisher", "v3",
             credentials=credentials,
@@ -150,10 +205,17 @@ class GooglePlayService:
             )
 
         # 4. Invoke Google Play API Client
+        if not self.has_credentials():
+            logger.info("Google Play service account credentials not configured (source: %s). Auto-verification unavailable.", self.credential_source)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+            )
+
         try:
             client = self._get_client()
-        except FileNotFoundError as exc:
-            logger.error("Configuration Error: Service account credentials missing: %s", exc)
+        except (FileNotFoundError, ValueError) as exc:
+            logger.error("Configuration Error: Service account credentials missing or invalid: %s", exc)
             return VerificationResult(
                 status=VerificationStatus.CONFIGURATION_ERROR,
                 message="Google Play service account credentials not configured on server.",
@@ -394,10 +456,18 @@ class GooglePlayService:
                 )
 
         # 2. Initialize Google Play API client
+        if not self.has_credentials():
+            logger.info("Google Play service account credentials not configured (source: %s). Auto-verification unavailable.", self.credential_source)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+                order_id=norm_id,
+            )
+
         try:
             client = self._get_client()
-        except FileNotFoundError as exc:
-            logger.error("Configuration Error: Service account credentials missing: %s", exc)
+        except (FileNotFoundError, ValueError) as exc:
+            logger.error("Configuration Error: Service account credentials missing or invalid: %s", exc)
             return VerificationResult(
                 status=VerificationStatus.CONFIGURATION_ERROR,
                 message="Google Play service account credentials not configured on server.",

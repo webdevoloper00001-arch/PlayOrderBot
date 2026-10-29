@@ -298,6 +298,7 @@ class OrderService:
         can_auto_verify = (
             auto_verify
             and self.google_play_service is not None
+            and self.google_play_service.has_credentials()
         )
 
         if not can_auto_verify:

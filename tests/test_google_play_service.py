@@ -7,7 +7,7 @@ typed error classification, token hashing, and error recovery using mocks.
 from pathlib import Path
 import socket
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from googleapiclient.errors import HttpError
 import httplib2
 
@@ -345,6 +345,73 @@ class TestGooglePlayService(unittest.TestCase):
         res = self.service.verify_order_by_id("GPA.1111-2222-3333-44444")
         self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
         self.assertIn("mismatch", res.message.lower())
+
+    def test_has_credentials_behavior(self):
+        """has_credentials returns True if injected client or real file exists; False if missing."""
+        # 1. With injected client -> True
+        self.assertTrue(self.service.has_credentials())
+
+        # 2. Without injected client and non-existent path -> False
+        service_missing = GooglePlayService(
+            service_account_path=Path("non_existent_key_xyz123.json"),
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+        self.assertFalse(service_missing.has_credentials())
+
+        # 3. With service_account_info dictionary -> True
+        service_info = GooglePlayService(
+            service_account_info={"client_email": "bot@example.iam.gserviceaccount.com", "private_key": "dummy"},
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+        self.assertTrue(service_info.has_credentials())
+
+    def test_service_account_info_invalid_fails_safely_without_leakage(self):
+        """When service_account_info has invalid format, verify fails safely with CONFIGURATION_ERROR."""
+        service_bad_info = GooglePlayService(
+            service_account_info={"client_email": "bot@example.com"},  # missing private_key
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+
+        res_order = service_bad_info.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res_order.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_order.message)
+        self.assertNotIn("private_key", res_order.message.lower())
+
+        res_prod = service_bad_info.verify_product_purchase(
+            package_name="com.imagefiletoolkit.image_file_toolkit",
+            product_id="toolkit_pro_lifetime",
+            purchase_token="tok_test",
+        )
+        self.assertEqual(res_prod.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_prod.message)
+
+    def test_missing_credentials_fails_safely_without_leakage(self):
+        """When credentials file is missing, verify_order_by_id & verify_product_purchase fail safely."""
+        service_missing = GooglePlayService(
+            service_account_path=Path("non_existent_key_xyz123.json"),
+            owned_packages={"com.imagefiletoolkit.image_file_toolkit"},
+            service_client=None,
+        )
+
+        # 1. verify_order_by_id fails safely
+        res_order = service_missing.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res_order.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_order.message)
+        # Ensure non-sensitive message
+        self.assertNotIn("private_key", res_order.message.lower())
+
+        # 2. verify_product_purchase fails safely
+        res_prod = service_missing.verify_product_purchase(
+            package_name="com.imagefiletoolkit.image_file_toolkit",
+            product_id="toolkit_pro_lifetime",
+            purchase_token="tok_test",
+        )
+        self.assertEqual(res_prod.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_prod.message)
+        self.assertNotIn("private_key", res_prod.message.lower())
         self.assertIn("lacks Google Play Console permissions", res.message)
 
     def test_api_timeout_returns_retryable_error(self):
@@ -553,6 +620,130 @@ class TestGooglePlayService(unittest.TestCase):
         res = self.service.verify_order_by_id("GPA.1111-2222-3333-44444")
         self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
         self.assertIn("mismatch", res.message.lower())
+
+    def test_has_credentials_behavior(self):
+        """has_credentials returns True if injected client or real file exists; False if missing."""
+        # 1. With injected client -> True
+        self.assertTrue(self.service.has_credentials())
+
+        # 2. Without injected client and non-existent path -> False
+        service_missing = GooglePlayService(
+            service_account_path=Path("non_existent_key_xyz123.json"),
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+        self.assertFalse(service_missing.has_credentials())
+
+        # 3. With service_account_info dictionary -> True
+        service_info = GooglePlayService(
+            service_account_info={"client_email": "bot@example.iam.gserviceaccount.com", "private_key": "dummy"},
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+        self.assertTrue(service_info.has_credentials())
+
+    def test_service_account_info_invalid_fails_safely_without_leakage(self):
+        """When service_account_info has invalid format, verify fails safely with CONFIGURATION_ERROR."""
+        service_bad_info = GooglePlayService(
+            service_account_info={"client_email": "bot@example.com"},  # missing private_key
+            owned_packages=self.owned_packages,
+            service_client=None,
+        )
+
+        res_order = service_bad_info.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res_order.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_order.message)
+        self.assertNotIn("private_key", res_order.message.lower())
+
+        res_prod = service_bad_info.verify_product_purchase(
+            package_name="com.imagefiletoolkit.image_file_toolkit",
+            product_id="toolkit_pro_lifetime",
+            purchase_token="tok_test",
+        )
+        self.assertEqual(res_prod.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_prod.message)
+
+    def test_missing_credentials_fails_safely_without_leakage(self):
+        """When credentials file is missing, verify_order_by_id & verify_product_purchase fail safely."""
+        service_missing = GooglePlayService(
+            service_account_path=Path("non_existent_key_xyz123.json"),
+            owned_packages={"com.imagefiletoolkit.image_file_toolkit"},
+            service_client=None,
+        )
+
+        # 1. verify_order_by_id fails safely
+        res_order = service_missing.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res_order.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_order.message)
+        # Ensure non-sensitive message
+        self.assertNotIn("private_key", res_order.message.lower())
+
+        # 2. verify_product_purchase fails safely
+        res_prod = service_missing.verify_product_purchase(
+            package_name="com.imagefiletoolkit.image_file_toolkit",
+            product_id="toolkit_pro_lifetime",
+            purchase_token="tok_test",
+        )
+        self.assertEqual(res_prod.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("not configured on server", res_prod.message)
+        self.assertNotIn("private_key", res_prod.message.lower())
+
+    @patch("app.services.google_play_service.build")
+    @patch("app.services.google_play_service.service_account.Credentials.from_service_account_info")
+    def test_google_service_account_json_works_without_file_on_disk(self, mock_from_info, mock_build):
+        """GOOGLE_SERVICE_ACCOUNT_JSON client instantiation succeeds even when service_account_path is non-existent."""
+        mock_creds = MagicMock()
+        mock_from_info.return_value = mock_creds
+        mock_resource = MagicMock()
+        mock_build.return_value = mock_resource
+
+        non_existent_file = Path("secrets/non_existent_fake_key_9999.json")
+        self.assertFalse(non_existent_file.exists())
+
+        raw_info = {
+            "type": "service_account",
+            "client_email": "render_svc@example.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvgIBADANBg\\n-----END PRIVATE KEY-----",
+        }
+
+        service = GooglePlayService(
+            service_account_path=non_existent_file,
+            service_account_info=raw_info,
+            owned_packages=self.owned_packages,
+        )
+
+        self.assertTrue(service.has_credentials())
+        self.assertEqual(service.credential_source, "JSON environment variable")
+
+        client = service._get_client()
+        self.assertEqual(client, mock_resource)
+        mock_from_info.assert_called_once()
+        passed_info = mock_from_info.call_args[0][0]
+        self.assertEqual(passed_info["client_email"], "render_svc@example.iam.gserviceaccount.com")
+        self.assertIn("\n", passed_info["private_key"])
+        self.assertNotIn("\\n", passed_info["private_key"])
+        mock_build.assert_called_once_with("androidpublisher", "v3", credentials=mock_creds, cache_discovery=False)
+
+    @patch("app.services.google_play_service.build")
+    @patch("app.services.google_play_service.service_account.Credentials.from_service_account_file")
+    @patch("app.services.google_play_service.service_account.Credentials.from_service_account_info")
+    def test_google_service_account_json_takes_precedence_over_file(self, mock_from_info, mock_from_file, mock_build):
+        """When both service_account_info and service_account_path are provided, JSON info is preferred."""
+        mock_from_info.return_value = MagicMock()
+        mock_build.return_value = MagicMock()
+
+        dummy_path = Path("secrets/google-service-account.json")
+        info = {"type": "service_account", "client_email": "priority@example.com"}
+
+        service = GooglePlayService(
+            service_account_path=dummy_path,
+            service_account_info=info,
+            owned_packages=self.owned_packages,
+        )
+
+        service._get_client()
+        mock_from_info.assert_called_once()
+        mock_from_file.assert_not_called()
 
 
 if __name__ == "__main__":

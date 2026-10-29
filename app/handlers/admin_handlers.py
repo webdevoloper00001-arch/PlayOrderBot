@@ -38,6 +38,18 @@ def verify_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     return True
 
 
+def get_admin_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    user = update.effective_user
+    if user and "user_service" in context.bot_data:
+        us: UserService = context.bot_data["user_service"]
+        u = us.get_user_by_telegram_id(user.id)
+        if u and u.get("language_selected"):
+            return str(u.get("language") or "en")
+    if context.user_data and "lang" in context.user_data:
+        return str(context.user_data["lang"])
+    return "en"
+
+
 # ==============================================================================
 # Admin Dashboard & Navigation
 # ==============================================================================
@@ -49,7 +61,7 @@ async def admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     query = update.callback_query
-    lang = "bn"  # Admin panel defaults to bn with full toggle support
+    lang = get_admin_lang(update, context)
 
     us: UserService = context.bot_data["user_service"]
     os_: OrderService = context.bot_data["order_service"]
@@ -90,7 +102,7 @@ async def admin_review_orders(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     query = update.callback_query
     await query.answer()
-    lang = "bn"
+    lang = get_admin_lang(update, context)
 
     os_: OrderService = context.bot_data["order_service"]
     orders = os_.get_pending_orders(limit=5)
@@ -152,7 +164,7 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
     status_icon = "✅ Approved" if decision == "APPROVE" else "❌ Rejected"
     await query.edit_message_text(
         f"📋 Order `{order_code}`: **{status_icon}** successfully.",
-        reply_markup=get_admin_back_keyboard("bn"),
+        reply_markup=get_admin_back_keyboard(),
         parse_mode="Markdown",
     )
 
@@ -166,7 +178,7 @@ async def admin_manage_payouts(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     query = update.callback_query
     await query.answer()
-    lang = "bn"
+    lang = get_admin_lang(update, context)
 
     ps: PayoutService = context.bot_data["payout_service"]
     payouts = ps.get_pending_payouts(limit=5)
@@ -230,7 +242,7 @@ async def admin_payout_decision(update: Update, context: ContextTypes.DEFAULT_TY
     status_str = f"✅ Marked as PAID (Ref: `{tx_ref}`)" if decision == "PAID" else "❌ Rejected & Balance Released"
     await query.edit_message_text(
         f"💸 Payout `{payout_code}`: **{status_str}**",
-        reply_markup=get_admin_back_keyboard("bn"),
+        reply_markup=get_admin_back_keyboard(),
         parse_mode="Markdown",
     )
 
@@ -279,7 +291,7 @@ async def admin_user_toggle_action(update: Update, context: ContextTypes.DEFAULT
 
     target_user = us.get_user_by_telegram_id(target_id)
     if not target_user:
-        await query.edit_message_text("User not found.", reply_markup=get_admin_back_keyboard("bn"))
+        await query.edit_message_text("User not found.", reply_markup=get_admin_back_keyboard())
         return
 
     if action == "adm_user_toggle":
@@ -297,7 +309,7 @@ async def admin_user_toggle_action(update: Update, context: ContextTypes.DEFAULT
 
     await query.edit_message_text(
         f"👤 User `{target_id}` status updated to **{new_status}**.",
-        reply_markup=get_admin_back_keyboard("bn"),
+        reply_markup=get_admin_back_keyboard(),
         parse_mode="Markdown",
     )
 
@@ -328,7 +340,7 @@ async def admin_maintenance_toggle(update: Update, context: ContextTypes.DEFAULT
 
     status_str = "ENABLED 🔴" if new_mode == "true" else "DISABLED 🟢"
     msg = f"🚧 Maintenance Mode has been **{status_str}**."
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_system_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -338,7 +350,12 @@ async def admin_system_health(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
 
     config: AppConfig = context.bot_data["config"]
+    gps = context.bot_data.get("google_play_service")
     db_size = config.database_path.stat().st_size if config.database_path.exists() else 0
+    if gps and gps.has_credentials():
+        g_status = f"Connected ({gps.credential_source}) ✅"
+    else:
+        g_status = f"Missing ({gps.credential_source if gps else 'missing'}) ⚠️"
 
     msg = (
         "🩺 **সিস্টেম স্বাস্থ্য ও ডায়াগনস্টিকস (System Health)**\n\n"
@@ -346,13 +363,15 @@ async def admin_system_health(update: Update, context: ContextTypes.DEFAULT_TYPE
         "• Database Size: **{size_kb:.1f} KB**\n"
         "• Journal Mode: WAL (Write-Ahead Logging)\n"
         "• Process Engine: Python `python-telegram-bot` 22.8\n"
-        "• Operating System: Windows Host Environment\n"
-        "• Google Service Account: Preserved & Sandboxed ✅"
+        "• Google Service Account: {g_status}\n"
+        "• Auto-Verify Enabled: {auto_verify}"
     ).format(
         db_path=config.database_path.name,
         size_kb=db_size / 1024.0,
+        g_status=g_status,
+        auto_verify="Yes ✅" if config.google_play_auto_verify else "No ❌",
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_audit_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -375,7 +394,7 @@ async def admin_audit_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         msg = "\n".join(lines)
 
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_export_reports(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -455,7 +474,7 @@ async def admin_rates_rewards(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• এক্সচেঞ্জ রেট মানদণ্ড: 1 USD ≈ **{usd_rate:.1f} BDT**\n\n"
         "ℹ️ এই সেটিংসগুলো নতুন অর্ডারের ক্ষেত্রে স্বয়ংক্রিয়ভাবে প্রযোজ্য হয়।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_commissions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -473,7 +492,7 @@ async def admin_commissions(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         "• বিকাশ/নগদ নেট ক্যাশআউট চার্জ: **0% (সেলার সম্পূর্ণ অর্থ পাবেন)**\n\n"
         "ℹ️ কমিশন পলিসি লেজার লেনদেনে সংরক্ষিত থাকে।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_seller_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -499,7 +518,7 @@ async def admin_seller_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"• অপেক্ষমাণ অর্ডার অনুপাত: **{pending_orders}** টি\n"
         f"• অপেক্ষমাণ উত্তোলন অনুপাত: **{pending_payouts}** টি"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_bot_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -519,7 +538,7 @@ async def admin_bot_settings(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"• ডাটাবেজ স্টোরেজ: `{config.database_path.name}`\n"
         "• নিরাপত্তা পলিসি: Strict Sandbox & No Credential Exposure ✅"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_reports(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -553,7 +572,7 @@ async def admin_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE
         "ব্যবহারকারীদের জন্য নতুন নোটিশ প্রস্তুত করতে এবং সার্বজনীন নোটিফিকেশন পাঠাতে "
         "অ্যাডমিন ব্রডকাস্ট ফিচারটি ব্যবহার করুন।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -567,7 +586,7 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "⚠️ **নিরাপত্তা সতর্কতা:** ব্রডকাস্ট বার্তা প্রেরণের পূর্বে প্রিভিউ এবং স্পষ্ট অনুমোদন প্রয়োজন। "
         "অযাচিত বার্তা প্রেরণে টেলিগ্রামের রেট লিমিট প্রযোজ্য হতে পারে।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_support_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -591,7 +610,7 @@ async def admin_support_tickets(update: Update, context: ContextTypes.DEFAULT_TY
             )
         msg = "\n".join(lines)
 
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
 
 
 async def admin_disputes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -615,4 +634,4 @@ async def admin_disputes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
         msg = "\n".join(lines)
 
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard("bn"), parse_mode="Markdown")
+    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")

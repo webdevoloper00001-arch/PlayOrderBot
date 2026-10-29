@@ -12,6 +12,13 @@ from config import AppConfig, parse_admin_ids, load_config
 class TestConfig(unittest.TestCase):
     """Test suite for configuration loading and validation."""
 
+    def setUp(self):
+        self._orig_env = dict(os.environ)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+
     def test_parse_admin_ids_valid(self):
         raw = "12345, 67890, 99999"
         parsed = parse_admin_ids(raw)
@@ -77,6 +84,26 @@ class TestConfig(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_default_language_defaults_to_english(self):
+        """When DEFAULT_LANGUAGE is omitted or invalid, configuration defaults to 'en'."""
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token_default_lang\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertEqual(cfg.default_language, "en")
+        finally:
+            p.unlink(missing_ok=True)
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token_invalid_lang\nDEFAULT_LANGUAGE=unsupported_lang\n")
+            p2 = Path(tf.name)
+        try:
+            cfg2 = load_config(env_path=p2)
+            self.assertEqual(cfg2.default_language, "en")
+        finally:
+            p2.unlink(missing_ok=True)
+
     def test_port_configuration(self):
         old_port = os.environ.get("PORT")
         try:
@@ -114,6 +141,169 @@ class TestConfig(unittest.TestCase):
                 os.environ["PORT"] = old_port
             elif "PORT" in os.environ:
                 del os.environ["PORT"]
+
+    def test_google_service_account_path_render_absolute(self):
+        """Render secret file path (/etc/secrets/...) must be preserved as absolute path."""
+        render_path = "/etc/secrets/google-service-account.json"
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_FILE={render_path}\n")
+            tf.write("GOOGLE_PLAY_OWNED_PACKAGES=com.example.app\n")
+            tf.write("GOOGLE_PLAY_ALLOWED_SKUS=sku1,sku2\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertEqual(str(cfg.google_service_account_path).replace("\\", "/"), render_path)
+            self.assertEqual(cfg.owned_package_names, {"com.example.app"})
+            self.assertEqual(cfg.allowed_product_skus, {"sku1", "sku2"})
+            self.assertTrue(cfg.google_play_auto_verify)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_google_service_account_path_local_relative(self):
+        """Relative path must resolve relative to project base_dir."""
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write("GOOGLE_SERVICE_ACCOUNT_FILE=custom_secrets/my_key.json\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            expected = (Path(__file__).resolve().parent.parent / "custom_secrets/my_key.json").resolve()
+            self.assertEqual(cfg.google_service_account_path, expected)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_has_google_credentials_property(self):
+        """has_google_credentials must return True when file exists, False otherwise."""
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("{}")
+            existing_file = Path(tf.name)
+
+        try:
+            cfg_exists = AppConfig(bot_token="tok", google_service_account_path=existing_file)
+            self.assertTrue(cfg_exists.has_google_credentials)
+
+            non_existent = Path("non_existent_path_xyz123.json")
+            cfg_missing = AppConfig(bot_token="tok", google_service_account_path=non_existent)
+            self.assertFalse(cfg_missing.has_google_credentials)
+
+            # With JSON info
+            cfg_json = AppConfig(bot_token="tok", google_service_account_info={"client_email": "bot@example.com"})
+            self.assertTrue(cfg_json.has_google_credentials)
+        finally:
+            existing_file.unlink(missing_ok=True)
+
+    def test_google_service_account_json_env_valid(self):
+        """GOOGLE_SERVICE_ACCOUNT_JSON must be parsed into google_service_account_info dict."""
+        json_str = '{"type": "service_account", "client_email": "verifier@playorderbot.iam.gserviceaccount.com"}'
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_JSON={json_str}\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertIsNotNone(cfg.google_service_account_info)
+            self.assertEqual(cfg.google_service_account_info.get("client_email"), "verifier@playorderbot.iam.gserviceaccount.com")
+            self.assertTrue(cfg.has_google_credentials)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_google_service_account_json_env_malformed_falls_back_safely(self):
+        """Malformed JSON in GOOGLE_SERVICE_ACCOUNT_JSON must log error and fall back without crashing."""
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write("GOOGLE_SERVICE_ACCOUNT_JSON={not valid json\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertIsNone(cfg.google_service_account_info)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_google_service_account_json_precedence_over_file(self):
+        """GOOGLE_SERVICE_ACCOUNT_JSON must take precedence over GOOGLE_SERVICE_ACCOUNT_FILE."""
+        json_str = '{"type": "service_account", "client_email": "priority@example.com"}'
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_JSON={json_str}\n")
+            tf.write("GOOGLE_SERVICE_ACCOUNT_FILE=/some/fallback/file.json\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertIsNotNone(cfg.google_service_account_info)
+            self.assertEqual(cfg.google_service_account_info.get("client_email"), "priority@example.com")
+            self.assertEqual(cfg.google_service_account_source, "JSON environment variable")
+            self.assertEqual(cfg.credential_source, "JSON environment variable")
+            self.assertTrue(cfg.has_google_credentials)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_google_service_account_json_works_when_file_does_not_exist(self):
+        """GOOGLE_SERVICE_ACCOUNT_JSON must work and provide valid credentials even when no file exists on disk."""
+        json_str = '{"type": "service_account", "client_email": "render_verifier@example.iam.gserviceaccount.com", "private_key": "-----BEGIN KEY-----\\nMIIE\\n-----END KEY-----"}'
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_JSON={json_str}\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertIsNotNone(cfg.google_service_account_info)
+            self.assertEqual(cfg.google_service_account_info.get("client_email"), "render_verifier@example.iam.gserviceaccount.com")
+            self.assertIn("\n", cfg.google_service_account_info.get("private_key"))
+            self.assertEqual(cfg.google_service_account_source, "JSON environment variable")
+            self.assertEqual(cfg.credential_source, "JSON environment variable")
+            self.assertTrue(cfg.has_google_credentials)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_google_service_account_json_quoted_parsing(self):
+        """GOOGLE_SERVICE_ACCOUNT_JSON with surrounding single or double quotes must parse cleanly."""
+        raw_inner = '{"type": "service_account", "client_email": "quoted@example.com"}'
+        # Single-quoted
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_JSON='{raw_inner}'\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertIsNotNone(cfg.google_service_account_info)
+            self.assertEqual(cfg.google_service_account_info.get("client_email"), "quoted@example.com")
+            self.assertEqual(cfg.credential_source, "JSON environment variable")
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_credential_source_diagnostic_reporting(self):
+        """credential_source must report exact category: JSON env, configured file, local default, or missing."""
+        # 1. Configured file (exists)
+        with tempfile.NamedTemporaryFile("w", delete=False) as key_f:
+            key_f.write("{}")
+            key_path = Path(key_f.name)
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_FILE={key_path.as_posix()}\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertEqual(cfg.google_service_account_source, "configured file")
+            self.assertEqual(cfg.credential_source, "configured file")
+            self.assertTrue(cfg.has_google_credentials)
+        finally:
+            key_path.unlink(missing_ok=True)
+            p.unlink(missing_ok=True)
+
+        # 2. Configured file (missing)
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write("GOOGLE_SERVICE_ACCOUNT_FILE=/tmp/non_existent_key_file_98765.json\n")
+            p = Path(tf.name)
+        try:
+            cfg = load_config(env_path=p)
+            self.assertEqual(cfg.google_service_account_source, "missing")
+            self.assertEqual(cfg.credential_source, "missing")
+            self.assertFalse(cfg.has_google_credentials)
+        finally:
+            p.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

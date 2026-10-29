@@ -90,7 +90,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     )
     if isinstance(update, Update) and update.effective_message:
         try:
-            lang = "bn"
+            lang = "en"
             if context.user_data and "lang" in context.user_data:
                 lang = str(context.user_data["lang"])
             await update.effective_message.reply_text(
@@ -116,9 +116,22 @@ def create_application() -> Application:
     ledger_service = LedgerService(db)
     google_play_service = GooglePlayService(
         service_account_path=app_config.google_service_account_path,
+        service_account_info=app_config.google_service_account_info,
         owned_packages=app_config.owned_package_names,
         allowed_skus=app_config.allowed_product_skus,
+        credential_source=app_config.google_service_account_source,
     )
+    if google_play_service.has_credentials():
+        logger.info(
+            "Google Play service account credentials configured (source: %s).",
+            google_play_service.credential_source,
+        )
+    else:
+        logger.warning(
+            "Google Play service account credentials NOT found (source: %s). "
+            "Auto-verification will safely fallback to manual review until credentials are provided.",
+            google_play_service.credential_source,
+        )
     order_service = OrderService(db, ledger_service, google_play_service=google_play_service)
     payout_service = PayoutService(db, ledger_service)
     settings_service = SettingsService(db)

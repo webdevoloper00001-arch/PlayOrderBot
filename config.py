@@ -7,10 +7,11 @@ Credentials and secrets are strictly protected from accidental logging.
 """
 
 from dataclasses import dataclass, field
+import json
 import logging
 import os
 from pathlib import Path
-from typing import Set
+from typing import Any, Dict, Optional, Set
 from dotenv import load_dotenv
 
 logger = logging.getLogger("PlayOrderBot.Config")
@@ -23,7 +24,9 @@ class AppConfig:
     admin_ids: Set[int] = field(default_factory=set)
     port: int = 8080
     base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent)
-    google_service_account_path: Path = field(default_factory=lambda: Path("secrets/google-service-account.json"))
+    google_service_account_path: Optional[Path] = field(default_factory=lambda: Path("secrets/google-service-account.json"))
+    google_service_account_info: Optional[Dict[str, Any]] = None
+    google_service_account_source: str = "missing"  # "JSON environment variable", "configured file", "local default", "missing"
     owned_package_names: Set[str] = field(default_factory=set)
     allowed_product_skus: Set[str] = field(default_factory=set)
     google_play_auto_verify: bool = True
@@ -33,7 +36,7 @@ class AppConfig:
     default_reward_bdt_paisa: int = 6000  # 60.00 BDT
     min_payout_bdt_paisa: int = 30000     # 300.00 BDT
     default_usd_bdt_rate: float = 60.0    # 1 USD = 60 BDT
-    default_language: str = "bn"          # Default UI language: 'bn' or 'en'
+    default_language: str = "en"          # Default UI language: 'en' or 'bn'
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", self.base_dir / "data")
@@ -43,6 +46,33 @@ class AppConfig:
     def is_admin(self, telegram_id: int) -> bool:
         """Check if a given numeric Telegram ID belongs to an administrator."""
         return telegram_id in self.admin_ids
+
+    @property
+    def credential_source(self) -> str:
+        """Safe diagnostic identifying the selected credential source."""
+        if self.google_service_account_info is not None:
+            if bool(
+                self.google_service_account_info.get("client_email")
+                or self.google_service_account_info.get("private_key")
+                or self.google_service_account_info.get("type")
+            ):
+                return "JSON environment variable"
+        if self.google_service_account_path is not None:
+            try:
+                if self.google_service_account_path.is_file():
+                    return (
+                        self.google_service_account_source
+                        if self.google_service_account_source in ("configured file", "local default")
+                        else "configured file"
+                    )
+            except OSError:
+                pass
+        return "missing"
+
+    @property
+    def has_google_credentials(self) -> bool:
+        """Returns True if Google service-account credentials are provided via JSON info or file on disk."""
+        return self.credential_source != "missing"
 
     def ensure_directories(self) -> None:
         """Create runtime data directories safely if they do not exist."""
@@ -99,9 +129,9 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     except ValueError:
         usd_rate = 60.0
 
-    default_lang = os.getenv("DEFAULT_LANGUAGE", "bn").strip().lower()
+    default_lang = os.getenv("DEFAULT_LANGUAGE", "en").strip().lower()
     if default_lang not in ("bn", "en"):
-        default_lang = "bn"
+        default_lang = "en"
 
     raw_port = os.getenv("PORT", "8080").strip()
     try:
@@ -114,8 +144,90 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         port = 8080
 
     # Google Play Service Account & Package Configuration
-    g_account_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "secrets/google-service-account.json"
-    g_account_path = Path(g_account_file)
+    # Precedence:
+    # 1. GOOGLE_SERVICE_ACCOUNT_JSON (Direct inline JSON environment variable)
+    # 2. GOOGLE_SERVICE_ACCOUNT_FILE / GOOGLE_APPLICATION_CREDENTIALS (Configured file path)
+    # 3. Render Secret File mount auto-detect (/etc/secrets/google-service-account.json)
+    # 4. Local development default (secrets/google-service-account.json)
+
+    base_dir = Path(__file__).resolve().parent
+    raw_g_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    g_account_info: Optional[Dict[str, Any]] = None
+    g_account_path: Optional[Path] = None
+    g_source = "missing"
+
+    if raw_g_json:
+        cleaned_json = raw_g_json
+        if (cleaned_json.startswith("'") and cleaned_json.endswith("'")) or (
+            cleaned_json.startswith('"') and cleaned_json.endswith('"')
+        ):
+            cleaned_json = cleaned_json[1:-1].strip()
+
+        if not cleaned_json.startswith("{") and len(cleaned_json) > 20:
+            try:
+                import base64
+                decoded = base64.b64decode(cleaned_json).decode("utf-8")
+                if decoded.strip().startswith("{"):
+                    cleaned_json = decoded.strip()
+            except Exception:
+                pass
+
+        try:
+            parsed = json.loads(cleaned_json)
+            if isinstance(parsed, str):
+                try:
+                    parsed = json.loads(parsed)
+                except Exception:
+                    pass
+
+            if isinstance(parsed, dict) and ("client_email" in parsed or "private_key" in parsed or "type" in parsed):
+                if "private_key" in parsed and isinstance(parsed["private_key"], str):
+                    parsed["private_key"] = parsed["private_key"].replace("\\n", "\n")
+                g_account_info = parsed
+                g_source = "JSON environment variable"
+                logger.info("Google Play credential source selected: JSON environment variable (GOOGLE_SERVICE_ACCOUNT_JSON).")
+            else:
+                logger.error("Configuration Error: GOOGLE_SERVICE_ACCOUNT_JSON is not a valid service account JSON object.")
+        except json.JSONDecodeError as exc:
+            logger.error("Configuration Error: Failed to parse GOOGLE_SERVICE_ACCOUNT_JSON: %s", exc.msg)
+
+    # Resolve file sources
+    raw_g_file = (
+        os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
+        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+        or ""
+    ).strip()
+    render_default_secret = Path("/etc/secrets/google-service-account.json")
+    local_default_secret = (base_dir / "secrets/google-service-account.json").resolve()
+
+    if raw_g_file:
+        p = Path(raw_g_file)
+        if not p.is_absolute() and not raw_g_file.startswith("/"):
+            resolved_p = (base_dir / p).resolve()
+        else:
+            resolved_p = p
+        g_account_path = resolved_p
+        if g_account_info is None:
+            if resolved_p.is_file():
+                g_source = "configured file"
+                logger.info("Google Play credential source selected: configured file (%s).", resolved_p.name)
+            else:
+                g_source = "missing"
+                logger.warning("Google Play credential source: configured file specified (%s) but file does not exist.", resolved_p.name)
+    elif render_default_secret.is_file():
+        g_account_path = render_default_secret
+        if g_account_info is None:
+            g_source = "configured file"
+            logger.info("Google Play credential source selected: configured file (Render secret file at /etc/secrets/google-service-account.json).")
+    else:
+        g_account_path = local_default_secret
+        if g_account_info is None:
+            if local_default_secret.is_file():
+                g_source = "local default"
+                logger.info("Google Play credential source selected: local default (secrets/google-service-account.json).")
+            else:
+                g_source = "missing"
+                logger.info("Google Play credential source selected: missing (no credentials configured).")
 
     raw_owned = os.getenv("GOOGLE_PLAY_OWNED_PACKAGES", "com.imagefiletoolkit.image_file_toolkit").strip()
     owned_packages = {p.strip() for p in raw_owned.split(",") if p.strip()}
@@ -131,6 +243,8 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         admin_ids=admin_ids,
         port=port,
         google_service_account_path=g_account_path,
+        google_service_account_info=g_account_info,
+        google_service_account_source=g_source,
         owned_package_names=owned_packages,
         allowed_product_skus=allowed_skus,
         google_play_auto_verify=auto_verify,
