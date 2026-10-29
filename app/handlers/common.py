@@ -8,7 +8,7 @@ import logging
 from telegram import Update
 from telegram.ext import ContextTypes
 from config import AppConfig
-from app.localization.messages import get_message
+from app.localization.messages import SUPPORTED_LANGUAGES, get_message
 from app.handlers.keyboards import (
     get_main_menu_keyboard,
     get_language_keyboard,
@@ -95,13 +95,23 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             first_name=user.first_name,
             referrer_id=referrer_id,
         )
+        is_new = profile.get("is_new", False)
+        language_selected = bool(profile.get("language_selected", 0))
         lang = profile.get("language", "bn")
     else:
+        is_new = True
+        language_selected = False
         lang = "bn"
 
     context.user_data["lang"] = lang
-    welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
-    reply_markup = get_main_menu_keyboard(lang)
+
+    # If first time user OR user has not selected a language yet:
+    if is_new or not language_selected:
+        welcome_text = get_message("onboarding_welcome", "en")
+        reply_markup = get_language_keyboard(current_lang=lang, is_onboarding=True)
+    else:
+        welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
+        reply_markup = get_main_menu_keyboard(lang)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -175,7 +185,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("lang:set:"):
         await query.answer()
         new_lang = data.split(":")[-1]
-        if new_lang in ("bn", "en"):
+        if new_lang in SUPPORTED_LANGUAGES:
             context.user_data["lang"] = new_lang
             us: UserService = context.bot_data.get("user_service")
             if us and user:

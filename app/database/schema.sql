@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT,
     first_name TEXT,
     language TEXT DEFAULT 'bn',
+    language_selected INTEGER DEFAULT 0,
     account_status TEXT DEFAULT 'ACTIVE', -- ACTIVE, SUSPENDED, TRUSTED
     default_payment_method TEXT,          -- bKash, Nagad
     default_wallet_number TEXT,

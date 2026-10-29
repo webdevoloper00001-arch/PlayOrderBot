@@ -21,6 +21,7 @@ class AppConfig:
     """Strongly-typed application configuration."""
     bot_token: str
     admin_ids: Set[int] = field(default_factory=set)
+    port: int = 8080
     base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent)
     data_dir: Path = field(init=False)
     database_path: Path = field(init=False)
@@ -98,9 +99,20 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     if default_lang not in ("bn", "en"):
         default_lang = "bn"
 
+    raw_port = os.getenv("PORT", "8080").strip()
+    try:
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            logger.warning("PORT '%s' is out of valid range (1-65535). Falling back to 8080.", raw_port)
+            port = 8080
+    except ValueError:
+        logger.warning("Invalid PORT '%s'. Falling back to 8080.", raw_port)
+        port = 8080
+
     return AppConfig(
         bot_token=bot_token,
         admin_ids=admin_ids,
+        port=port,
         default_reward_bdt_paisa=reward_paisa,
         min_payout_bdt_paisa=min_payout,
         default_usd_bdt_rate=usd_rate,

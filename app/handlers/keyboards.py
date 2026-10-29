@@ -106,20 +106,40 @@ def get_admin_dashboard_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def get_language_keyboard(current_lang: str = "bn") -> InlineKeyboardMarkup:
-    """Builds inline keyboard for language switching."""
-    bn_label = "বাংলা 🇧🇩 (বর্তমান)" if current_lang == "bn" else "বাংলা 🇧🇩"
-    en_label = "English 🇺🇸 (Current)" if current_lang == "en" else "English 🇺🇸"
+LANGUAGE_OPTIONS = [
+    ("bn", "বাংলা 🇧🇩"),
+    ("en", "English 🇺🇸"),
+    ("hi", "हिन्दी 🇮🇳"),
+    ("ar", "العربية 🇸🇦"),
+    ("ur", "اردو 🇵🇰"),
+    ("es", "Español 🇪🇸"),
+    ("fr", "Français 🇫🇷"),
+    ("pt", "Português 🇵🇹"),
+    ("ru", "Русский 🇷🇺"),
+    ("zh", "简体中文 🇨🇳"),
+]
 
-    buttons = [
-        [
-            InlineKeyboardButton(bn_label, callback_data="lang:set:bn"),
-            InlineKeyboardButton(en_label, callback_data="lang:set:en"),
-        ],
-        [
+
+def get_language_keyboard(current_lang: str = "bn", is_onboarding: bool = False) -> InlineKeyboardMarkup:
+    """Builds inline keyboard for language switching supporting 10 languages."""
+    buttons = []
+    for i in range(0, len(LANGUAGE_OPTIONS), 2):
+        row = []
+        code1, label1 = LANGUAGE_OPTIONS[i]
+        tag1 = f"{label1} ✓" if (code1 == current_lang and not is_onboarding) else label1
+        row.append(InlineKeyboardButton(tag1, callback_data=f"lang:set:{code1}"))
+
+        if i + 1 < len(LANGUAGE_OPTIONS):
+            code2, label2 = LANGUAGE_OPTIONS[i + 1]
+            tag2 = f"{label2} ✓" if (code2 == current_lang and not is_onboarding) else label2
+            row.append(InlineKeyboardButton(tag2, callback_data=f"lang:set:{code2}"))
+        buttons.append(row)
+
+    if not is_onboarding:
+        buttons.append([
             InlineKeyboardButton(get_message("btn_main_menu", current_lang), callback_data="menu:main"),
-        ],
-    ]
+        ])
+
     return InlineKeyboardMarkup(buttons)
 
 

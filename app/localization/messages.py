@@ -1,21 +1,34 @@
 """
-Bilingual (Bengali & English) localization strings for PlayOrderBot.
+Multilingual (10 Languages) localization strings for PlayOrderBot.
 
-All user-facing text, keyboard buttons, prompts, and error responses are centralized here.
+Supported languages:
+- bn: Bengali (বাংলা)
+- en: English
+- hi: Hindi (हिन्दी)
+- ar: Arabic (العربية)
+- ur: Urdu (اردو)
+- es: Spanish (Español)
+- fr: French (Français)
+- pt: Portuguese (Português)
+- ru: Russian (Русский)
+- zh: Simplified Chinese (简体中文)
 """
 
 from typing import Any, Dict
 
+SUPPORTED_LANGUAGES = ["bn", "en", "hi", "ar", "ur", "es", "fr", "pt", "ru", "zh"]
+
 MESSAGES: Dict[str, Dict[str, str]] = {
+    # =========================================================================
+    # BENGALI (বাংলা)
+    # =========================================================================
     "bn": {
-        # --- Navigation & Common Buttons ---
         "btn_main_menu": "🏠 প্রধান মেনু",
         "btn_back": "⬅️ পেছনে যান",
         "btn_cancel": "❌ বাতিল করুন",
         "btn_confirm": "✅ নিশ্চিত করুন",
         "btn_refresh": "🔄 রিফ্রেশ",
 
-        # --- 16 Required User Buttons ---
         "btn_submit_order": "📤 অর্ডার জমা দিন",
         "btn_my_orders": "📋 আমার অর্ডার",
         "btn_my_balance": "💰 আমার ব্যালান্স",
@@ -33,13 +46,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_withdrawal_history": "📑 উত্তোলন ইতিহাস",
         "btn_refer_earn": "🎁 রেফার ও ইনকাম",
 
-        # --- Language Switcher ---
-        "btn_lang_bn": "বাংলা 🇧🇩 (বর্তমান)",
-        "btn_lang_en": "English 🇺🇸",
+        "onboarding_welcome": (
+            "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
+            "অনুগ্রহ করে এগিয়ে যেতে আপনার পছন্দের ভাষা নির্বাচন করুন:\n"
+            "Please select your preferred language to continue:"
+        ),
         "select_language": "🌐 অনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:\nPlease select your preferred language:",
         "language_changed": "✅ ভাষা সফলভাবে বাংলায় পরিবর্তন করা হয়েছে।",
 
-        # --- 20 Required Admin Buttons ---
         "btn_admin_dashboard": "📊 ড্যাশবোর্ড",
         "btn_admin_review_orders": "🔎 অর্ডার রিভিউ",
         "btn_admin_manage_users": "👥 ইউজার ব্যবস্থাপনা",
@@ -62,7 +76,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_admin_system_health": "🩺 সিস্টেম স্বাস্থ্য",
         "btn_admin_exit": "🚪 অ্যাডমিন প্যানেল বন্ধ",
 
-        # --- Welcome & Main Menu ---
         "welcome": (
             "স্বাগতম, {name}! 👋\n\n"
             "**PlayOrderBot**-এ আপনাকে স্বাগতম। এখানে আপনি গুগল প্লে অর্ডারের তথ্য পর্যালোচনার জন্য "
@@ -71,7 +84,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "menu_header": "📋 **প্রধান মেনু (Main Menu)**\n\nদয়া করে একটি অপশন নির্বাচন করুন:",
 
-        # --- User Feature Screens ---
         "profile_card": (
             "👤 **আমার প্রোফাইল**\n\n"
             "• নাম: {name}\n"
@@ -143,7 +155,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "• হেল্পডেস্ক সময়: প্রতিদিন সকাল ১০টা থেকে রাত ১০টা পর্যন্ত"
         ),
 
-        # --- Order Submission Conversation ---
         "submit_order_intro": (
             "📤 **নতুন অর্ডার জমা দিন (Step 1/4)**\n\n"
             "দয়া করে টার্গেট অ্যাপ্লিকেশনের নাম অথবা প্যাকেজ নাম লিখুন (যেমন: `com.example.app`):"
@@ -176,7 +187,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "একই অর্ডার বারবার জমা দেওয়া অনুমোদিত নয়।"
         ),
 
-        # --- Withdrawal Conversation ---
         "withdraw_intro": (
             "💸 **টাকা উত্তোলন ফরম**\n\n"
             "• বর্তমান উপলব্ধ ব্যালান্স: **{available_bdt} টাকা**\n"
@@ -203,7 +213,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "withdraw_error_amount": "❌ উত্তোলনের পরিমাণ ন্যূনতম সীমার কম অথবা উপলব্ধ ব্যালান্সের বেশি।",
         "withdraw_error_wallet": "❌ সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর প্রদান করুন।",
 
-        # --- Admin Dashboard & Actions ---
         "admin_dashboard_text": (
             "🛡️ **অ্যাডমিন কন্ট্রোল সেন্টার (Admin Dashboard)**\n\n"
             "• মোট নিবন্ধিত ইউজার: **{total_users}**\n"
@@ -216,21 +225,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "admin_access_denied": "⛔ দুঃখিত, এই প্যানেলটি শুধুমাত্র অনুমোদিত অ্যাডমিনিস্ট্রেটরদের জন্য সংরক্ষিত।",
         "maintenance_notice": "🚧 **সিস্টেম রক্ষণাবেক্ষণ চলছে**\n\nসাময়িক সময়ের জন্য নতুন অর্ডার জমা ও উত্তোলন বন্ধ রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
 
-        # --- Generic / System ---
         "empty_list": "📭 এখানে প্রদর্শনের মতো কোনো তথ্য নেই।",
         "action_cancelled": "❌ আপনার চলমান কাজটি বাতিল করা হয়েছে।",
         "error_generic": "⚠️ একটি অপ্রত্যাশিত ত্রুটি ঘটেছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
     },
 
+    # =========================================================================
+    # ENGLISH
+    # =========================================================================
     "en": {
-        # --- Navigation & Common Buttons ---
         "btn_main_menu": "🏠 Main Menu",
         "btn_back": "⬅️ Back",
         "btn_cancel": "❌ Cancel",
         "btn_confirm": "✅ Confirm",
         "btn_refresh": "🔄 Refresh",
 
-        # --- 16 Required User Buttons ---
         "btn_submit_order": "📤 Submit Order",
         "btn_my_orders": "📋 My Orders",
         "btn_my_balance": "💰 My Balance",
@@ -248,13 +257,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_withdrawal_history": "📑 Withdrawal History",
         "btn_refer_earn": "🎁 Refer & Earn",
 
-        # --- Language Switcher ---
-        "btn_lang_bn": "বাংলা 🇧🇩",
-        "btn_lang_en": "English 🇺🇸 (Current)",
+        "onboarding_welcome": (
+            "👋 **Welcome to PlayOrderBot!**\n\n"
+            "Please select your preferred language to continue:\n"
+            "অনুগ্রহ করে এগিয়ে যেতে আপনার পছন্দের ভাষা নির্বাচন করুন:"
+        ),
         "select_language": "🌐 Please select your preferred language:\nঅনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:",
         "language_changed": "✅ Language has been successfully set to English.",
 
-        # --- 20 Required Admin Buttons ---
         "btn_admin_dashboard": "📊 Dashboard",
         "btn_admin_review_orders": "🔎 Review Orders",
         "btn_admin_manage_users": "👥 Manage Users",
@@ -277,7 +287,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_admin_system_health": "🩺 System Health",
         "btn_admin_exit": "🚪 Exit Admin Panel",
 
-        # --- Welcome & Main Menu ---
         "welcome": (
             "Welcome, {name}! 👋\n\n"
             "Welcome to **PlayOrderBot**. Submit Google Play order information for manual review "
@@ -286,7 +295,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "menu_header": "📋 **Main Menu**\n\nPlease select an option:",
 
-        # --- User Feature Screens ---
         "profile_card": (
             "👤 **My User Profile**\n\n"
             "• Name: {name}\n"
@@ -358,7 +366,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "• Operating Hours: 10:00 AM - 10:00 PM (Daily)"
         ),
 
-        # --- Order Submission Conversation ---
         "submit_order_intro": (
             "📤 **Submit Order for Review (Step 1/4)**\n\n"
             "Please enter the target application name or package ID (e.g., `com.example.app`):"
@@ -391,7 +398,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "Duplicate submissions are strictly prohibited."
         ),
 
-        # --- Withdrawal Conversation ---
         "withdraw_intro": (
             "💸 **Withdrawal Request Form**\n\n"
             "• Available Balance: **{available_bdt} BDT**\n"
@@ -418,7 +424,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "withdraw_error_amount": "❌ The withdrawal amount is below the minimum threshold or exceeds your available balance.",
         "withdraw_error_wallet": "❌ Please enter a valid 11-digit Bangladeshi mobile number.",
 
-        # --- Admin Dashboard & Actions ---
         "admin_dashboard_text": (
             "🛡️ **Admin Control Center**\n\n"
             "• Total Registered Users: **{total_users}**\n"
@@ -431,10 +436,525 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "admin_access_denied": "⛔ Access denied. This panel is strictly restricted to authorized administrators.",
         "maintenance_notice": "🚧 **System Maintenance in Progress**\n\nNew order submissions and withdrawal requests are temporarily paused. Please try again shortly.",
 
-        # --- Generic / System ---
         "empty_list": "📭 No records found.",
         "action_cancelled": "❌ The active action has been cancelled.",
         "error_generic": "⚠️ An unexpected error occurred. Please try again shortly.",
+    },
+
+    # =========================================================================
+    # SIMPLIFIED CHINESE (简体中文) - Fully Translated
+    # =========================================================================
+    "zh": {
+        "btn_main_menu": "🏠 主菜单",
+        "btn_back": "⬅️ 返回",
+        "btn_cancel": "❌ 取消",
+        "btn_confirm": "✅ 确认",
+        "btn_refresh": "🔄 刷新",
+
+        "btn_submit_order": "📤 提交订单",
+        "btn_my_orders": "📋 我的订单",
+        "btn_my_balance": "💰 我的余额",
+        "btn_withdraw": "💸 申请提现",
+        "btn_payment_history": "💳 付款历史",
+        "btn_transaction_history": "📜 交易明细",
+        "btn_my_profile": "👤 个人资料",
+        "btn_rewards_rates": "🏷️ 奖励与汇率",
+        "btn_change_language": "🌐 切换语言",
+        "btn_help_faq": "❓ 帮助与问答",
+        "btn_terms_rules": "📜 条款与规则",
+        "btn_contact_support": "📞 联系客服",
+        "btn_payment_method": "📱 收款方式",
+        "btn_notification_settings": "🔔 通知设置",
+        "btn_withdrawal_history": "📑 提现记录",
+        "btn_refer_earn": "🎁 邀请返利",
+
+        "onboarding_welcome": (
+            "👋 **欢迎使用 PlayOrderBot！**\n\n"
+            "请选择您的首选语言以继续：\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 请选择您的首选语言 / Please select your preferred language:",
+        "language_changed": "✅ 语言已成功设置为简体中文。",
+
+        "btn_admin_dashboard": "📊 控制面板",
+        "btn_admin_review_orders": "🔎 审核订单",
+        "btn_admin_manage_users": "👥 用户管理",
+        "btn_admin_manage_payouts": "💸 提现管理",
+        "btn_admin_rates_rewards": "⚙️ 费率与奖励",
+        "btn_admin_reports": "📈 数据报表",
+        "btn_admin_audit_logs": "📜 审计日志",
+        "btn_admin_bot_settings": "🛠️ 系统设置",
+        "btn_admin_pending_queue": "⏳ 待办队列",
+        "btn_admin_block_user": "🚫 封禁/解封",
+        "btn_admin_maintenance_mode": "🚧 维护模式",
+        "btn_admin_announcements": "📢 发布公告",
+        "btn_admin_seller_stats": "📊 卖家统计",
+        "btn_admin_export_reports": "📥 导出报表",
+        "btn_admin_broadcast": "📨 全员广播",
+        "btn_admin_support_tickets": "🎫 客服工单",
+        "btn_admin_disputes": "⚖️ 申诉处理",
+        "btn_admin_verify_user": "🛡️ 认证用户",
+        "btn_admin_commissions": "💰 手续费管理",
+        "btn_admin_system_health": "🩺 系统健康",
+        "btn_admin_exit": "🚪 退出管理后台",
+
+        "welcome": (
+            "欢迎，{name}！👋\n\n"
+            "欢迎使用 **PlayOrderBot**。您可以在此安全提交 Google Play 订单以供人工审核，"
+            "并通过 bKash 或 Nagad 安全提取已批准的奖励。\n\n"
+            "请从下方菜单中选择所需选项："
+        ),
+        "menu_header": "📋 **主菜单 (Main Menu)**\n\n请选择一个选项：",
+
+        "profile_card": (
+            "👤 **个人资料**\n\n"
+            "• 姓名：{name}\n"
+            "• 用户名：@{username}\n"
+            "• Telegram ID：`{telegram_id}`\n"
+            "• 账户状态：**{status}**\n"
+            "• 当前语言：{language}\n"
+            "• 默认钱包：{wallet_info}\n"
+            "• 消息通知：{notifications}\n"
+            "• 成功推荐：{referrals} 人\n"
+            "• 注册时间：{created_at}"
+        ),
+        "balance_card": (
+            "💰 **账户资金余额**\n\n"
+            "• 可用余额：**{available_bdt} BDT**\n"
+            "• 审核中冻结：{reserved_bdt} BDT\n"
+            "• 累计已获奖励：{lifetime_credited_bdt} BDT\n"
+            "• 累计已提取金额：{lifetime_paid_bdt} BDT\n\n"
+            "ℹ️ *最低提现门槛：* {min_payout_bdt} BDT"
+        ),
+        "rewards_rates_card": (
+            "🏷️ **奖励与汇率政策**\n\n"
+            "• 每笔审核通过订单奖励：**{reward_bdt} BDT**\n"
+            "• 最低提现金额：**{min_payout_bdt} BDT**\n"
+            "• 参考汇率：1 USD ≈ {usd_rate} BDT\n"
+            "• 手续费率：{commission}%\n\n"
+            "⚠️ *声明：* 奖励仅适用于合法且人工审核通过的订单。提交虚假或重复数据将导致账户永久封禁。"
+        ),
+        "refer_earn_card": (
+            "🎁 **邀请与返利计划 (Refer & Earn)**\n\n"
+            "邀请好友使用 PlayOrderBot，赚取丰厚奖励！\n\n"
+            "🔗 **您的专属邀请链接：**\n`{referral_link}`\n\n"
+            "• 已邀请好友数：**{referrals_count} 人**\n"
+            "• 好友首笔订单审核通过后，返利将自动计入账户。"
+        ),
+        "payment_method_card": (
+            "📱 **收款钱包设置**\n\n"
+            "配置用于提现打款的个人移动钱包：\n\n"
+            "• 当前钱包渠道：**{method}**\n"
+            "• 钱包账号：`{wallet_number}`\n\n"
+            "点击下方按钮进行修改："
+        ),
+        "notification_settings_card": (
+            "🔔 **通知偏好设置**\n\n"
+            "管理您的订单审核状态与打款通知提醒：\n\n"
+            "• 当前状态：**{status}**"
+        ),
+        "help_faq_text": (
+            "❓ **帮助与常见问题 (FAQ)**\n\n"
+            "**1. 如何提交订单？**\n"
+            "在主菜单中点击“提交订单”，输入应用包名、Google Play 订单号及购买说明。\n\n"
+            "**2. 奖励何时到账？**\n"
+            "管理员将在工作时间内人工审核订单，审核通过后奖励立即计入您的余额。\n\n"
+            "**3. 如何提现？**\n"
+            "当可用余额达到最低提现门槛后，点击“申请提现”选择 bKash 或 Nagad 申请打款。"
+        ),
+        "terms_rules_text": (
+            "📜 **服务条款与操作规则**\n\n"
+            "1. **隐私安全：** 切勿透露您的 Google 密码、验证码或银行卡信息。\n"
+            "2. **真实诚信：** 每笔订单仅限提交一次。严禁提交虚假或重复订单号。\n"
+            "3. **核验性质：** 所有订单均由管理员根据政策人工核验；不代表 Google 官方确认。\n"
+            "4. **款项发放：** 提现申请通过后，将在 24 至 72 小时内转账。"
+        ),
+        "support_text": (
+            "📞 **客服支持与咨询**\n\n"
+            "如有任何问题或需要协助，请联系官方客服团队：\n\n"
+            "• Telegram 客服：@PlayOrderSupport\n"
+            "• 工作时间：每日 10:00 - 22:00"
+        ),
+
+        "submit_order_intro": (
+            "📤 **提交订单审核 (第 1/4 步)**\n\n"
+            "请输入目标应用名称或包名（例如：`com.example.app`）："
+        ),
+        "submit_order_prompt_id": (
+            "📝 **Google Play 订单号 (第 2/4 步)**\n\n"
+            "请输入您的 Google Play 订单号（例如：`GPA.1234-5678-9012-34567`）："
+        ),
+        "submit_order_prompt_desc": (
+            "🛍️ **商品说明与购买日期 (第 3/4 步)**\n\n"
+            "请输入商品名称、内购道具说明及大致购买日期："
+        ),
+        "submit_order_prompt_confirm": (
+            "📋 **提交确认 (第 4/4 步)**\n\n"
+            "• 应用包名：`{package}`\n"
+            "• 订单号：`{order_id}`\n"
+            "• 详情：{desc}\n\n"
+            "⚠️ *声明：* 本人保证具备提交此订单信息之合法授权。\n\n"
+            "请点击下方按钮确认提交："
+        ),
+        "order_submitted_success": (
+            "✅ **订单提交成功！**\n\n"
+            "• 追踪编号：`{order_code}`\n"
+            "• 当前状态：⏳ `PENDING_REVIEW`（审核中）\n\n"
+            "管理员审核完成后将向您发送通知。"
+        ),
+        "order_duplicate_error": (
+            "⛔ **检测到重复订单！**\n\n"
+            "订单号 `{order_id}` 已在系统中存在，请勿重复提交。"
+        ),
+
+        "withdraw_intro": (
+            "💸 **提现申请表**\n\n"
+            "• 可用余额：**{available_bdt} BDT**\n"
+            "• 最低提现金额：{min_payout_bdt} BDT\n\n"
+            "请选择您的提现收款渠道："
+        ),
+        "withdraw_prompt_wallet": (
+            "📱 **输入收款账号**\n\n"
+            "请输入您的 {method} 钱包手机号（11位数字，例如：`01712345678`）："
+        ),
+        "withdraw_prompt_amount": (
+            "💵 **提现金额**\n\n"
+            "请输入您要提现的整数金额（例如：`500`）："
+        ),
+        "withdraw_submitted_success": (
+            "✅ **提现申请已受理！**\n\n"
+            "• 提现单号：`{payout_code}`\n"
+            "• 金额：**{amount_bdt} BDT**\n"
+            "• 渠道：{method}（{wallet}）\n"
+            "• 状态：⏳ `REQUESTED`（待打款）\n\n"
+            "该金额已安全冻结。人工转账完成后将向您发送流水号。"
+        ),
+        "withdraw_error_amount": "❌ 提现金额低于最低限制或超过可用余额。",
+        "withdraw_error_wallet": "❌ 请输入有效的 11 位孟加拉手机号码。",
+
+        "admin_dashboard_text": (
+            "🛡️ **管理员控制中心**\n\n"
+            "• 注册用户总数：**{total_users}**\n"
+            "• 待审核订单：**{pending_orders}** 笔\n"
+            "• 待处理提现：**{pending_payouts}** 笔\n"
+            "• 平台累计已发奖励：{total_credited_bdt} BDT\n"
+            "• 平台累计已付现金：{total_paid_bdt} BDT\n"
+            "• 维护模式状态：**{maintenance}**"
+        ),
+        "admin_access_denied": "⛔ 权限不足。此控制面板仅限授权管理员访问。",
+        "maintenance_notice": "🚧 **系统维护中**\n\n系统正在维护升级，新订单提交与提现功能暂时关闭，请稍后再试。",
+
+        "empty_list": "📭 暂无记录。",
+        "action_cancelled": "❌ 当前操作已取消。",
+        "error_generic": "⚠️ 发生意外错误，请稍后重试。",
+    },
+
+    # =========================================================================
+    # RUSSIAN (Русский)
+    # =========================================================================
+    "ru": {
+        "btn_main_menu": "🏠 Главное меню",
+        "btn_back": "⬅️ Назад",
+        "btn_cancel": "❌ Отмена",
+        "btn_confirm": "✅ Подтвердить",
+        "btn_refresh": "🔄 Обновить",
+
+        "btn_submit_order": "📤 Отправить заказ",
+        "btn_my_orders": "📋 Мои заказы",
+        "btn_my_balance": "💰 Мой баланс",
+        "btn_withdraw": "💸 Вывести средства",
+        "btn_payment_history": "💳 История выплат",
+        "btn_transaction_history": "📜 История операций",
+        "btn_my_profile": "👤 Мой профиль",
+        "btn_rewards_rates": "🏷️ Награды и курсы",
+        "btn_change_language": "🌐 Сменить язык",
+        "btn_help_faq": "❓ Помощь и FAQ",
+        "btn_terms_rules": "📜 Правила сервиса",
+        "btn_contact_support": "📞 Поддержка",
+        "btn_payment_method": "📱 Способ оплаты",
+        "btn_notification_settings": "🔔 Уведомления",
+        "btn_withdrawal_history": "📑 Заявки на вывод",
+        "btn_refer_earn": "🎁 Рефералы",
+
+        "onboarding_welcome": (
+            "👋 **Добро пожаловать в PlayOrderBot!**\n\n"
+            "Пожалуйста, выберите предпочитаемый язык:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 Пожалуйста, выберите язык / Please select your preferred language:",
+        "language_changed": "✅ Язык успешно изменен на Русский.",
+
+        "welcome": (
+            "Добро пожаловать, {name}! 👋\n\n"
+            "Добро пожаловать в **PlayOrderBot**. Отправляйте данные заказов Google Play на ручную проверку "
+            "и безопасно выводите награды через bKash или Nagad.\n\n"
+            "Пожалуйста, выберите действие в меню ниже:"
+        ),
+        "menu_header": "📋 **Главное меню (Main Menu)**\n\nПожалуйста, выберите действие:",
+    },
+
+    # =========================================================================
+    # HINDI (हिन्दी)
+    # =========================================================================
+    "hi": {
+        "btn_main_menu": "🏠 मुख्य मेनू",
+        "btn_back": "⬅️ पीछे जाएं",
+        "btn_cancel": "❌ रद्द करें",
+        "btn_confirm": "✅ पुष्टि करें",
+        "btn_refresh": "🔄 रीफ्रेश करें",
+
+        "btn_submit_order": "📤 ऑर्डर सबमिट करें",
+        "btn_my_orders": "📋 मेरे ऑर्डर्स",
+        "btn_my_balance": "💰 मेरा बैलेंस",
+        "btn_withdraw": "💸 निकासी करें",
+        "btn_payment_history": "💳 भुगतान इतिहास",
+        "btn_transaction_history": "📜 लेन-देन विवरण",
+        "btn_my_profile": "👤 मेरी प्रोफ़ाइल",
+        "btn_rewards_rates": "🏷️ रिवॉर्ड और दरें",
+        "btn_change_language": "🌐 भाषा बदलें",
+        "btn_help_faq": "❓ सहायता और FAQ",
+        "btn_terms_rules": "📜 नियम और शर्तें",
+        "btn_contact_support": "📞 सहायता संपर्क",
+        "btn_payment_method": "📱 भुगतान विधि",
+        "btn_notification_settings": "🔔 सूचना सेटिंग्स",
+        "btn_withdrawal_history": "📑 निकासी इतिहास",
+        "btn_refer_earn": "🎁 रेफर करें और कमाएं",
+
+        "onboarding_welcome": (
+            "👋 **PlayOrderBot में आपका स्वागत है!**\n\n"
+            "कृपया जारी रखने के लिए अपनी पसंदीदा भाषा चुनें:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 कृपया अपनी भाषा चुनें / Please select your preferred language:",
+        "language_changed": "✅ भाषा सफलतापूर्वक हिन्दी में बदल दी गई है।",
+
+        "welcome": (
+            "स्वागत है, {name}! 👋\n\n"
+            "**PlayOrderBot** में आपका स्वागत है। यहां आप Google Play ऑर्डर की जानकारी सत्यापन के लिए "
+            "सबमिट कर सकते हैं और bKash या Nagad के माध्यम से पुरस्कार निकाल सकते हैं।\n\n"
+            "कृपया नीचे दिए गए मेनू से एक विकल्प चुनें:"
+        ),
+        "menu_header": "📋 **मुख्य मेनू (Main Menu)**\n\nकृपया एक विकल्प चुनें:",
+    },
+
+    # =========================================================================
+    # ARABIC (العربية)
+    # =========================================================================
+    "ar": {
+        "btn_main_menu": "🏠 القائمة الرئيسية",
+        "btn_back": "⬅️ رجوع",
+        "btn_cancel": "❌ إلغاء",
+        "btn_confirm": "✅ تأكيد",
+        "btn_refresh": "🔄 تحديث",
+
+        "btn_submit_order": "📤 إرسال طلب",
+        "btn_my_orders": "📋 طلباتي",
+        "btn_my_balance": "💰 رصيدي",
+        "btn_withdraw": "💸 سحب الأرباح",
+        "btn_payment_history": "💳 سجل المدفوعات",
+        "btn_transaction_history": "📜 سجل المعاملات",
+        "btn_my_profile": "👤 ملفي الشخصي",
+        "btn_rewards_rates": "🏷️ المكافآت والأسعار",
+        "btn_change_language": "🌐 تغيير اللغة",
+        "btn_help_faq": "❓ المساعدة والأسئلة",
+        "btn_terms_rules": "📜 الشروط والقواعد",
+        "btn_contact_support": "📞 الدعم الفني",
+        "btn_payment_method": "📱 وسيلة الدفع",
+        "btn_notification_settings": "🔔 إعدادات الإشعارات",
+        "btn_withdrawal_history": "📑 سجل السحوبات",
+        "btn_refer_earn": "🎁 الإحالة والربح",
+
+        "onboarding_welcome": (
+            "👋 **مرحباً بك في PlayOrderBot!**\n\n"
+            "يرجى تحديد لغتك المفضلة للمتابعة:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 يرجى اختيار اللغة / Please select your preferred language:",
+        "language_changed": "✅ تم تغيير اللغة إلى العربية بنجاح.",
+
+        "welcome": (
+            "مرحباً، {name}! 👋\n\n"
+            "أهلاً بك في **PlayOrderBot**. يمكنك تقديم تفاصيل طلبات Google Play للمراجعة اليدوية "
+            "وسحب المكافآت المؤهلة بكل أمان.\n\n"
+            "يرجى اختيار أحد الخيارات من القائمة أدناه:"
+        ),
+        "menu_header": "📋 **القائمة الرئيسية (Main Menu)**\n\nيرجى تحديد اختيارك:",
+    },
+
+    # =========================================================================
+    # URDU (اردو)
+    # =========================================================================
+    "ur": {
+        "btn_main_menu": "🏠 مرکزی مینو",
+        "btn_back": "⬅️ واپس",
+        "btn_cancel": "❌ منسوخ کریں",
+        "btn_confirm": "✅ تصدیق کریں",
+        "btn_refresh": "🔄 ریفریش",
+
+        "btn_submit_order": "📤 آرڈر جمع کریں",
+        "btn_my_orders": "📋 میرے آرڈرز",
+        "btn_my_balance": "💰 میرا بیلنس",
+        "btn_withdraw": "💸 رقم نکالیں",
+        "btn_payment_history": "💳 ادائیگی کی تاریخ",
+        "btn_transaction_history": "📜 ٹرانزیکشن ہسٹری",
+        "btn_my_profile": "👤 میری پروفائل",
+        "btn_rewards_rates": "🏷️ انعامات اور ریٹ",
+        "btn_change_language": "🌐 زبان تبدیل کریں",
+        "btn_help_faq": "❓ مدد اور عمومی سوالات",
+        "btn_terms_rules": "📜 شرائط و قواعد",
+        "btn_contact_support": "📞 سپورٹ",
+        "btn_payment_method": "📱 ادائیگی کا طریقہ",
+        "btn_notification_settings": "🔔 نوٹیفکیشن سیٹنگز",
+        "btn_withdrawal_history": "📑 نکلوانے کی ہسٹری",
+        "btn_refer_earn": "🎁 ریفرل اور کمائیں",
+
+        "onboarding_welcome": (
+            "👋 **PlayOrderBot میں خوش آمدید!**\n\n"
+            "براہ کرم جاری رکھنے کے لیے اپنی پسندیدہ زبان منتخب کریں:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 براہ کرم زبان منتخب کریں / Please select your preferred language:",
+        "language_changed": "✅ زبان کامیابی کے ساتھ اردو میں تبدیل کر دی گئی ہے۔",
+
+        "welcome": (
+            "خوش آمدید، {name}! 👋\n\n"
+            "**PlayOrderBot** میں خوش آمدید۔ آپ جائزے کے لیے گوگل پلے آرڈر کی معلومات جمع کروا سکتے ہیں "
+            "اور اپنے انعامات بآسانی نکال سکتے ہیں۔\n\n"
+            "براہ کرم نیچے دیے گئے مینو سے مطلوبہ آپشن منتخب کریں:"
+        ),
+        "menu_header": "📋 **مرکزی مینو (Main Menu)**\n\nبراہ کرم ایک آپشن منتخب کریں:",
+    },
+
+    # =========================================================================
+    # SPANISH (Español)
+    # =========================================================================
+    "es": {
+        "btn_main_menu": "🏠 Menú Principal",
+        "btn_back": "⬅️ Volver",
+        "btn_cancel": "❌ Cancelar",
+        "btn_confirm": "✅ Confirmar",
+        "btn_refresh": "🔄 Actualizar",
+
+        "btn_submit_order": "📤 Enviar Pedido",
+        "btn_my_orders": "📋 Mis Pedidos",
+        "btn_my_balance": "💰 Mi Saldo",
+        "btn_withdraw": "💸 Retirar Fondos",
+        "btn_payment_history": "💳 Historial de Pagos",
+        "btn_transaction_history": "📜 Historial de Transacciones",
+        "btn_my_profile": "👤 Mi Perfil",
+        "btn_rewards_rates": "🏷️ Recompensas y Tarifas",
+        "btn_change_language": "🌐 Cambiar Idioma",
+        "btn_help_faq": "❓ Ayuda y FAQ",
+        "btn_terms_rules": "📜 Términos y Reglas",
+        "btn_contact_support": "📞 Soporte Técnico",
+        "btn_payment_method": "📱 Método de Pago",
+        "btn_notification_settings": "🔔 Notificaciones",
+        "btn_withdrawal_history": "📑 Historial de Retiros",
+        "btn_refer_earn": "🎁 Recomendar y Ganar",
+
+        "onboarding_welcome": (
+            "👋 **¡Bienvenido a PlayOrderBot!**\n\n"
+            "Por favor seleccione su idioma preferido para continuar:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 Por favor seleccione su idioma / Please select your preferred language:",
+        "language_changed": "✅ El idioma se ha cambiado correctamente a Español.",
+
+        "welcome": (
+            "¡Bienvenido, {name}! 👋\n\n"
+            "Bienvenido a **PlayOrderBot**. Envíe la información de sus pedidos de Google Play para revisión manual "
+            "y retire sus recompensas de forma segura.\n\n"
+            "Seleccione una opción del menú siguiente:"
+        ),
+        "menu_header": "📋 **Menú Principal (Main Menu)**\n\nPor favor seleccione una opción:",
+    },
+
+    # =========================================================================
+    # FRENCH (Français)
+    # =========================================================================
+    "fr": {
+        "btn_main_menu": "🏠 Menu Principal",
+        "btn_back": "⬅️ Retour",
+        "btn_cancel": "❌ Annuler",
+        "btn_confirm": "✅ Confirmer",
+        "btn_refresh": "🔄 Actualiser",
+
+        "btn_submit_order": "📤 Soumettre Commande",
+        "btn_my_orders": "📋 Mes Commandes",
+        "btn_my_balance": "💰 Mon Solde",
+        "btn_withdraw": "💸 Retirer des Fonds",
+        "btn_payment_history": "💳 Historique des Paiements",
+        "btn_transaction_history": "📜 Historique des Transactions",
+        "btn_my_profile": "👤 Mon Profil",
+        "btn_rewards_rates": "🏷️ Récompenses et Tarifs",
+        "btn_change_language": "🌐 Changer de Langue",
+        "btn_help_faq": "❓ Aide & FAQ",
+        "btn_terms_rules": "📜 Règles et Conditions",
+        "btn_contact_support": "📞 Support Client",
+        "btn_payment_method": "📱 Mode de Paiement",
+        "btn_notification_settings": "🔔 Notifications",
+        "btn_withdrawal_history": "📑 Historique des Retraits",
+        "btn_refer_earn": "🎁 Parrainer et Gagner",
+
+        "onboarding_welcome": (
+            "👋 **Bienvenue sur PlayOrderBot !**\n\n"
+            "Veuillez choisir votre langue préférée pour continuer :\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 Veuillez choisir votre langue / Please select your preferred language:",
+        "language_changed": "✅ La langue a été changée avec succès en Français.",
+
+        "welcome": (
+            "Bienvenue, {name} ! 👋\n\n"
+            "Bienvenue sur **PlayOrderBot**. Soumettez les détails de vos commandes Google Play pour vérification manuelle "
+            "et retirez vos récompenses en toute sécurité.\n\n"
+            "Veuillez sélectionner une option dans le menu ci-dessous :"
+        ),
+        "menu_header": "📋 **Menu Principal (Main Menu)**\n\nVeuillez sélectionner une option :",
+    },
+
+    # =========================================================================
+    # PORTUGUESE (Português)
+    # =========================================================================
+    "pt": {
+        "btn_main_menu": "🏠 Menu Principal",
+        "btn_back": "⬅️ Voltar",
+        "btn_cancel": "❌ Cancelar",
+        "btn_confirm": "✅ Confirmar",
+        "btn_refresh": "🔄 Atualizar",
+
+        "btn_submit_order": "📤 Enviar Pedido",
+        "btn_my_orders": "📋 Meus Pedidos",
+        "btn_my_balance": "💰 Meu Saldo",
+        "btn_withdraw": "💸 Sacar Fundos",
+        "btn_payment_history": "💳 Histórico de Pagamentos",
+        "btn_transaction_history": "📜 Histórico de Transações",
+        "btn_my_profile": "👤 Meu Perfil",
+        "btn_rewards_rates": "🏷️ Recompensas e Taxas",
+        "btn_change_language": "🌐 Mudar Idioma",
+        "btn_help_faq": "❓ Ajuda e FAQ",
+        "btn_terms_rules": "📜 Termos e Regras",
+        "btn_contact_support": "📞 Suporte",
+        "btn_payment_method": "📱 Método de Pagamento",
+        "btn_notification_settings": "🔔 Notificações",
+        "btn_withdrawal_history": "📑 Histórico de Saques",
+        "btn_refer_earn": "🎁 Indicar e Ganhar",
+
+        "onboarding_welcome": (
+            "👋 **Bem-vindo ao PlayOrderBot!**\n\n"
+            "Por favor, selecione seu idioma preferido para continuar:\n"
+            "Please select your preferred language to continue:"
+        ),
+        "select_language": "🌐 Por favor selecione seu idioma / Please select your preferred language:",
+        "language_changed": "✅ O idioma foi alterado com sucesso para Português.",
+
+        "welcome": (
+            "Bem-vindo, {name}! 👋\n\n"
+            "Bem-vindo ao **PlayOrderBot**. Envie informações de pedidos do Google Play para revisão manual "
+            "e retire suas recompensas com segurança.\n\n"
+            "Selecione uma opção no menu abaixo:"
+        ),
+        "menu_header": "📋 **Menu Principal (Main Menu)**\n\nPor favor, selecione uma opção:",
     },
 }
 
@@ -442,12 +962,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
 def get_message(key: str, lang: str = "bn", **kwargs: Any) -> str:
     """Retrieve localized message string with safe fallback and interpolation."""
     lang_code = lang if lang in MESSAGES else "bn"
-    lang_dict = MESSAGES.get(lang_code, MESSAGES["bn"])
+    lang_dict = MESSAGES.get(lang_code, MESSAGES.get("bn", {}))
 
     template = lang_dict.get(key)
     if template is None:
-        fallback_lang = "en" if lang_code == "bn" else "bn"
-        template = MESSAGES.get(fallback_lang, {}).get(key, f"[{key}]")
+        # Fallback to English, then Bengali
+        template = MESSAGES.get("en", {}).get(key)
+        if template is None:
+            template = MESSAGES.get("bn", {}).get(key, f"[{key}]")
 
     if kwargs:
         try:

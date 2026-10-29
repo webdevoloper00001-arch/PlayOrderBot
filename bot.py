@@ -39,6 +39,7 @@ from app.handlers.common import (
     admin_handler,
     callback_router,
 )
+from app.health_server import start_health_server, stop_health_server
 from app.handlers.user_handlers import (
     ORDER_PACKAGE,
     ORDER_ID,
@@ -201,8 +202,17 @@ def main() -> None:
     """Main function to launch PlayOrderBot in production or local polling mode."""
     logger.info("Initializing PlayOrderBot production runner...")
     application = create_application()
+    app_config = application.bot_data["config"]
+
+    # Start lightweight HTTP health-check server for container platforms (e.g. Render)
+    health_server = start_health_server(host="0.0.0.0", port=app_config.port)
+
     logger.info("PlayOrderBot successfully initialized. Starting polling loop...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    try:
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        if health_server:
+            stop_health_server(health_server)
 
 
 if __name__ == "__main__":

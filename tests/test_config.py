@@ -68,6 +68,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.default_reward_bdt_paisa, 5000)
             self.assertEqual(cfg.min_payout_bdt_paisa, 25000)
             self.assertEqual(cfg.default_language, "en")
+            self.assertEqual(cfg.port, 8080)
         finally:
             if old_val is not None:
                 os.environ["TELEGRAM_BOT_TOKEN"] = old_val
@@ -75,6 +76,44 @@ class TestConfig(unittest.TestCase):
                 temp_path.unlink()
             except OSError:
                 pass
+
+    def test_port_configuration(self):
+        old_port = os.environ.get("PORT")
+        try:
+            # 1. Custom valid port
+            with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+                tf.write("TELEGRAM_BOT_TOKEN=test_token\nPORT=10000\n")
+                p1 = Path(tf.name)
+            try:
+                cfg = load_config(env_path=p1)
+                self.assertEqual(cfg.port, 10000)
+            finally:
+                p1.unlink(missing_ok=True)
+
+            # 2. Invalid non-numeric port falls back to 8080
+            with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+                tf.write("TELEGRAM_BOT_TOKEN=test_token\nPORT=not_a_number\n")
+                p2 = Path(tf.name)
+            try:
+                cfg = load_config(env_path=p2)
+                self.assertEqual(cfg.port, 8080)
+            finally:
+                p2.unlink(missing_ok=True)
+
+            # 3. Out-of-range port falls back to 8080
+            with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+                tf.write("TELEGRAM_BOT_TOKEN=test_token\nPORT=999999\n")
+                p3 = Path(tf.name)
+            try:
+                cfg = load_config(env_path=p3)
+                self.assertEqual(cfg.port, 8080)
+            finally:
+                p3.unlink(missing_ok=True)
+        finally:
+            if old_port is not None:
+                os.environ["PORT"] = old_port
+            elif "PORT" in os.environ:
+                del os.environ["PORT"]
 
 
 if __name__ == "__main__":

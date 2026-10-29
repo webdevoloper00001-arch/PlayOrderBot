@@ -22,6 +22,9 @@ COPY . .
 # Create volume mount for persistent SQLite database and evidence
 VOLUME ["/app/data"]
 
+# Expose ports for health-check HTTP server (Render Web Service / Container Orchestrators)
+EXPOSE 8080 10000
+
 # Run the Telegram bot
 CMD ["python", "bot.py"]
 

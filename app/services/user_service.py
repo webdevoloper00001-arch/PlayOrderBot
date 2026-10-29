@@ -39,21 +39,25 @@ class UserService:
                     """,
                     (username, first_name, telegram_id),
                 )
-                return dict(row)
+                res = dict(row)
+                res["is_new"] = False
+                return res
 
             # Prevent self-referral
             valid_ref = referrer_id if (referrer_id and referrer_id != telegram_id) else None
 
             cursor = conn.execute(
                 """
-                INSERT INTO users (telegram_id, username, first_name, referred_by)
-                VALUES (?, ?, ?, ?);
+                INSERT INTO users (telegram_id, username, first_name, referred_by, language_selected)
+                VALUES (?, ?, ?, ?, 0);
                 """,
                 (telegram_id, username, first_name, valid_ref),
             )
             new_id = cursor.lastrowid
             cursor = conn.execute("SELECT * FROM users WHERE id = ?;", (new_id,))
-            return dict(cursor.fetchone())
+            res = dict(cursor.fetchone())
+            res["is_new"] = True
+            return res
 
     def get_user_by_telegram_id(self, telegram_id: int) -> Optional[Dict[str, Any]]:
         with self.db.get_connection() as conn:
@@ -65,12 +69,23 @@ class UserService:
             return dict(row) if row else None
 
     def update_language(self, telegram_id: int, language: str) -> None:
-        valid_lang = "bn" if language not in ("bn", "en") else language
+        supported = ("bn", "en", "hi", "ar", "ur", "es", "fr", "pt", "ru", "zh")
+        valid_lang = "bn" if language not in supported else language
         with self.db.transaction() as conn:
             conn.execute(
-                "UPDATE users SET language = ?, updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?;",
+                """
+                UPDATE users
+                SET language = ?, language_selected = 1, updated_at = CURRENT_TIMESTAMP
+                WHERE telegram_id = ?;
+                """,
                 (valid_lang, telegram_id),
             )
+
+    def has_saved_language(self, telegram_id: int) -> bool:
+        u = self.get_user_by_telegram_id(telegram_id)
+        if not u:
+            return False
+        return bool(u.get("language_selected"))
 
     def update_payment_method(
         self, telegram_id: int, method: str, wallet_number: str

@@ -220,6 +220,34 @@ class TestServices(unittest.TestCase):
         self.settings_service.set("maintenance_mode", "false", "ADMIN")
         self.assertFalse(self.settings_service.is_maintenance_mode())
 
+    def test_language_preferences_and_onboarding_persistence(self):
+        # 1. New user registration: is_new=True, language_selected=0
+        u = self.user_service.get_or_create_user(telegram_id=5001, username="polyglot", first_name="Poly")
+        self.assertTrue(u["is_new"])
+        self.assertEqual(u["language_selected"], 0)
+        self.assertFalse(self.user_service.has_saved_language(5001))
+
+        # 2. Update language to each of the 10 supported languages
+        languages = ["bn", "en", "hi", "ar", "ur", "es", "fr", "pt", "ru", "zh"]
+        for lang in languages:
+            self.user_service.update_language(telegram_id=5001, language=lang)
+            user_rec = self.user_service.get_user_by_telegram_id(5001)
+            self.assertEqual(user_rec["language"], lang)
+            self.assertEqual(user_rec["language_selected"], 1)
+            self.assertTrue(self.user_service.has_saved_language(5001))
+
+        # 3. Invalid language code falls back to 'bn'
+        self.user_service.update_language(telegram_id=5001, language="invalid_xyz")
+        user_rec = self.user_service.get_user_by_telegram_id(5001)
+        self.assertEqual(user_rec["language"], "bn")
+        self.assertEqual(user_rec["language_selected"], 1)
+
+        # 4. Existing user re-login / get_or_create_user: is_new=False, language preserved
+        u_existing = self.user_service.get_or_create_user(telegram_id=5001, username="polyglot", first_name="Poly")
+        self.assertFalse(u_existing["is_new"])
+        self.assertEqual(u_existing["language_selected"], 1)
+        self.assertTrue(self.user_service.has_saved_language(5001))
+
 
 if __name__ == "__main__":
     unittest.main()

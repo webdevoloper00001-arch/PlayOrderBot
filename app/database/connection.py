@@ -60,6 +60,10 @@ class Database:
 
         with self.get_connection() as conn:
             conn.executescript(schema_sql)
+            try:
+                conn.execute("ALTER TABLE users ADD COLUMN language_selected INTEGER DEFAULT 0;")
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
 
         # Seed initial settings if absent
