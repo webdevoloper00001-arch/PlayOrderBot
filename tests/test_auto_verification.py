@@ -243,6 +243,248 @@ class TestAutoVerification(unittest.TestCase):
         bal = self.ledger_service.get_user_balance(self.user_id)
         self.assertEqual(bal["available_paisa"], 6000)
 
+    # =========================================================================
+    # Tests for Order-ID-Only Submission (submit_order_by_id)
+    # =========================================================================
+
+    def test_submit_order_by_id_auto_approval_and_credit(self):
+        """User enters only GPA Order ID -> auto-verified via orders.get & credited."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.8888-1111-2222-33333",
+            "state": "PROCESSED",
+            "purchaseToken": "tok_order_id_flow_1",
+            "purchaseTimeMillis": "1729000000000",
+            "lineItems": [{"productId": "toolkit_pro_lifetime", "productTitle": "Pro"}],
+        }
+        mock_prod_get = self.mock_client.purchases().products().get
+        mock_prod_get.return_value.execute.return_value = {
+            "orderId": "GPA.8888-1111-2222-33333",
+            "purchaseState": 0,
+            "consumptionState": 0,
+            "acknowledgementState": 1,
+        }
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.8888-1111-2222-33333",
+            reward_amount_paisa=6000,
+            auto_verify=True,
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(msg, "VERIFIED")
+        self.assertEqual(order["submission_status"], "APPROVED")
+        self.assertEqual(order["verification_status"], "GOOGLE_API_CONFIRMED")
+        self.assertEqual(order["financial_status"], "CREDITED")
+        self.assertEqual(order["reward_amount_minor"], 6000)
+        self.assertEqual(order["product_id"], "toolkit_pro_lifetime")
+        self.assertEqual(order["application_package"], "com.imagefiletoolkit.image_file_toolkit")
+        self.assertEqual(order["purchase_token_hash"], hash_token("tok_order_id_flow_1"))
+
+        # User ledger balance check
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 6000)
+
+    def test_submit_order_by_id_duplicate_prevention(self):
+        """Submitting the same Order ID twice must be rejected."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1111-0000-1111-00000",
+            "state": "PROCESSED",
+            "purchaseToken": "tok_dup_test_1",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+        self.mock_client.purchases().products().get.return_value.execute.return_value = {
+            "orderId": "GPA.1111-0000-1111-00000",
+            "purchaseState": 0,
+        }
+
+        # First submission
+        ok1, msg1, _ = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.1111-0000-1111-00000",
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(msg1, "VERIFIED")
+
+        # Second submission with same order ID
+        ok2, msg2, order2 = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.1111-0000-1111-00000",
+        )
+        self.assertFalse(ok2)
+        self.assertIn("DUPLICATE_FOUND", msg2)
+        self.assertIsNone(order2)
+
+        # Balance remains 6000 (credited once only)
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 6000)
+
+    def test_submit_order_by_id_token_replay_protection(self):
+        """If orders.get returns a purchase token that was already redeemed, reject submission."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.2222-1111-2222-11111",
+            "state": "PROCESSED",
+            "purchaseToken": "shared_replay_token",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+        self.mock_client.purchases().products().get.return_value.execute.return_value = {
+            "orderId": "GPA.2222-1111-2222-11111",
+            "purchaseState": 0,
+        }
+
+        # User 1 submits order 1 with this token
+        ok1, msg1, _ = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.2222-1111-2222-11111",
+        )
+        self.assertTrue(ok1)
+
+        # User 2 submits a different order ID, but API returns the same token
+        user2 = self.user_service.get_or_create_user(telegram_id=9998, username="replayer")
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.3333-1111-3333-11111",
+            "state": "PROCESSED",
+            "purchaseToken": "shared_replay_token",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+        self.mock_client.purchases().products().get.return_value.execute.return_value = {
+            "orderId": "GPA.3333-1111-3333-11111",
+            "purchaseState": 0,
+        }
+
+        ok2, msg2, order2 = self.order_service.submit_order_by_id(
+            user_id=user2["id"],
+            raw_order_id="GPA.3333-1111-3333-11111",
+        )
+        self.assertFalse(ok2)
+        self.assertIn("DUPLICATE_TOKEN_FOUND", msg2)
+        self.assertIsNone(order2)
+
+        # User 2 balance remains 0
+        bal2 = self.ledger_service.get_user_balance(user2["id"])
+        self.assertEqual(bal2["available_paisa"], 0)
+
+    def test_submit_order_by_id_canceled_order(self):
+        """Canceled order must be saved as REJECTED with 0 credit."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.4444-0000-4444-00000",
+            "state": "CANCELED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.4444-0000-4444-00000",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "REJECTED_BY_API")
+        self.assertEqual(order["submission_status"], "REJECTED")
+        self.assertEqual(order["verification_status"], "GOOGLE_API_FAILED")
+        self.assertEqual(order["financial_status"], "NOT_ELIGIBLE")
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+    def test_submit_order_by_id_pending_order(self):
+        """Pending order must be saved as PENDING_REVIEW with 0 credit."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.5555-0000-5555-00000",
+            "state": "PENDING",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.5555-0000-5555-00000",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "PURCHASE_PENDING")
+        self.assertEqual(order["submission_status"], "PENDING_REVIEW")
+        self.assertEqual(order["verification_status"], "PURCHASE_PENDING")
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+    def test_submit_order_by_id_refunded_order(self):
+        """Refunded order must be saved as REJECTED with 0 credit."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.6666-0000-6666-00000",
+            "state": "REFUNDED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.6666-0000-6666-00000",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "REJECTED_BY_API")
+        self.assertEqual(order["submission_status"], "REJECTED")
+        self.assertEqual(order["verification_status"], "GOOGLE_API_FAILED")
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+    def test_submit_order_by_id_api_timeout_manual_review(self):
+        """API timeout must queue order for manual review without rejecting or crediting."""
+        import socket
+        self.mock_client.orders().get.return_value.execute.side_effect = socket.timeout("Timed out")
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.7777-0000-7777-00000",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "MANUAL_REVIEW_QUEUED")
+        self.assertEqual(order["submission_status"], "PENDING_REVIEW")
+        self.assertEqual(order["verification_status"], "NOT_CHECKED")
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+    def test_submit_order_by_id_permission_denied_manual_review(self):
+        """Play Console financial permission missing must queue for manual review with diagnostic note."""
+        import httplib2
+        from googleapiclient.errors import HttpError
+        mock_resp = httplib2.Response({"status": 403, "reason": "Forbidden"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Permission denied"}}'
+        )
+
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.8888-0000-8888-00000",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "MANUAL_REVIEW_QUEUED")
+        self.assertEqual(order["submission_status"], "PENDING_REVIEW")
+        self.assertIn("Financial permission", order["review_note"])
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+    def test_submit_order_by_id_auto_verify_disabled(self):
+        """When auto_verify is False, order queues for manual review without calling Google Play API."""
+        ok, msg, order = self.order_service.submit_order_by_id(
+            user_id=self.user_id,
+            raw_order_id="GPA.9999-0000-9999-00000",
+            auto_verify=False,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(msg, "MANUAL_REVIEW_QUEUED")
+        self.assertEqual(order["submission_status"], "PENDING_REVIEW")
+        self.assertEqual(order["verification_status"], "NOT_CHECKED")
+        self.mock_client.orders().get.assert_not_called()
+
+        bal = self.ledger_service.get_user_balance(self.user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

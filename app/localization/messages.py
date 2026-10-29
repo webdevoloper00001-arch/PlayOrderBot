@@ -160,8 +160,17 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "দয়া করে টার্গেট অ্যাপ্লিকেশনের নাম অথবা প্যাকেজ নাম লিখুন (যেমন: `com.example.app`):"
         ),
         "submit_order_prompt_id": (
-            "📝 **গুগল প্লে অর্ডার আইডি (Step 2/4)**\n\n"
+            "📝 **গুগল প্লে অর্ডার আইডি প্রদান করুন**\n\n"
             "আপনার গুগল প্লে অর্ডার আইডিটি লিখুন (যেমন: `GPA.1234-5678-9012-34567`):"
+        ),
+        "submit_order_invalid_id": (
+            "❌ **অকার্যকর অর্ডার আইডি ফরম্যাট!**\n\n"
+            "অনুগ্রহ করে সঠিক গুগল প্লে অর্ডার আইডি ফরম্যাটে লিখুন (যেমন: `GPA.1234-5678-9012-34567`):"
+        ),
+        "submit_order_confirm_prompt": (
+            "📋 **অর্ডার জমা দেওয়ার পূর্বরূপ**\n\n"
+            "• অর্ডার আইডি: `{order_id}`\n\n"
+            "স্বয়ংক্রিয়ভাবে গুগল প্লে থেকে যাচাই ও জমা দিতে নিচের **নিশ্চিত করুন** বোতামে চাপুন:"
         ),
         "submit_order_prompt_desc": (
             "🛍️ **প্রোডাক্ট বিবরণ ও আনুমানিক ক্রয়ের তারিখ (Step 3/4)**\n\n"
@@ -403,8 +412,17 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "Please enter the target application name or package ID (e.g., `com.example.app`):"
         ),
         "submit_order_prompt_id": (
-            "📝 **Google Play Order ID (Step 2/4)**\n\n"
-            "Enter your Google Play Order ID (e.g., `GPA.1234-5678-9012-34567`):"
+            "📝 **Enter Google Play Order ID**\n\n"
+            "Please enter your Google Play Order ID (e.g., `GPA.1234-5678-9012-34567`):"
+        ),
+        "submit_order_invalid_id": (
+            "❌ **Invalid Order ID Format!**\n\n"
+            "Please enter a valid Google Play Order ID (e.g., `GPA.1234-5678-9012-34567`):"
+        ),
+        "submit_order_confirm_prompt": (
+            "📋 **Order Submission Summary**\n\n"
+            "• Order ID: `{order_id}`\n\n"
+            "Click **Confirm** below to auto-verify and submit your order:"
         ),
         "submit_order_prompt_desc": (
             "🛍️ **Product Description & Purchase Date (Step 3/4)**\n\n"

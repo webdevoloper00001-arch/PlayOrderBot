@@ -177,6 +177,174 @@ class TestGooglePlayService(unittest.TestCase):
             purchase_token="some_token",
         )
         self.assertEqual(res.status, VerificationStatus.CONFIGURATION_ERROR)
+
+    # =========================================================================
+    # Tests for verify_order_by_id (Google Play orders.get)
+    # =========================================================================
+
+    def test_verify_order_by_id_missing_id(self):
+        res = self.service.verify_order_by_id("")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_success_processed(self):
+        """Authoritative orders.get returning PROCESSED must return VERIFIED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "purchaseToken": "token_abc123",
+            "purchaseTimeMillis": "1729000000000",
+            "lineItems": [{"productId": "toolkit_pro_lifetime", "productTitle": "Pro Lifetime"}],
+        }
+        # Mock cross-check verify_product_purchase
+        mock_prod_get = self.mock_client.purchases().products().get
+        mock_prod_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "purchaseState": 0,
+            "consumptionState": 0,
+            "acknowledgementState": 1,
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.VERIFIED)
+        self.assertEqual(res.order_id, "GPA.1234-5678-9012-34567")
+        self.assertEqual(res.product_id, "toolkit_pro_lifetime")
+        self.assertEqual(res.package_name, "com.imagefiletoolkit.image_file_toolkit")
+        self.assertEqual(res.purchase_token, "token_abc123")
+
+    def test_verify_order_by_id_canceled(self):
+        """orders.get returning CANCELED must return PURCHASE_CANCELED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "CANCELED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.PURCHASE_CANCELED)
+
+    def test_verify_order_by_id_pending(self):
+        """orders.get returning PENDING must return PURCHASE_PENDING."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PENDING",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.PURCHASE_PENDING)
+
+    def test_verify_order_by_id_refunded(self):
+        """orders.get returning REFUNDED or PARTIALLY_REFUNDED must return INVALID_PURCHASE."""
+        for ref_state in ("REFUNDED", "PARTIALLY_REFUNDED", "PENDING_REFUND"):
+            mock_orders_get = self.mock_client.orders().get
+            mock_orders_get.return_value.execute.return_value = {
+                "orderId": "GPA.1234-5678-9012-34567",
+                "state": ref_state,
+                "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+            }
+
+            res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+            self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_refund_details_present(self):
+        """orders.get with refundDetails present must return INVALID_PURCHASE even if state is PROCESSED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "refundDetails": {"refundReason": 1},
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+        self.assertIn("refunded", res.message.lower())
+
+    def test_verify_order_by_id_not_found_404(self):
+        """orders.get returning 404 indicates order ID not found in owned packages -> INVALID_PURCHASE."""
+        mock_resp = httplib2.Response({"status": 404, "reason": "Order not found"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Order not found"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.9999-9999-9999-99999")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_permission_denied_403(self):
+        """orders.get returning 401/403 indicates missing Play Console financial permissions."""
+        mock_resp = httplib2.Response({"status": 403, "reason": "Forbidden"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Permission denied: View financial data required"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("Financial permission", res.message)
+
+    def test_verify_order_by_id_timeout_returns_retryable_error(self):
+        """orders.get timing out must return RETRYABLE_ERROR without falsely rejecting."""
+        self.mock_client.orders().get.return_value.execute.side_effect = socket.timeout("Timed out")
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.RETRYABLE_ERROR)
+
+    def test_verify_order_by_id_http_500_returns_retryable_error(self):
+        """Google HTTP 500/503 on orders.get must return RETRYABLE_ERROR."""
+        mock_resp = httplib2.Response({"status": 500, "reason": "Internal Server Error"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Internal error"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.RETRYABLE_ERROR)
+
+    def test_verify_order_by_id_unauthorized_sku(self):
+        """orders.get returning an SKU not in allowed_skus must return UNSUPPORTED_PRODUCT."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "unauthorized_item_sku"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.UNSUPPORTED_PRODUCT)
+        self.assertIn("not authorized", res.message.lower())
+
+    def test_verify_order_by_id_optional_sku_allowlist(self):
+        """When allowed_skus is empty, any SKU under the owned package qualifies."""
+        service_no_skus = GooglePlayService(
+            service_account_path=self.dummy_key_path,
+            owned_packages=self.owned_packages,
+            allowed_skus=None,  # Optional SKU allowlist
+            service_client=self.mock_client,
+        )
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "any_dynamic_sku"}],
+        }
+
+        res = service_no_skus.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.VERIFIED)
+        self.assertEqual(res.product_id, "any_dynamic_sku")
+
+    def test_verify_order_by_id_order_id_mismatch(self):
+        """If orders.get returns a different orderId than queried, reject with INVALID_PURCHASE."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.9999-8888-7777-66666",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1111-2222-3333-44444")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+        self.assertIn("mismatch", res.message.lower())
         self.assertIn("lacks Google Play Console permissions", res.message)
 
     def test_api_timeout_returns_retryable_error(self):
@@ -217,6 +385,174 @@ class TestGooglePlayService(unittest.TestCase):
             purchase_token="some_token",
         )
         self.assertEqual(res.status, VerificationStatus.CONFIGURATION_ERROR)
+
+    # =========================================================================
+    # Tests for verify_order_by_id (Google Play orders.get)
+    # =========================================================================
+
+    def test_verify_order_by_id_missing_id(self):
+        res = self.service.verify_order_by_id("")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_success_processed(self):
+        """Authoritative orders.get returning PROCESSED must return VERIFIED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "purchaseToken": "token_abc123",
+            "purchaseTimeMillis": "1729000000000",
+            "lineItems": [{"productId": "toolkit_pro_lifetime", "productTitle": "Pro Lifetime"}],
+        }
+        # Mock cross-check verify_product_purchase
+        mock_prod_get = self.mock_client.purchases().products().get
+        mock_prod_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "purchaseState": 0,
+            "consumptionState": 0,
+            "acknowledgementState": 1,
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.VERIFIED)
+        self.assertEqual(res.order_id, "GPA.1234-5678-9012-34567")
+        self.assertEqual(res.product_id, "toolkit_pro_lifetime")
+        self.assertEqual(res.package_name, "com.imagefiletoolkit.image_file_toolkit")
+        self.assertEqual(res.purchase_token, "token_abc123")
+
+    def test_verify_order_by_id_canceled(self):
+        """orders.get returning CANCELED must return PURCHASE_CANCELED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "CANCELED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.PURCHASE_CANCELED)
+
+    def test_verify_order_by_id_pending(self):
+        """orders.get returning PENDING must return PURCHASE_PENDING."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PENDING",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.PURCHASE_PENDING)
+
+    def test_verify_order_by_id_refunded(self):
+        """orders.get returning REFUNDED or PARTIALLY_REFUNDED must return INVALID_PURCHASE."""
+        for ref_state in ("REFUNDED", "PARTIALLY_REFUNDED", "PENDING_REFUND"):
+            mock_orders_get = self.mock_client.orders().get
+            mock_orders_get.return_value.execute.return_value = {
+                "orderId": "GPA.1234-5678-9012-34567",
+                "state": ref_state,
+                "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+            }
+
+            res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+            self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_refund_details_present(self):
+        """orders.get with refundDetails present must return INVALID_PURCHASE even if state is PROCESSED."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "refundDetails": {"refundReason": 1},
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+        self.assertIn("refunded", res.message.lower())
+
+    def test_verify_order_by_id_not_found_404(self):
+        """orders.get returning 404 indicates order ID not found in owned packages -> INVALID_PURCHASE."""
+        mock_resp = httplib2.Response({"status": 404, "reason": "Order not found"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Order not found"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.9999-9999-9999-99999")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+
+    def test_verify_order_by_id_permission_denied_403(self):
+        """orders.get returning 401/403 indicates missing Play Console financial permissions."""
+        mock_resp = httplib2.Response({"status": 403, "reason": "Forbidden"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Permission denied: View financial data required"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.CONFIGURATION_ERROR)
+        self.assertIn("Financial permission", res.message)
+
+    def test_verify_order_by_id_timeout_returns_retryable_error(self):
+        """orders.get timing out must return RETRYABLE_ERROR without falsely rejecting."""
+        self.mock_client.orders().get.return_value.execute.side_effect = socket.timeout("Timed out")
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.RETRYABLE_ERROR)
+
+    def test_verify_order_by_id_http_500_returns_retryable_error(self):
+        """Google HTTP 500/503 on orders.get must return RETRYABLE_ERROR."""
+        mock_resp = httplib2.Response({"status": 500, "reason": "Internal Server Error"})
+        self.mock_client.orders().get.return_value.execute.side_effect = HttpError(
+            resp=mock_resp, content=b'{"error": {"message": "Internal error"}}'
+        )
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.RETRYABLE_ERROR)
+
+    def test_verify_order_by_id_unauthorized_sku(self):
+        """orders.get returning an SKU not in allowed_skus must return UNSUPPORTED_PRODUCT."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "unauthorized_item_sku"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.UNSUPPORTED_PRODUCT)
+        self.assertIn("not authorized", res.message.lower())
+
+    def test_verify_order_by_id_optional_sku_allowlist(self):
+        """When allowed_skus is empty, any SKU under the owned package qualifies."""
+        service_no_skus = GooglePlayService(
+            service_account_path=self.dummy_key_path,
+            owned_packages=self.owned_packages,
+            allowed_skus=None,  # Optional SKU allowlist
+            service_client=self.mock_client,
+        )
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.1234-5678-9012-34567",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "any_dynamic_sku"}],
+        }
+
+        res = service_no_skus.verify_order_by_id("GPA.1234-5678-9012-34567")
+        self.assertEqual(res.status, VerificationStatus.VERIFIED)
+        self.assertEqual(res.product_id, "any_dynamic_sku")
+
+    def test_verify_order_by_id_order_id_mismatch(self):
+        """If orders.get returns a different orderId than queried, reject with INVALID_PURCHASE."""
+        mock_orders_get = self.mock_client.orders().get
+        mock_orders_get.return_value.execute.return_value = {
+            "orderId": "GPA.9999-8888-7777-66666",
+            "state": "PROCESSED",
+            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+        }
+
+        res = self.service.verify_order_by_id("GPA.1111-2222-3333-44444")
+        self.assertEqual(res.status, VerificationStatus.INVALID_PURCHASE)
+        self.assertIn("mismatch", res.message.lower())
 
 
 if __name__ == "__main__":

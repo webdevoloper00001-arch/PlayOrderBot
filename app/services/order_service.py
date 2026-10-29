@@ -15,6 +15,7 @@ from app.services.google_play_service import (
     VerificationResult,
     VerificationStatus,
     hash_token,
+    mask_token,
 )
 
 logger = logging.getLogger("PlayOrderBot.Services.Order")
@@ -261,6 +262,247 @@ class OrderService:
                 )
                 updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
                 return True, "MANUAL_REVIEW_QUEUED", dict(updated_row)
+
+    def submit_order_by_id(
+        self,
+        user_id: int,
+        raw_order_id: str,
+        reward_amount_paisa: int = 6000,
+        auto_verify: bool = True,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Validates and records an order submission using solely the Google Play Order ID.
+        Uses GooglePlayService.verify_order_by_id (orders.get) to look up the order across owned packages.
+        If verified and eligible, atomically approves and credits user ledger.
+        If invalid/canceled/refunded, rejects with 0 credit.
+        If pending, saves as PENDING_REVIEW (PURCHASE_PENDING) with 0 credit.
+        If inconclusive/offline, saves as PENDING_REVIEW (NOT_CHECKED) with 0 credit.
+        Returns: (success: bool, status_tag: str, order_data: dict | None)
+        """
+        normalized_id = self.normalize_order_id(raw_order_id)
+        if not normalized_id:
+            return False, "INVALID_ORDER_ID", None
+
+        # 1. Order ID Duplicate Detection Check
+        dup = self.check_duplicate(normalized_id)
+        if dup:
+            return (
+                False,
+                f"DUPLICATE_FOUND: Order {normalized_id} was already submitted under {dup['order_code']}.",
+                None,
+            )
+
+        order_code = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+
+        # 2. Determine if Auto-Verification is possible
+        can_auto_verify = (
+            auto_verify
+            and self.google_play_service is not None
+        )
+
+        if not can_auto_verify:
+            # Fallback cleanly to manual review queue without attempting API calls
+            with self.db.transaction() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_code, user_id, developer_reference,
+                        order_id_normalized, product_description, purchase_date,
+                        submission_status, verification_status, financial_status,
+                        review_note
+                    ) VALUES (
+                        ?, ?, 'GooglePlay',
+                        ?, 'Order submitted for manual review', CURRENT_TIMESTAMP,
+                        'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
+                        'Auto-verification disabled or service unconfigured'
+                    );
+                    """,
+                    (order_code, user_id, normalized_id),
+                )
+                order_db_id = cursor.lastrowid
+                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.info("Order %s (%s) queued for manual review (auto-verify off).", order_code, normalized_id)
+                return True, "MANUAL_REVIEW_QUEUED", dict(row)
+
+        # 3. Authoritative Google Play Lookup via orders.get
+        logger.info("Invoking Google Play orders.get for orderId=%s (order_code=%s)", normalized_id, order_code)
+        verify_res: VerificationResult = self.google_play_service.verify_order_by_id(normalized_id)
+
+        # 4. Check for Purchase Token replay if API returned a purchase token
+        tok_hash = None
+        if verify_res.purchase_token:
+            tok_hash = hash_token(verify_res.purchase_token)
+            dup_token = self.check_token_duplicate(tok_hash)
+            if dup_token:
+                logger.warning(
+                    "Replay token detected for order %s via token %s. Matched order: %s",
+                    normalized_id, mask_token(verify_res.purchase_token), dup_token["order_code"],
+                )
+                return (
+                    False,
+                    f"DUPLICATE_TOKEN_FOUND: The purchase token for {normalized_id} was already redeemed under order {dup_token['order_code']}.",
+                    None,
+                )
+
+        # 5. Process Verification Outcomes
+        v_data = json.dumps(verify_res.sanitized_details) if verify_res.sanitized_details else None
+
+        if verify_res.status == VerificationStatus.VERIFIED:
+            # Atomically insert, approve, and credit ledger in the same transaction
+            with self.db.transaction() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_code, user_id, application_package, developer_reference,
+                        order_id_normalized, product_id, purchase_token_hash,
+                        product_description, purchase_date,
+                        submission_status, verification_status, financial_status,
+                        reward_amount_minor, reviewed_by, reviewed_at, review_note,
+                        verification_data, verified_at
+                    ) VALUES (
+                        ?, ?, ?, 'GooglePlay',
+                        ?, ?, ?,
+                        ?, CURRENT_TIMESTAMP,
+                        'APPROVED', 'GOOGLE_API_CONFIRMED', 'CREDITED',
+                        ?, 0, CURRENT_TIMESTAMP, 'Auto-verified by Google Play Developer API orders.get',
+                        ?, CURRENT_TIMESTAMP
+                    );
+                    """,
+                    (
+                        order_code,
+                        user_id,
+                        verify_res.package_name,
+                        normalized_id,
+                        verify_res.product_id,
+                        tok_hash,
+                        f"In-App Product: {verify_res.product_id or 'Auto-Detected'}",
+                        reward_amount_paisa,
+                        v_data,
+                    ),
+                )
+                order_db_id = cursor.lastrowid
+
+                # Append credit to immutable ledger with strict idempotency key
+                idempotency_key = f"order_credit_{order_db_id}"
+                self.ledger_service.append_entry(
+                    user_id=user_id,
+                    entry_type="ORDER_CREDIT",
+                    amount_minor=reward_amount_paisa,
+                    created_by="SYSTEM_GOOGLE_PLAY_API",
+                    related_order_id=order_db_id,
+                    reason=f"Auto-verified order {order_code} ({normalized_id})",
+                    idempotency_key=idempotency_key,
+                    conn=conn,
+                )
+                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.info("Order %s (%s) verified and credited with %s paisa.", order_code, normalized_id, reward_amount_paisa)
+                return True, "VERIFIED", dict(row)
+
+        elif verify_res.status in (VerificationStatus.INVALID_PURCHASE, VerificationStatus.PURCHASE_CANCELED):
+            with self.db.transaction() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_code, user_id, application_package, developer_reference,
+                        order_id_normalized, product_id, purchase_token_hash,
+                        product_description, purchase_date,
+                        submission_status, verification_status, financial_status,
+                        review_note, verification_data, verified_at
+                    ) VALUES (
+                        ?, ?, ?, 'GooglePlay',
+                        ?, ?, ?,
+                        ?, CURRENT_TIMESTAMP,
+                        'REJECTED', 'GOOGLE_API_FAILED', 'NOT_ELIGIBLE',
+                        ?, ?, CURRENT_TIMESTAMP
+                    );
+                    """,
+                    (
+                        order_code,
+                        user_id,
+                        verify_res.package_name,
+                        normalized_id,
+                        verify_res.product_id,
+                        tok_hash,
+                        f"Product: {verify_res.product_id or 'Unknown'}",
+                        f"Rejected by Google Play: {verify_res.message}",
+                        v_data,
+                    ),
+                )
+                order_db_id = cursor.lastrowid
+                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.warning("Order %s (%s) rejected by Google Play API: %s", order_code, normalized_id, verify_res.message)
+                return True, "REJECTED_BY_API", dict(row)
+
+        elif verify_res.status == VerificationStatus.PURCHASE_PENDING:
+            with self.db.transaction() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_code, user_id, application_package, developer_reference,
+                        order_id_normalized, product_id, purchase_token_hash,
+                        product_description, purchase_date,
+                        submission_status, verification_status, financial_status,
+                        review_note, verification_data, verified_at
+                    ) VALUES (
+                        ?, ?, ?, 'GooglePlay',
+                        ?, ?, ?,
+                        ?, CURRENT_TIMESTAMP,
+                        'PENDING_REVIEW', 'PURCHASE_PENDING', 'NOT_ELIGIBLE',
+                        ?, ?, CURRENT_TIMESTAMP
+                    );
+                    """,
+                    (
+                        order_code,
+                        user_id,
+                        verify_res.package_name,
+                        normalized_id,
+                        verify_res.product_id,
+                        tok_hash,
+                        f"Product: {verify_res.product_id or 'Unknown'}",
+                        f"Payment pending on Google Play: {verify_res.message}",
+                        v_data,
+                    ),
+                )
+                order_db_id = cursor.lastrowid
+                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.info("Order %s (%s) payment pending on Google Play.", order_code, normalized_id)
+                return True, "PURCHASE_PENDING", dict(row)
+
+        else:
+            # Temporary errors, configuration issues, timeouts, or unowned app: retain in PENDING_REVIEW for manual inspection
+            with self.db.transaction() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_code, user_id, application_package, developer_reference,
+                        order_id_normalized, product_id, purchase_token_hash,
+                        product_description, purchase_date,
+                        submission_status, verification_status, financial_status,
+                        review_note, verification_data, verified_at
+                    ) VALUES (
+                        ?, ?, ?, 'GooglePlay',
+                        ?, ?, ?,
+                        ?, CURRENT_TIMESTAMP,
+                        'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
+                        ?, ?, CURRENT_TIMESTAMP
+                    );
+                    """,
+                    (
+                        order_code,
+                        user_id,
+                        verify_res.package_name,
+                        normalized_id,
+                        verify_res.product_id,
+                        tok_hash,
+                        f"Product: {verify_res.product_id or 'Unknown'}",
+                        f"API auto-verification inconclusive: {verify_res.message}",
+                        v_data,
+                    ),
+                )
+                order_db_id = cursor.lastrowid
+                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.info("Order %s (%s) retained in PENDING_REVIEW: %s", order_code, normalized_id, verify_res.message)
+                return True, "MANUAL_REVIEW_QUEUED", dict(row)
 
     def list_user_orders(
         self, user_id: int, limit: int = 10, offset: int = 0

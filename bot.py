@@ -140,28 +140,14 @@ def create_application() -> Application:
     application.bot_data["audit_service"] = audit_service
     application.bot_data["support_service"] = support_service
 
-    # 1. Order Submission ConversationHandler
+    # 1. Order Submission ConversationHandler (Order-ID-Only Automated Verification)
     order_conv_handler = ConversationHandler(
         entry_points=[
             CallbackQueryHandler(start_order_submission, pattern="^menu:submit_order$"),
         ],
         states={
-            ORDER_PACKAGE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, order_package_received),
-            ],
-            ORDER_SKU: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, order_sku_received),
-                CallbackQueryHandler(order_sku_skipped, pattern="^skip_sku$"),
-            ],
-            ORDER_TOKEN: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, order_token_received),
-                CallbackQueryHandler(order_token_skipped, pattern="^skip_token$"),
-            ],
             ORDER_ID: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, order_id_received),
-            ],
-            ORDER_DESC: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, order_desc_received),
             ],
             ORDER_CONFIRM: [
                 CallbackQueryHandler(order_confirmed, pattern="^confirm_submit_order$"),
