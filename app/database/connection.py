@@ -60,8 +60,22 @@ class Database:
 
         with self.get_connection() as conn:
             conn.executescript(schema_sql)
+            # Safe schema migrations for existing database instances
+            migrations = [
+                "ALTER TABLE users ADD COLUMN language_selected INTEGER DEFAULT 0;",
+                "ALTER TABLE orders ADD COLUMN product_id TEXT;",
+                "ALTER TABLE orders ADD COLUMN purchase_token_hash TEXT;",
+                "ALTER TABLE orders ADD COLUMN verification_data TEXT;",
+                "ALTER TABLE orders ADD COLUMN verified_at TIMESTAMP;",
+            ]
+            for mig in migrations:
+                try:
+                    conn.execute(mig)
+                except sqlite3.OperationalError:
+                    pass
+            # Create partial unique index if it doesn't already exist
             try:
-                conn.execute("ALTER TABLE users ADD COLUMN language_selected INTEGER DEFAULT 0;")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_token_hash ON orders(purchase_token_hash) WHERE purchase_token_hash IS NOT NULL;")
             except sqlite3.OperationalError:
                 pass
             conn.commit()

@@ -28,17 +28,21 @@ CREATE TABLE IF NOT EXISTS orders (
     application_package TEXT,
     developer_reference TEXT,
     order_id_normalized TEXT,
+    product_id TEXT,
+    purchase_token_hash TEXT,
     product_description TEXT,
     purchase_date TEXT,
     evidence_file_id TEXT,
     declaration_accepted INTEGER DEFAULT 1,
     submission_status TEXT DEFAULT 'PENDING_REVIEW', -- PENDING_REVIEW, NEEDS_INFORMATION, APPROVED, REJECTED, DUPLICATE, CANCELLED
-    verification_status TEXT DEFAULT 'NOT_CHECKED',  -- NOT_CHECKED, MANUAL_REVIEW, GOOGLE_API_CONFIRMED, GOOGLE_API_FAILED, UNVERIFIABLE
+    verification_status TEXT DEFAULT 'NOT_CHECKED',  -- NOT_CHECKED, MANUAL_REVIEW, GOOGLE_API_CONFIRMED, GOOGLE_API_FAILED, PURCHASE_PENDING, UNVERIFIABLE
     financial_status TEXT DEFAULT 'NOT_ELIGIBLE',    -- NOT_ELIGIBLE, AWAITING_CREDIT, CREDITED, REVERSED
     reward_amount_minor INTEGER DEFAULT 0,
     reviewed_by INTEGER,                             -- Admin telegram_id
     reviewed_at TIMESTAMP,
     review_note TEXT,
+    verification_data TEXT,                          -- Sanitized non-sensitive Google API metadata
+    verified_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -136,6 +140,8 @@ CREATE TABLE IF NOT EXISTS settings (
 -- Indexes for high-performance querying
 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_order_id_norm ON orders(order_id_normalized);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_token_hash ON orders(purchase_token_hash) WHERE purchase_token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orders_product_id ON orders(product_id);
 CREATE INDEX IF NOT EXISTS idx_orders_submission_status ON orders(submission_status);
 CREATE INDEX IF NOT EXISTS idx_ledger_user_id ON ledger_entries(user_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_entry_type ON ledger_entries(entry_type);

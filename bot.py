@@ -27,6 +27,7 @@ from app.database.connection import Database
 from app.services.user_service import UserService
 from app.services.ledger_service import LedgerService
 from app.services.order_service import OrderService
+from app.services.google_play_service import GooglePlayService
 from app.services.payout_service import PayoutService
 from app.services.settings_service import SettingsService, AuditService
 from app.services.support_service import SupportService
@@ -42,11 +43,17 @@ from app.handlers.common import (
 from app.health_server import start_health_server, stop_health_server
 from app.handlers.user_handlers import (
     ORDER_PACKAGE,
+    ORDER_SKU,
+    ORDER_TOKEN,
     ORDER_ID,
     ORDER_DESC,
     ORDER_CONFIRM,
     start_order_submission,
     order_package_received,
+    order_sku_received,
+    order_sku_skipped,
+    order_token_received,
+    order_token_skipped,
     order_id_received,
     order_desc_received,
     order_confirmed,
@@ -107,7 +114,12 @@ def create_application() -> Application:
     db = Database(app_config.database_path)
     user_service = UserService(db)
     ledger_service = LedgerService(db)
-    order_service = OrderService(db, ledger_service)
+    google_play_service = GooglePlayService(
+        service_account_path=app_config.google_service_account_path,
+        owned_packages=app_config.owned_package_names,
+        allowed_skus=app_config.allowed_product_skus,
+    )
+    order_service = OrderService(db, ledger_service, google_play_service=google_play_service)
     payout_service = PayoutService(db, ledger_service)
     settings_service = SettingsService(db)
     audit_service = AuditService(db)
@@ -122,6 +134,7 @@ def create_application() -> Application:
     application.bot_data["user_service"] = user_service
     application.bot_data["ledger_service"] = ledger_service
     application.bot_data["order_service"] = order_service
+    application.bot_data["google_play_service"] = google_play_service
     application.bot_data["payout_service"] = payout_service
     application.bot_data["settings_service"] = settings_service
     application.bot_data["audit_service"] = audit_service
@@ -135,6 +148,14 @@ def create_application() -> Application:
         states={
             ORDER_PACKAGE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, order_package_received),
+            ],
+            ORDER_SKU: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_sku_received),
+                CallbackQueryHandler(order_sku_skipped, pattern="^skip_sku$"),
+            ],
+            ORDER_TOKEN: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_token_received),
+                CallbackQueryHandler(order_token_skipped, pattern="^skip_token$"),
             ],
             ORDER_ID: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, order_id_received),

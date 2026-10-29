@@ -175,6 +175,38 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "⚠️ *ঘোষণা:* আমি ঘোষণা করছি যে আমি এই তথ্য জমা দিতে সম্পূর্ণ অনুমোদিত।\n\n"
             "তথ্য নিশ্চিত করে জমা দিতে নিচের বাটনে চাপুন:"
         ),
+        "btn_skip": "⏭️ Skip",
+        "submit_order_prompt_sku": (
+            "🏷️ **Product SKU / Product ID**\n\n"
+            "Enter the in-app product SKU/ID configured in Google Play Console (e.g. `toolkit_pro_lifetime`):"
+        ),
+        "submit_order_prompt_token": (
+            "🔑 **Google Play Purchase Token**\n\n"
+            "Enter the Google Play Purchase Token for instant automated verification.\n"
+            "To submit for manual administrative review, tap the **Skip** button below:"
+        ),
+        "order_verified_success": (
+            "🎉 **Purchase Successfully Verified & Approved!**\n\n"
+            "• Order Tracking Code: `{order_code}`\n"
+            "• Verification: ✅ `GOOGLE_API_CONFIRMED`\n"
+            "• Reward Credited: **{reward_bdt} BDT** (Added to your balance)\n\n"
+            "Purchase was authoritatively confirmed by official Google Play Developer API."
+        ),
+        "order_rejected_api": (
+            "❌ **Verification Failed**\n\n"
+            "Google Play Developer API reported this purchase token as invalid or canceled. "
+            "The submission has been rejected and no reward was credited."
+        ),
+        "order_pending_api": (
+            "⏳ **Purchase is Pending**\n\n"
+            "Google Play reported that this purchase payment has not finalized yet. "
+            "Your order is securely saved and will be processed once finalized."
+        ),
+        "order_duplicate_token_error": (
+            "⛔ **Used Purchase Token Detected!**\n\n"
+            "This Google Play Purchase Token has already been redeemed in our system. "
+            "Replaying or reusing tokens is strictly prohibited."
+        ),
         "order_submitted_success": (
             "✅ **অর্ডার সফলভাবে জমা হয়েছে!**\n\n"
             "• রেফারেন্স ট্র্যাকিং কোড: `{order_code}`\n"
@@ -386,6 +418,38 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "⚠️ *Declaration:* I declare that I am authorized to submit this order information for review.\n\n"
             "Click below to confirm and submit:"
         ),
+        "btn_skip": "⏭️ Skip",
+        "submit_order_prompt_sku": (
+            "🏷️ **Product SKU / Product ID**\n\n"
+            "Enter the in-app product SKU/ID configured in Google Play Console (e.g. `toolkit_pro_lifetime`):"
+        ),
+        "submit_order_prompt_token": (
+            "🔑 **Google Play Purchase Token**\n\n"
+            "Enter the Google Play Purchase Token for instant automated verification.\n"
+            "To submit for manual administrative review, tap the **Skip** button below:"
+        ),
+        "order_verified_success": (
+            "🎉 **Purchase Successfully Verified & Approved!**\n\n"
+            "• Order Tracking Code: `{order_code}`\n"
+            "• Verification: ✅ `GOOGLE_API_CONFIRMED`\n"
+            "• Reward Credited: **{reward_bdt} BDT** (Added to your balance)\n\n"
+            "Purchase was authoritatively confirmed by official Google Play Developer API."
+        ),
+        "order_rejected_api": (
+            "❌ **Verification Failed**\n\n"
+            "Google Play Developer API reported this purchase token as invalid or canceled. "
+            "The submission has been rejected and no reward was credited."
+        ),
+        "order_pending_api": (
+            "⏳ **Purchase is Pending**\n\n"
+            "Google Play reported that this purchase payment has not finalized yet. "
+            "Your order is securely saved and will be processed once finalized."
+        ),
+        "order_duplicate_token_error": (
+            "⛔ **Used Purchase Token Detected!**\n\n"
+            "This Google Play Purchase Token has already been redeemed in our system. "
+            "Replaying or reusing tokens is strictly prohibited."
+        ),
         "order_submitted_success": (
             "✅ **Order Submitted Successfully!**\n\n"
             "• Tracking Code: `{order_code}`\n"
@@ -595,6 +659,38 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "• 详情：{desc}\n\n"
             "⚠️ *声明：* 本人保证具备提交此订单信息之合法授权。\n\n"
             "请点击下方按钮确认提交："
+        ),
+        "btn_skip": "⏭️ Skip",
+        "submit_order_prompt_sku": (
+            "🏷️ **Product SKU / Product ID**\n\n"
+            "Enter the in-app product SKU/ID configured in Google Play Console (e.g. `toolkit_pro_lifetime`):"
+        ),
+        "submit_order_prompt_token": (
+            "🔑 **Google Play Purchase Token**\n\n"
+            "Enter the Google Play Purchase Token for instant automated verification.\n"
+            "To submit for manual administrative review, tap the **Skip** button below:"
+        ),
+        "order_verified_success": (
+            "🎉 **Purchase Successfully Verified & Approved!**\n\n"
+            "• Order Tracking Code: `{order_code}`\n"
+            "• Verification: ✅ `GOOGLE_API_CONFIRMED`\n"
+            "• Reward Credited: **{reward_bdt} BDT** (Added to your balance)\n\n"
+            "Purchase was authoritatively confirmed by official Google Play Developer API."
+        ),
+        "order_rejected_api": (
+            "❌ **Verification Failed**\n\n"
+            "Google Play Developer API reported this purchase token as invalid or canceled. "
+            "The submission has been rejected and no reward was credited."
+        ),
+        "order_pending_api": (
+            "⏳ **Purchase is Pending**\n\n"
+            "Google Play reported that this purchase payment has not finalized yet. "
+            "Your order is securely saved and will be processed once finalized."
+        ),
+        "order_duplicate_token_error": (
+            "⛔ **Used Purchase Token Detected!**\n\n"
+            "This Google Play Purchase Token has already been redeemed in our system. "
+            "Replaying or reusing tokens is strictly prohibited."
         ),
         "order_submitted_success": (
             "✅ **订单提交成功！**\n\n"

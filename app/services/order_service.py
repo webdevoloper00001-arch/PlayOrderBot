@@ -3,20 +3,33 @@ Order submission, duplicate validation, and administrative review service.
 Enforces strict separation of submission, verification, and financial statuses.
 """
 
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 from app.database.connection import Database
 from app.services.ledger_service import LedgerService
+from app.services.google_play_service import (
+    GooglePlayService,
+    VerificationResult,
+    VerificationStatus,
+    hash_token,
+)
 
 logger = logging.getLogger("PlayOrderBot.Services.Order")
 
 
 class OrderService:
-    def __init__(self, db: Database, ledger_service: LedgerService) -> None:
+    def __init__(
+        self,
+        db: Database,
+        ledger_service: LedgerService,
+        google_play_service: Optional[GooglePlayService] = None,
+    ) -> None:
         self.db = db
         self.ledger_service = ledger_service
+        self.google_play_service = google_play_service
 
     @staticmethod
     def normalize_order_id(raw_id: str) -> str:
@@ -41,6 +54,22 @@ class OrderService:
             row = cursor.fetchone()
             return dict(row) if row else None
 
+    def check_token_duplicate(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        """Checks if a purchase token hash has already been used across any active/approved order."""
+        if not token_hash:
+            return None
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE purchase_token_hash = ?
+                AND submission_status IN ('APPROVED', 'PENDING_REVIEW', 'UNDER_INVESTIGATION');
+                """,
+                (token_hash,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     def submit_order(
         self,
         user_id: int,
@@ -50,14 +79,35 @@ class OrderService:
         product_description: str,
         purchase_date: str,
         evidence_file_id: Optional[str] = None,
+        product_id: Optional[str] = None,
+        purchase_token: Optional[str] = None,
+        auto_verify: bool = True,
+        reward_amount_paisa: int = 6000,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Validates and records a new order submission.
+        If auto_verify is True and purchase_token is provided for an owned package,
+        authoritatively verifies with Google Play and atomically credits the user reward upon success.
         Returns: (success: bool, message: str, order_data: dict | None)
         """
         normalized_id = self.normalize_order_id(raw_order_id)
+        pkg = application_package.strip()
+        sku = (product_id or "").strip()
+        tok = (purchase_token or "").strip()
+        tok_hash = hash_token(tok) if tok else None
 
-        # Duplicate detection check
+        # 1. Purchase Token Replay Detection
+        if tok_hash:
+            dup_token = self.check_token_duplicate(tok_hash)
+            if dup_token:
+                logger.warning("Duplicate purchase token submitted. Matched order code: %s", dup_token["order_code"])
+                return (
+                    False,
+                    f"DUPLICATE_TOKEN_FOUND: This purchase token was already submitted under order {dup_token['order_code']}.",
+                    None,
+                )
+
+        # 2. Order ID Duplicate Detection Check
         if normalized_id:
             dup = self.check_duplicate(normalized_id)
             if dup:
@@ -74,25 +124,143 @@ class OrderService:
                 """
                 INSERT INTO orders (
                     order_code, user_id, application_package, developer_reference,
-                    order_id_normalized, product_description, purchase_date,
-                    evidence_file_id, submission_status, verification_status,
-                    financial_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE');
+                    order_id_normalized, product_id, purchase_token_hash,
+                    product_description, purchase_date, evidence_file_id,
+                    submission_status, verification_status, financial_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE');
                 """,
                 (
                     order_code,
                     user_id,
-                    application_package.strip(),
+                    pkg,
                     developer_reference.strip(),
                     normalized_id,
+                    sku if sku else None,
+                    tok_hash,
                     product_description.strip(),
                     purchase_date.strip(),
                     evidence_file_id,
                 ),
             )
-            new_id = cursor.lastrowid
-            row = conn.execute("SELECT * FROM orders WHERE id = ?;", (new_id,)).fetchone()
-            return True, "SUCCESS", dict(row)
+            order_db_id = cursor.lastrowid
+            row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+            order_data = dict(row)
+
+        # 3. Google Play Authoritative Purchase Verification
+        can_auto_verify = (
+            auto_verify
+            and tok
+            and self.google_play_service is not None
+            and self.google_play_service.is_owned_package(pkg)
+        )
+
+        if not can_auto_verify:
+            # Fallback cleanly to manual review queue without attempting invalid API calls
+            logger.info("Order %s queued for manual review (auto-verify not applicable).", order_code)
+            return True, "MANUAL_REVIEW_QUEUED", order_data
+
+        # Invoke Google Play API service
+        logger.info("Invoking Google Play verification for order %s (package=%s, sku=%s)", order_code, pkg, sku)
+        verify_res: VerificationResult = self.google_play_service.verify_product_purchase(
+            package_name=pkg,
+            product_id=sku,
+            purchase_token=tok,
+            expected_order_id=normalized_id if normalized_id else None,
+        )
+
+        # 4. Process Verification Outcomes
+        if verify_res.status == VerificationStatus.VERIFIED:
+            # Atomically approve order and credit ledger in the same transaction
+            with self.db.transaction() as conn:
+                v_data = json.dumps(verify_res.sanitized_details) if verify_res.sanitized_details else None
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET submission_status = 'APPROVED',
+                        verification_status = 'GOOGLE_API_CONFIRMED',
+                        financial_status = 'CREDITED',
+                        reward_amount_minor = ?,
+                        reviewed_by = 0,
+                        reviewed_at = CURRENT_TIMESTAMP,
+                        review_note = 'Auto-verified by Google Play Developer API',
+                        verification_data = ?,
+                        verified_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?;
+                    """,
+                    (reward_amount_paisa, v_data, order_db_id),
+                )
+
+                # Append credit to immutable ledger with strict idempotency key
+                idempotency_key = f"order_credit_{order_db_id}"
+                self.ledger_service.append_entry(
+                    user_id=user_id,
+                    entry_type="ORDER_CREDIT",
+                    amount_minor=reward_amount_paisa,
+                    created_by="SYSTEM_GOOGLE_PLAY_API",
+                    related_order_id=order_db_id,
+                    reason=f"Auto-verified order {order_code}",
+                    idempotency_key=idempotency_key,
+                    conn=conn,
+                )
+                updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                logger.info("Order %s successfully verified and credited with %s paisa.", order_code, reward_amount_paisa)
+                return True, "VERIFIED", dict(updated_row)
+
+        elif verify_res.status in (VerificationStatus.INVALID_PURCHASE, VerificationStatus.PURCHASE_CANCELED):
+            with self.db.transaction() as conn:
+                v_data = json.dumps(verify_res.sanitized_details) if verify_res.sanitized_details else None
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET submission_status = 'REJECTED',
+                        verification_status = 'GOOGLE_API_FAILED',
+                        financial_status = 'NOT_ELIGIBLE',
+                        review_note = ?,
+                        verification_data = ?,
+                        verified_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?;
+                    """,
+                    (f"Auto-verification failed: {verify_res.message}", v_data, order_db_id),
+                )
+                updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                return True, "REJECTED_BY_API", dict(updated_row)
+
+        elif verify_res.status == VerificationStatus.PURCHASE_PENDING:
+            with self.db.transaction() as conn:
+                v_data = json.dumps(verify_res.sanitized_details) if verify_res.sanitized_details else None
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET submission_status = 'PENDING_REVIEW',
+                        verification_status = 'PURCHASE_PENDING',
+                        financial_status = 'NOT_ELIGIBLE',
+                        review_note = ?,
+                        verification_data = ?,
+                        verified_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?;
+                    """,
+                    (f"Purchase pending on Google Play: {verify_res.message}", v_data, order_db_id),
+                )
+                updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                return True, "PURCHASE_PENDING", dict(updated_row)
+
+        else:
+            # Temporary errors, configuration issues, or timeouts: retain in PENDING_REVIEW for manual inspection
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET review_note = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?;
+                    """,
+                    (f"API auto-verification inconclusive: {verify_res.message}", order_db_id),
+                )
+                updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                return True, "MANUAL_REVIEW_QUEUED", dict(updated_row)
 
     def list_user_orders(
         self, user_id: int, limit: int = 10, offset: int = 0

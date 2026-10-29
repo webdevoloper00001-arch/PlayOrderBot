@@ -23,6 +23,10 @@ class AppConfig:
     admin_ids: Set[int] = field(default_factory=set)
     port: int = 8080
     base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent)
+    google_service_account_path: Path = field(default_factory=lambda: Path("secrets/google-service-account.json"))
+    owned_package_names: Set[str] = field(default_factory=set)
+    allowed_product_skus: Set[str] = field(default_factory=set)
+    google_play_auto_verify: bool = True
     data_dir: Path = field(init=False)
     database_path: Path = field(init=False)
     evidence_dir: Path = field(init=False)
@@ -109,10 +113,27 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         logger.warning("Invalid PORT '%s'. Falling back to 8080.", raw_port)
         port = 8080
 
+    # Google Play Service Account & Package Configuration
+    g_account_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "secrets/google-service-account.json"
+    g_account_path = Path(g_account_file)
+
+    raw_owned = os.getenv("GOOGLE_PLAY_OWNED_PACKAGES", "com.imagefiletoolkit.image_file_toolkit").strip()
+    owned_packages = {p.strip() for p in raw_owned.split(",") if p.strip()}
+
+    raw_skus = os.getenv("GOOGLE_PLAY_ALLOWED_SKUS", "").strip()
+    allowed_skus = {s.strip() for s in raw_skus.split(",") if s.strip()}
+
+    auto_verify_raw = os.getenv("GOOGLE_PLAY_AUTO_VERIFY", "true").strip().lower()
+    auto_verify = auto_verify_raw not in ("false", "0", "no", "off")
+
     return AppConfig(
         bot_token=bot_token,
         admin_ids=admin_ids,
         port=port,
+        google_service_account_path=g_account_path,
+        owned_package_names=owned_packages,
+        allowed_product_skus=allowed_skus,
+        google_play_auto_verify=auto_verify,
         default_reward_bdt_paisa=reward_paisa,
         min_payout_bdt_paisa=min_payout,
         default_usd_bdt_rate=usd_rate,

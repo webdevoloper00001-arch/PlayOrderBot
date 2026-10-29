@@ -24,7 +24,7 @@ from app.services.settings_service import SettingsService
 logger = logging.getLogger("PlayOrderBot.Handlers.User")
 
 # Conversation States for Order Submission
-ORDER_PACKAGE, ORDER_ID, ORDER_DESC, ORDER_CONFIRM = range(1, 5)
+ORDER_PACKAGE, ORDER_SKU, ORDER_TOKEN, ORDER_ID, ORDER_DESC, ORDER_CONFIRM = range(1, 7)
 
 # Conversation States for Withdrawal Request
 WITHDRAW_METHOD, WITHDRAW_WALLET, WITHDRAW_AMOUNT, WITHDRAW_CONFIRM = range(10, 14)
@@ -420,11 +420,86 @@ async def order_package_received(update: Update, context: ContextTypes.DEFAULT_T
         return ORDER_PACKAGE
 
     context.user_data["order_package"] = package_name
+    gps = context.bot_data.get("google_play_service")
+
+    # If package belongs to our owned Google Play Console apps, offer SKU & Token automated verification
+    if gps and gps.is_owned_package(package_name):
+        context.user_data["is_owned_package"] = True
+        text = get_message("submit_order_prompt_sku", lang)
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(get_message("btn_skip", lang), callback_data="skip_sku")],
+            [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+        ])
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        return ORDER_SKU
+    else:
+        context.user_data["is_owned_package"] = False
+        context.user_data["order_sku"] = None
+        context.user_data["order_purchase_token"] = None
+        text = get_message("submit_order_prompt_id", lang)
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+        ])
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        return ORDER_ID
+
+
+async def order_sku_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    sku = update.effective_message.text.strip()
+    context.user_data["order_sku"] = sku
+
+    text = get_message("submit_order_prompt_token", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_skip", lang), callback_data="skip_token")],
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_TOKEN
+
+
+async def order_sku_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(update, context)
+    context.user_data["order_sku"] = None
+    context.user_data["order_purchase_token"] = None
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_token_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    token = update.effective_message.text.strip()
+    if token.lower() in ("skip", "none"):
+        context.user_data["order_purchase_token"] = None
+    else:
+        context.user_data["order_purchase_token"] = token
+
     text = get_message("submit_order_prompt_id", lang)
     reply_markup = InlineKeyboardMarkup([
         [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
     ])
     await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_token_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(update, context)
+    context.user_data["order_purchase_token"] = None
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
     return ORDER_ID
 
 
@@ -435,11 +510,12 @@ async def order_id_received(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     norm_id = os_.normalize_order_id(raw_id)
 
     # Check duplicate early
-    dup = os_.check_duplicate(norm_id)
-    if dup:
-        msg = get_message("order_duplicate_error", lang, order_id=norm_id)
-        await update.effective_message.reply_text(msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
-        return ConversationHandler.END
+    if norm_id:
+        dup = os_.check_duplicate(norm_id)
+        if dup:
+            msg = get_message("order_duplicate_error", lang, order_id=norm_id)
+            await update.effective_message.reply_text(msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+            return ConversationHandler.END
 
     context.user_data["order_id_norm"] = norm_id
     text = get_message("submit_order_prompt_desc", lang)
@@ -455,12 +531,15 @@ async def order_desc_received(update: Update, context: ContextTypes.DEFAULT_TYPE
     desc = update.effective_message.text.strip()
     context.user_data["order_desc"] = desc
 
-    summary_text = get_message(
-        "submit_order_prompt_confirm",
-        lang,
-        package=context.user_data.get("order_package", "N/A"),
-        order_id=context.user_data.get("order_id_norm", "N/A"),
-        desc=desc,
+    package_name = context.user_data.get("order_package", "N/A")
+    sku = context.user_data.get("order_sku") or "N/A"
+    has_token = bool(context.user_data.get("order_purchase_token"))
+    token_status = "Available (Auto-Verification Eligible ⚡)" if has_token else "Not provided (Manual Review ⏳)"
+
+    summary_text = (
+        f"{get_message('submit_order_prompt_confirm', lang, package=package_name, order_id=context.user_data.get('order_id_norm', 'N/A'), desc=desc)}\n"
+        f"• SKU / Product: `{sku}`\n"
+        f"• Purchase Token: {token_status}"
     )
     reply_markup = InlineKeyboardMarkup([
         [
@@ -480,11 +559,18 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     us: UserService = context.bot_data["user_service"]
     os_: OrderService = context.bot_data["order_service"]
+    ss: SettingsService = context.bot_data["settings_service"]
+    app_config = context.bot_data.get("config")
     profile = us.get_or_create_user(user.id, user.username, user.first_name)
 
     pkg = context.user_data.get("order_package", "")
+    sku = context.user_data.get("order_sku")
+    token = context.user_data.get("order_purchase_token")
     order_id = context.user_data.get("order_id_norm", "")
     desc = context.user_data.get("order_desc", "")
+
+    reward_paisa = ss.get_int("default_reward_bdt_paisa", 6000)
+    auto_verify = bool(app_config.google_play_auto_verify) if app_config else True
 
     success, msg, order_row = os_.submit_order(
         user_id=profile["id"],
@@ -493,14 +579,30 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         raw_order_id=order_id,
         product_description=desc,
         purchase_date="N/A",
+        product_id=sku,
+        purchase_token=token,
+        auto_verify=auto_verify,
+        reward_amount_paisa=reward_paisa,
     )
 
     if not success:
-        err_text = get_message("order_duplicate_error", lang, order_id=order_id)
+        if "DUPLICATE_TOKEN" in msg:
+            err_text = get_message("order_duplicate_token_error", lang)
+        else:
+            err_text = get_message("order_duplicate_error", lang, order_id=order_id)
         await query.edit_message_text(err_text, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
         return ConversationHandler.END
 
-    ack_text = get_message("order_submitted_success", lang, order_code=order_row["order_code"])
+    if msg == "VERIFIED":
+        reward_bdt = f"{reward_paisa / 100.0:.2f}"
+        ack_text = get_message("order_verified_success", lang, order_code=order_row["order_code"], reward_bdt=reward_bdt)
+    elif msg == "REJECTED_BY_API":
+        ack_text = get_message("order_rejected_api", lang)
+    elif msg == "PURCHASE_PENDING":
+        ack_text = get_message("order_pending_api", lang)
+    else:
+        ack_text = get_message("order_submitted_success", lang, order_code=order_row["order_code"])
+
     await query.edit_message_text(ack_text, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
     return ConversationHandler.END
 
