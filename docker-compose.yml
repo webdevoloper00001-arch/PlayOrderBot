@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  playorderbot:
+    build: .
+    container_name: playorderbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - playorderbot_data:/app/data
+
+volumes:
+  playorderbot_data:
+    driver: local
+

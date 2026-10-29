@@ -1,0 +1,226 @@
+"""
+Comprehensive unit test suite for PlayOrderBot database and service layer.
+Uses isolated in-memory or temporary SQLite databases to guarantee test safety.
+"""
+
+from pathlib import Path
+import tempfile
+import unittest
+from app.database.connection import Database
+from app.services.user_service import UserService
+from app.services.ledger_service import LedgerService
+from app.services.order_service import OrderService
+from app.services.payout_service import PayoutService
+from app.services.settings_service import SettingsService, AuditService
+
+
+class TestServices(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_playorderbot.db"
+        self.db = Database(self.db_path)
+        self.user_service = UserService(self.db)
+        self.ledger_service = LedgerService(self.db)
+        self.order_service = OrderService(self.db, self.ledger_service)
+        self.payout_service = PayoutService(self.db, self.ledger_service)
+        self.settings_service = SettingsService(self.db)
+        self.audit_service = AuditService(self.db)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_user_registration_and_referral(self):
+        # Register user 1
+        u1 = self.user_service.get_or_create_user(
+            telegram_id=1001, username="alice", first_name="Alice"
+        )
+        self.assertEqual(u1["telegram_id"], 1001)
+        self.assertEqual(u1["account_status"], "ACTIVE")
+
+        # Register user 2 referred by user 1
+        u2 = self.user_service.get_or_create_user(
+            telegram_id=1002, username="bob", first_name="Bob", referrer_id=1001
+        )
+        self.assertEqual(u2["referred_by"], 1001)
+        self.assertEqual(self.user_service.count_referrals(1001), 1)
+
+        # Test self-referral prevention
+        u3 = self.user_service.get_or_create_user(
+            telegram_id=1003, referrer_id=1003
+        )
+        self.assertIsNone(u3["referred_by"])
+
+    def test_order_submission_and_duplicate_prevention(self):
+        user = self.user_service.get_or_create_user(telegram_id=2001)
+        user_id = user["id"]
+
+        success, msg, order1 = self.order_service.submit_order(
+            user_id=user_id,
+            application_package="com.example.app",
+            developer_reference="GooglePlay",
+            raw_order_id="GPA.1234-5678-9012-34567",
+            product_description="100 Gems",
+            purchase_date="2026-10-29",
+        )
+        self.assertTrue(success)
+        self.assertEqual(order1["submission_status"], "PENDING_REVIEW")
+
+        # Duplicate check across users
+        user2 = self.user_service.get_or_create_user(telegram_id=2002)
+        success2, msg2, order2 = self.order_service.submit_order(
+            user_id=user2["id"],
+            application_package="com.example.app",
+            developer_reference="GooglePlay",
+            raw_order_id="gpa.1234-5678-9012-34567",  # case insensitive
+            product_description="100 Gems",
+            purchase_date="2026-10-29",
+        )
+        self.assertFalse(success2)
+        self.assertIn("DUPLICATE_FOUND", msg2)
+
+    def test_order_approval_and_ledger_crediting(self):
+        user = self.user_service.get_or_create_user(telegram_id=3001)
+        user_id = user["id"]
+
+        _, _, order = self.order_service.submit_order(
+            user_id=user_id,
+            application_package="com.test.game",
+            developer_reference="GooglePlay",
+            raw_order_id="GPA.9999-0000-1111-22222",
+            product_description="Starter Pack",
+            purchase_date="2026-10-29",
+        )
+
+        # Initial balance should be 0
+        bal = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal["available_paisa"], 0)
+
+        # Admin approves order with 6000 paisa (60.00 BDT)
+        ok, res = self.order_service.admin_review_order(
+            order_code=order["order_code"],
+            admin_telegram_id=999,
+            decision="APPROVE",
+            reward_amount_paisa=6000,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(res, "APPROVED")
+
+        # Balance must now reflect 6000 paisa
+        bal_after = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal_after["available_paisa"], 6000)
+        self.assertEqual(bal_after["lifetime_credited_paisa"], 6000)
+
+        # Double approval must be rejected
+        ok2, res2 = self.order_service.admin_review_order(
+            order_code=order["order_code"],
+            admin_telegram_id=999,
+            decision="APPROVE",
+        )
+        self.assertFalse(ok2)
+
+    def test_payout_lifecycle_reservation_and_completion(self):
+        user = self.user_service.get_or_create_user(telegram_id=4001)
+        user_id = user["id"]
+
+        # Directly credit user 50,000 paisa (500 BDT)
+        self.ledger_service.append_entry(
+            user_id=user_id,
+            entry_type="ADMIN_ADJUSTMENT",
+            amount_minor=50000,
+            created_by="TEST",
+            reason="Initial test balance",
+        )
+
+        # Request payout of 30,000 paisa (300 BDT)
+        ok, msg, payout = self.payout_service.request_payout(
+            user_id=user_id,
+            amount_paisa=30000,
+            payment_method="bKash",
+            recipient_wallet="01711223344",
+            min_payout_paisa=30000,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(payout["status"], "REQUESTED")
+
+        # Available balance must immediately decrease by 300 BDT, reserved balance must be 300 BDT
+        bal = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal["available_paisa"], 20000)
+        self.assertEqual(bal["reserved_paisa"], 30000)
+
+        # Double spend attempt: requesting 25,000 BDT should fail because only 20,000 is available
+        ok_ds, msg_ds, _ = self.payout_service.request_payout(
+            user_id=user_id,
+            amount_paisa=25000,
+            payment_method="bKash",
+            recipient_wallet="01711223344",
+            min_payout_paisa=20000,
+        )
+        self.assertFalse(ok_ds)
+        self.assertIn("INSUFFICIENT_BALANCE", msg_ds)
+
+        # Admin marks payout as PAID
+        ok_paid, res_paid = self.payout_service.admin_process_payout(
+            payout_code=payout["payout_code"],
+            admin_telegram_id=999,
+            decision="PAID",
+            payment_reference="BKASH_TRX_999888",
+        )
+        self.assertTrue(ok_paid)
+        self.assertEqual(res_paid, "PAID")
+
+        # Reserved balance must drop to 0, available remains 20,000
+        bal_final = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal_final["available_paisa"], 20000)
+        self.assertEqual(bal_final["reserved_paisa"], 0)
+
+    def test_payout_rejection_and_balance_release(self):
+        user = self.user_service.get_or_create_user(telegram_id=5001)
+        user_id = user["id"]
+
+        self.ledger_service.append_entry(
+            user_id=user_id,
+            entry_type="ADMIN_ADJUSTMENT",
+            amount_minor=40000,
+            created_by="TEST",
+        )
+
+        ok, _, payout = self.payout_service.request_payout(
+            user_id=user_id,
+            amount_paisa=35000,
+            payment_method="Nagad",
+            recipient_wallet="01811223344",
+            min_payout_paisa=30000,
+        )
+        self.assertTrue(ok)
+
+        # Before rejection: available = 5,000, reserved = 35,000
+        bal1 = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal1["available_paisa"], 5000)
+        self.assertEqual(bal1["reserved_paisa"], 35000)
+
+        # Admin rejects payout
+        ok_rej, res_rej = self.payout_service.admin_process_payout(
+            payout_code=payout["payout_code"],
+            admin_telegram_id=999,
+            decision="REJECT",
+            review_note="Invalid account",
+        )
+        self.assertTrue(ok_rej)
+        self.assertEqual(res_rej, "REJECTED")
+
+        # After rejection: the 35,000 must be released back to available balance!
+        bal2 = self.ledger_service.get_user_balance(user_id)
+        self.assertEqual(bal2["available_paisa"], 40000)
+        self.assertEqual(bal2["reserved_paisa"], 0)
+
+    def test_settings_and_maintenance_mode(self):
+        self.assertFalse(self.settings_service.is_maintenance_mode())
+        self.settings_service.set("maintenance_mode", "true", "ADMIN")
+        self.assertTrue(self.settings_service.is_maintenance_mode())
+        self.settings_service.set("maintenance_mode", "false", "ADMIN")
+        self.assertFalse(self.settings_service.is_maintenance_mode())
+
+
+if __name__ == "__main__":
+    unittest.main()
+

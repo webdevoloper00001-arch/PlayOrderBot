@@ -1,0 +1,81 @@
+"""
+Thread-safe SQLite connection and transaction manager for PlayOrderBot.
+"""
+
+from contextlib import contextmanager
+import logging
+from pathlib import Path
+import sqlite3
+from typing import Generator
+
+logger = logging.getLogger("PlayOrderBot.Database")
+
+
+class Database:
+    """Manages SQLite connections, transactions, and schema execution."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._ensure_parent_directory()
+        self.init_db()
+
+    def _ensure_parent_directory(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def get_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """Provides an active database connection with row factory enabled."""
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=10.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        """Provides a transactional database context with commit/rollback."""
+        with self.get_connection() as conn:
+            try:
+                yield conn
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                logger.error("Transaction rolled back due to error: %s", exc)
+                raise
+
+    def init_db(self) -> None:
+        """Executes the DDL schema and seeds default system settings."""
+        schema_path = Path(__file__).parent / "schema.sql"
+        if not schema_path.exists():
+            raise FileNotFoundError(f"Schema file not found at {schema_path}")
+
+        with schema_path.open("r", encoding="utf-8") as f:
+            schema_sql = f.read()
+
+        with self.get_connection() as conn:
+            conn.executescript(schema_sql)
+            conn.commit()
+
+        # Seed initial settings if absent
+        self._seed_default_settings()
+
+    def _seed_default_settings(self) -> None:
+        defaults = {
+            "default_reward_bdt_paisa": "6000",
+            "min_payout_bdt_paisa": "30000",
+            "default_usd_bdt_rate": "60.0",
+            "maintenance_mode": "false",
+            "commission_rate_percent": "0",
+        }
+        with self.transaction() as conn:
+            for key, val in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_by) VALUES (?, ?, 'SYSTEM');",
+                    (key, val),
+                )

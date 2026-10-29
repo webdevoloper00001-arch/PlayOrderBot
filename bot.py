@@ -1,0 +1,209 @@
+"""
+PlayOrderBot - Telegram Bot Entry Point
+
+This module provides the main entry point for PlayOrderBot using python-telegram-bot (v22+).
+Features:
+- Thread-safe SQLite persistence with WAL mode & foreign keys
+- Services for Users, Orders, Immutable Ledger, and Manual Payouts
+- ConversationHandlers for Order Submission and bKash/Nagad Withdrawals
+- Centralized bilingual routing for all 16 User and 20 Admin buttons
+- Secure error handling and secret protection
+"""
+
+import logging
+import sys
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+from config import load_config
+from app.database.connection import Database
+from app.services.user_service import UserService
+from app.services.ledger_service import LedgerService
+from app.services.order_service import OrderService
+from app.services.payout_service import PayoutService
+from app.services.settings_service import SettingsService, AuditService
+from app.services.support_service import SupportService
+from app.handlers.common import (
+    start_handler,
+    help_handler,
+    menu_handler,
+    language_handler,
+    cancel_handler,
+    admin_handler,
+    callback_router,
+)
+from app.handlers.user_handlers import (
+    ORDER_PACKAGE,
+    ORDER_ID,
+    ORDER_DESC,
+    ORDER_CONFIRM,
+    start_order_submission,
+    order_package_received,
+    order_id_received,
+    order_desc_received,
+    order_confirmed,
+    WITHDRAW_METHOD,
+    WITHDRAW_WALLET,
+    WITHDRAW_AMOUNT,
+    WITHDRAW_CONFIRM,
+    start_withdrawal,
+    withdraw_method_selected,
+    withdraw_wallet_received,
+    withdraw_amount_received,
+    withdraw_confirmed,
+    cancel_conversation,
+)
+from app.localization.messages import get_message
+
+# Configure structured logging
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+logger = logging.getLogger("PlayOrderBot")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Safely log errors caused by updates without exposing sensitive credentials."""
+    logger.error(
+        "Exception encountered while handling update: %s",
+        context.error,
+        exc_info=context.error,
+    )
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            lang = "bn"
+            if context.user_data and "lang" in context.user_data:
+                lang = str(context.user_data["lang"])
+            await update.effective_message.reply_text(
+                get_message("error_generic", lang)
+            )
+        except Exception:
+            pass
+
+
+def create_application() -> Application:
+    """Build and configure the Application instance with services and handlers."""
+    try:
+        app_config = load_config()
+    except Exception as exc:
+        logger.error("Failed to load application configuration: %s", exc)
+        sys.exit(1)
+
+    app_config.ensure_directories()
+
+    # Initialize Database & Services
+    db = Database(app_config.database_path)
+    user_service = UserService(db)
+    ledger_service = LedgerService(db)
+    order_service = OrderService(db, ledger_service)
+    payout_service = PayoutService(db, ledger_service)
+    settings_service = SettingsService(db)
+    audit_service = AuditService(db)
+    support_service = SupportService(db)
+
+    # Build Application
+    application = Application.builder().token(app_config.bot_token).build()
+
+    # Dependency Injection into bot_data
+    application.bot_data["config"] = app_config
+    application.bot_data["db"] = db
+    application.bot_data["user_service"] = user_service
+    application.bot_data["ledger_service"] = ledger_service
+    application.bot_data["order_service"] = order_service
+    application.bot_data["payout_service"] = payout_service
+    application.bot_data["settings_service"] = settings_service
+    application.bot_data["audit_service"] = audit_service
+    application.bot_data["support_service"] = support_service
+
+    # 1. Order Submission ConversationHandler
+    order_conv_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(start_order_submission, pattern="^menu:submit_order$"),
+        ],
+        states={
+            ORDER_PACKAGE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_package_received),
+            ],
+            ORDER_ID: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_id_received),
+            ],
+            ORDER_DESC: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_desc_received),
+            ],
+            ORDER_CONFIRM: [
+                CallbackQueryHandler(order_confirmed, pattern="^confirm_submit_order$"),
+            ],
+        },
+        fallbacks=[
+            CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
+            CommandHandler("cancel", cancel_conversation),
+        ],
+        per_message=False,
+    )
+    application.add_handler(order_conv_handler)
+
+    # 2. Withdrawal ConversationHandler
+    withdraw_conv_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(start_withdrawal, pattern="^menu:withdraw$"),
+        ],
+        states={
+            WITHDRAW_METHOD: [
+                CallbackQueryHandler(withdraw_method_selected, pattern="^w_method:"),
+            ],
+            WITHDRAW_WALLET: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, withdraw_wallet_received),
+            ],
+            WITHDRAW_AMOUNT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, withdraw_amount_received),
+            ],
+            WITHDRAW_CONFIRM: [
+                CallbackQueryHandler(withdraw_confirmed, pattern="^confirm_withdraw$"),
+            ],
+        },
+        fallbacks=[
+            CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
+            CommandHandler("cancel", cancel_conversation),
+        ],
+        per_message=False,
+    )
+    application.add_handler(withdraw_conv_handler)
+
+    # 3. Standard Command Handlers
+    application.add_handler(CommandHandler("start", start_handler))
+    application.add_handler(CommandHandler("help", help_handler))
+    application.add_handler(CommandHandler("menu", menu_handler))
+    application.add_handler(CommandHandler("language", language_handler))
+    application.add_handler(CommandHandler("cancel", cancel_handler))
+    application.add_handler(CommandHandler("admin", admin_handler))
+
+    # 4. Central Callback Router
+    application.add_handler(CallbackQueryHandler(callback_router))
+
+    # 5. Global Error Handler
+    application.add_error_handler(error_handler)
+
+    return application
+
+
+def main() -> None:
+    """Main function to launch PlayOrderBot in production or local polling mode."""
+    logger.info("Initializing PlayOrderBot production runner...")
+    application = create_application()
+    logger.info("PlayOrderBot successfully initialized. Starting polling loop...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
