@@ -6,10 +6,12 @@ Enforces strict separation of submission, verification, and financial statuses.
 import json
 import logging
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 from app.database.connection import Database
 from app.services.ledger_service import LedgerService
+from app.services.gpc_coupon_service import GpcCouponService
 from app.services.google_play_service import (
     GooglePlayService,
     VerificationResult,
@@ -27,10 +29,12 @@ class OrderService:
         db: Database,
         ledger_service: LedgerService,
         google_play_service: Optional[GooglePlayService] = None,
+        gpc_coupon_service: Optional[GpcCouponService] = None,
     ) -> None:
         self.db = db
         self.ledger_service = ledger_service
         self.google_play_service = google_play_service
+        self.gpc_coupon_service = gpc_coupon_service if gpc_coupon_service is not None else GpcCouponService()
 
     @staticmethod
     def normalize_order_id(raw_id: str) -> str:
@@ -269,14 +273,16 @@ class OrderService:
         raw_order_id: str,
         reward_amount_paisa: int = 6000,
         auto_verify: bool = True,
+        require_price_info: bool = False,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Validates and records an order submission using solely the Google Play Order ID.
         Uses GooglePlayService.verify_order_by_id (orders.get) to look up the order across owned packages.
-        If verified and eligible, atomically approves and credits user ledger.
+        If verified and eligible, automatically determines GPC vs Coupon, rounds List Price,
+        calculates category reward BDT, and atomically approves and credits user ledger.
         If invalid/canceled/refunded, rejects with 0 credit.
         If pending, saves as PENDING_REVIEW (PURCHASE_PENDING) with 0 credit.
-        If inconclusive/offline, saves as PENDING_REVIEW (NOT_CHECKED) with 0 credit.
+        If price info missing and require_price_info is True, saves as PENDING_REVIEW for manual classification.
         Returns: (success: bool, status_tag: str, order_data: dict | None)
         """
         normalized_id = self.normalize_order_id(raw_order_id)
@@ -349,6 +355,58 @@ class OrderService:
         v_data = json.dumps(verify_res.sanitized_details) if verify_res.sanitized_details else None
 
         if verify_res.status == VerificationStatus.VERIFIED:
+            list_price = verify_res.list_price
+            total_price = verify_res.total_price
+            detected_category = None
+            rounded_amount = None
+            category_rate = None
+            paisa_to_credit = reward_amount_paisa
+
+            if list_price is not None and total_price is not None:
+                detected_category, diff = self.gpc_coupon_service.detect_order_category(list_price, total_price)
+                if detected_category:
+                    rounded_amount = self.gpc_coupon_service.round_reward_amount(list_price)
+                    category_rate = self.gpc_coupon_service.get_category_rate(detected_category)
+                    reward_bdt = self.gpc_coupon_service.calculate_reward_bdt(rounded_amount, detected_category, category_rate)
+                    paisa_to_credit = int(reward_bdt * Decimal("100"))
+            elif require_price_info:
+                # Safe failure handling when price info is missing and strictly required
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO orders (
+                            order_code, user_id, application_package, developer_reference,
+                            order_id_normalized, product_id, purchase_token_hash,
+                            product_description, purchase_date,
+                            submission_status, verification_status, financial_status,
+                            review_note, verification_data, verified_at
+                        ) VALUES (
+                            ?, ?, ?, 'GooglePlay',
+                            ?, ?, ?,
+                            ?, CURRENT_TIMESTAMP,
+                            'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
+                            'Google Play order missing price details; queued for manual classification',
+                            ?, CURRENT_TIMESTAMP
+                        );
+                        """,
+                        (
+                            order_code,
+                            user_id,
+                            verify_res.package_name,
+                            normalized_id,
+                            verify_res.product_id,
+                            tok_hash,
+                            f"Product: {verify_res.product_id or 'Unknown'}",
+                            v_data,
+                        ),
+                    )
+                    order_db_id = cursor.lastrowid
+                    row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                    logger.info("Order %s (%s) verified but missing price details; queued for manual review.", order_code, normalized_id)
+                    return True, "MANUAL_REVIEW_QUEUED", dict(row)
+
+            item_type = detected_category or "GPC"
+
             # Atomically insert, approve, and credit ledger in the same transaction
             with self.db.transaction() as conn:
                 cursor = conn.execute(
@@ -356,14 +414,16 @@ class OrderService:
                     INSERT INTO orders (
                         order_code, user_id, application_package, developer_reference,
                         order_id_normalized, product_id, purchase_token_hash,
-                        product_description, purchase_date,
+                        product_description, purchase_date, item_type,
+                        list_price, total_price, rounded_amount, category_rate,
                         submission_status, verification_status, financial_status,
                         reward_amount_minor, reviewed_by, reviewed_at, review_note,
                         verification_data, verified_at
                     ) VALUES (
                         ?, ?, ?, 'GooglePlay',
                         ?, ?, ?,
-                        ?, CURRENT_TIMESTAMP,
+                        ?, CURRENT_TIMESTAMP, ?,
+                        ?, ?, ?, ?,
                         'APPROVED', 'GOOGLE_API_CONFIRMED', 'CREDITED',
                         ?, 0, CURRENT_TIMESTAMP, 'Auto-verified by Google Play Developer API orders.get',
                         ?, CURRENT_TIMESTAMP
@@ -377,7 +437,12 @@ class OrderService:
                         verify_res.product_id,
                         tok_hash,
                         f"In-App Product: {verify_res.product_id or 'Auto-Detected'}",
-                        reward_amount_paisa,
+                        item_type,
+                        float(list_price) if list_price is not None else None,
+                        float(total_price) if total_price is not None else None,
+                        float(rounded_amount) if rounded_amount is not None else None,
+                        float(category_rate) if category_rate is not None else None,
+                        paisa_to_credit,
                         v_data,
                     ),
                 )
@@ -388,15 +453,15 @@ class OrderService:
                 self.ledger_service.append_entry(
                     user_id=user_id,
                     entry_type="ORDER_CREDIT",
-                    amount_minor=reward_amount_paisa,
+                    amount_minor=paisa_to_credit,
                     created_by="SYSTEM_GOOGLE_PLAY_API",
                     related_order_id=order_db_id,
-                    reason=f"Auto-verified order {order_code} ({normalized_id})",
+                    reason=f"Auto-verified {item_type} order {order_code} ({normalized_id})",
                     idempotency_key=idempotency_key,
                     conn=conn,
                 )
                 row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
-                logger.info("Order %s (%s) verified and credited with %s paisa.", order_code, normalized_id, reward_amount_paisa)
+                logger.info("Order %s (%s) verified as %s and credited with %s paisa.", order_code, normalized_id, item_type, paisa_to_credit)
                 return True, "VERIFIED", dict(row)
 
         elif verify_res.status in (VerificationStatus.INVALID_PURCHASE, VerificationStatus.PURCHASE_CANCELED):
@@ -593,7 +658,15 @@ class OrderService:
             order_id = int(order["id"])
             user_id = int(order["user_id"])
 
+            if decision == "REFUND":
+                refund_ok, refund_msg, _ = self.process_order_refund(order_code, admin_telegram_id, review_note)
+                return refund_ok, refund_msg
+
             if decision == "APPROVE":
+                # Use stored calculated reward if present, otherwise fallback to supplied reward_amount_paisa
+                stored_paisa = int(order["reward_amount_minor"] or 0) if "reward_amount_minor" in order.keys() else 0
+                final_paisa = stored_paisa if stored_paisa > 0 else reward_amount_paisa
+
                 # Mark as APPROVED, MANUAL_REVIEW (never falsely claim Google confirmed), and CREDITED
                 conn.execute(
                     """
@@ -608,7 +681,7 @@ class OrderService:
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?;
                     """,
-                    (reward_amount_paisa, admin_telegram_id, review_note, order_id),
+                    (final_paisa, admin_telegram_id, review_note, order_id),
                 )
 
                 # Append credit to immutable ledger
@@ -616,7 +689,7 @@ class OrderService:
                 self.ledger_service.append_entry(
                     user_id=user_id,
                     entry_type="ORDER_CREDIT",
-                    amount_minor=reward_amount_paisa,
+                    amount_minor=final_paisa,
                     created_by=str(admin_telegram_id),
                     related_order_id=order_id,
                     reason=f"Approved order {order_code}",
@@ -658,4 +731,67 @@ class OrderService:
                 return True, "NEEDS_INFORMATION"
 
             return False, f"UNKNOWN_DECISION: {decision}"
+
+    def process_order_refund(
+        self,
+        order_code: str,
+        admin_telegram_id: int = 0,
+        reason: str = "Order refunded by Google Play or admin reversal",
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Processes an authoritative refund for an order.
+        1. Validates order existence and ensures it has not already been refunded.
+        2. Atomically transitions submission_status to 'REFUNDED' and financial_status to 'REVERSED'.
+        3. Appends an immutable REVERSAL entry to the ledger to deduct previously credited funds.
+        4. Balances (Available vs Refunded) for GPC or Coupon automatically update proportionately.
+        """
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM orders WHERE order_code = ?;",
+                (order_code,),
+            )
+            order = cursor.fetchone()
+            if not order:
+                return False, "ORDER_NOT_FOUND", None
+
+            order_dict = dict(order)
+            if order_dict.get("submission_status") == "REFUNDED" or order_dict.get("financial_status") in ("REVERSED", "REFUNDED"):
+                return False, "ALREADY_REFUNDED", order_dict
+
+            order_id = int(order_dict["id"])
+            user_id = int(order_dict["user_id"])
+            prev_financial_status = order_dict.get("financial_status")
+            reward_minor = int(order_dict.get("reward_amount_minor") or 0)
+
+            conn.execute(
+                """
+                UPDATE orders
+                SET submission_status = 'REFUNDED',
+                    financial_status = 'REVERSED',
+                    reviewed_by = ?,
+                    reviewed_at = CURRENT_TIMESTAMP,
+                    review_note = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?;
+                """,
+                (admin_telegram_id, reason, order_id),
+            )
+
+            # If the order was credited, append a REVERSAL entry to the ledger
+            if prev_financial_status == "CREDITED" and reward_minor > 0:
+                idempotency_key = f"order_refund_reversal_{order_id}"
+                self.ledger_service.append_entry(
+                    user_id=user_id,
+                    entry_type="REVERSAL",
+                    amount_minor=-abs(reward_minor),
+                    created_by=str(admin_telegram_id or "SYSTEM_REFUND"),
+                    related_order_id=order_id,
+                    reason=f"Refund reversal for order {order_code}: {reason}",
+                    idempotency_key=idempotency_key,
+                    conn=conn,
+                )
+
+            updated_row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_id,)).fetchone()
+            logger.info("Order %s successfully refunded. Reversal of %s paisa recorded.", order_code, reward_minor)
+            return True, "REFUNDED", dict(updated_row)
 

@@ -115,14 +115,29 @@ async def admin_review_orders(update: Update, context: ContextTypes.DEFAULT_TYPE
     buttons = []
     lines = ["🔎 **পেন্ডিং অর্ডার তালিকা (Pending Review Queue):**\n"]
     for o in orders:
+        category = o.get("item_type") or "GPC"
+        lp = f"{float(o['list_price']):.2f}" if (o.get("list_price") is not None and str(o.get("list_price")).strip()) else "N/A"
+        tp = f"{float(o['total_price']):.2f}" if (o.get("total_price") is not None and str(o.get("total_price")).strip()) else "N/A"
+        ra = f"{float(o['rounded_amount']):.2f}" if (o.get("rounded_amount") is not None and str(o.get("rounded_amount")).strip()) else "N/A"
+        crate = f"{float(o['category_rate']):.2f} BDT" if (o.get("category_rate") is not None and str(o.get("category_rate")).strip()) else "N/A"
+        final_reward = f"{int(o.get('reward_amount_minor') or 6000) / 100.0:.2f} BDT"
+        vstatus = o.get("verification_status") or "NOT_CHECKED"
+        order_id_disp = o.get("order_id_normalized") or o["order_code"]
+
         lines.append(
-            f"• `{o['order_code']}` | User: @{o['username'] or o['telegram_id']}\n"
-            f"  📦 App: `{o['application_package']}`\n"
-            f"  ID: `{o['order_id_normalized'] or 'N/A'}`\n"
+            f"• `{o['order_code']}` | User: @{o.get('username') or o.get('telegram_id')}\n"
+            f"  🆔 Order ID: `{order_id_disp}`\n"
+            f"  🏷️ Category: **{category}**\n"
+            f"  💵 List Price: `{lp}` | Total: `{tp}`\n"
+            f"  🎯 Rounded Amount: `{ra}`\n"
+            f"  ⚙️ Category Rate: `{crate}`\n"
+            f"  💰 Final BDT Reward: `{final_reward}`\n"
+            f"  🛡️ Verification Status: `{vstatus}`\n"
         )
         buttons.append([
             InlineKeyboardButton(f"✅ Approve {o['order_code']}", callback_data=f"adm_appr_ord:{o['order_code']}"),
             InlineKeyboardButton(f"❌ Reject {o['order_code']}", callback_data=f"adm_rej_ord:{o['order_code']}"),
+            InlineKeyboardButton(f"↩️ Refund {o['order_code']}", callback_data=f"adm_ref_ord:{o['order_code']}"),
         ])
 
     buttons.append([InlineKeyboardButton("⬅️ ব্যাক", callback_data="admin:dashboard")])
@@ -138,20 +153,33 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
     data = query.data
 
     action, order_code = data.split(":")
-    decision = "APPROVE" if action == "adm_appr_ord" else "REJECT"
+    if action == "adm_appr_ord":
+        decision = "APPROVE"
+    elif action == "adm_ref_ord":
+        decision = "REFUND"
+    else:
+        decision = "REJECT"
 
     os_: OrderService = context.bot_data["order_service"]
     ss: SettingsService = context.bot_data["settings_service"]
     aud: AuditService = context.bot_data["audit_service"]
 
     reward_paisa = ss.get_int("default_reward_bdt_paisa", 6000)
-    success, res = os_.admin_review_order(
-        order_code=order_code,
-        admin_telegram_id=user.id,
-        decision=decision,
-        review_note=f"Manual decision {decision} by admin {user.id}",
-        reward_amount_paisa=reward_paisa,
-    )
+
+    if decision == "REFUND":
+        success, res, _ = os_.process_order_refund(
+            order_code=order_code,
+            admin_telegram_id=user.id,
+            reason=f"Admin manual refund by admin {user.id}",
+        )
+    else:
+        success, res = os_.admin_review_order(
+            order_code=order_code,
+            admin_telegram_id=user.id,
+            decision=decision,
+            review_note=f"Manual decision {decision} by admin {user.id}",
+            reward_amount_paisa=reward_paisa,
+        )
 
     aud.log(
         actor_telegram_id=user.id,
@@ -161,7 +189,13 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
         details={"result": res},
     )
 
-    status_icon = "✅ Approved" if decision == "APPROVE" else "❌ Rejected"
+    if decision == "APPROVE":
+        status_icon = "✅ Approved"
+    elif decision == "REFUND":
+        status_icon = "↩️ Refunded"
+    else:
+        status_icon = "❌ Rejected"
+
     await query.edit_message_text(
         f"📋 Order `{order_code}`: **{status_icon}** successfully.",
         reply_markup=get_admin_back_keyboard(),

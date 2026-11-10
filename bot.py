@@ -28,6 +28,7 @@ from app.services.user_service import UserService
 from app.services.ledger_service import LedgerService
 from app.services.order_service import OrderService
 from app.services.google_play_service import GooglePlayService
+from app.services.gpc_coupon_service import GpcCouponService
 from app.services.payout_service import PayoutService
 from app.services.settings_service import SettingsService, AuditService
 from app.services.support_service import SupportService
@@ -132,9 +133,10 @@ def create_application() -> Application:
             "Auto-verification will safely fallback to manual review until credentials are provided.",
             google_play_service.credential_source,
         )
-    order_service = OrderService(db, ledger_service, google_play_service=google_play_service)
-    payout_service = PayoutService(db, ledger_service)
     settings_service = SettingsService(db)
+    gpc_coupon_service = GpcCouponService(settings_service)
+    order_service = OrderService(db, ledger_service, google_play_service=google_play_service, gpc_coupon_service=gpc_coupon_service)
+    payout_service = PayoutService(db, ledger_service)
     audit_service = AuditService(db)
     support_service = SupportService(db)
 
@@ -146,6 +148,7 @@ def create_application() -> Application:
     application.bot_data["db"] = db
     application.bot_data["user_service"] = user_service
     application.bot_data["ledger_service"] = ledger_service
+    application.bot_data["gpc_coupon_service"] = gpc_coupon_service
     application.bot_data["order_service"] = order_service
     application.bot_data["google_play_service"] = google_play_service
     application.bot_data["payout_service"] = payout_service

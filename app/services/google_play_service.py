@@ -5,6 +5,7 @@ typed error classification, token hashing, and secret protection.
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 import hashlib
 import logging
@@ -47,6 +48,8 @@ class VerificationResult:
     product_id: Optional[str] = None
     purchase_token: Optional[str] = None
     order_state: Optional[str] = None
+    list_price: Optional[Decimal] = None
+    total_price: Optional[Decimal] = None
 
 
 def hash_token(token: str) -> str:
@@ -565,6 +568,9 @@ class GooglePlayService:
         if line_items and isinstance(line_items, list):
             product_id = line_items[0].get("productId")
 
+        from app.services.gpc_coupon_service import GpcCouponService
+        list_price, total_price = GpcCouponService().extract_order_prices(response) if response else (None, None)
+
         sanitized_details = {
             "order_id": api_order_id,
             "package_name": matched_pkg,
@@ -573,6 +579,8 @@ class GooglePlayService:
             "has_refund_details": bool(refund_details),
             "purchase_time_millis": purchase_time,
             "line_items_count": len(line_items),
+            "list_price": str(list_price) if list_price is not None else None,
+            "total_price": str(total_price) if total_price is not None else None,
         }
 
         # Check Order ID match
@@ -658,6 +666,8 @@ class GooglePlayService:
                     consumption_state=product_res.consumption_state,
                     acknowledgement_state=product_res.acknowledgement_state,
                     sanitized_details=sanitized_details,
+                    list_price=list_price,
+                    total_price=total_price,
                 )
 
             # If no purchase_token returned, orders.get state PROCESSED confirms the order authoritatively
@@ -672,6 +682,8 @@ class GooglePlayService:
                 order_state=order_state,
                 purchase_time_millis=purchase_time,
                 sanitized_details=sanitized_details,
+                list_price=list_price,
+                total_price=total_price,
             )
 
         elif order_state == "CANCELED":
