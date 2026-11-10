@@ -8,43 +8,94 @@ from app.localization.messages import get_message
 
 
 def get_main_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
-    """Builds the complete 16-button User Main Menu."""
+    """
+    Builds the approved 11-button User Main Menu:
+    Row 1 (full-width): Submit Order
+    Row 2: My Orders | My Balance
+    Row 3: Withdraw | History
+    Row 4: Rewards & Rates | Refer & Earn
+    Row 5: My Profile | Language
+    Row 6: Contact Admin | Help & Rules
+    """
     buttons = [
-        # Orders Section
+        # Row 1: Full-width Submit Order at the very top
         [
             InlineKeyboardButton(get_message("btn_submit_order", lang), callback_data="menu:submit_order"),
-            InlineKeyboardButton(get_message("btn_my_orders", lang), callback_data="menu:my_orders"),
         ],
-        # Wallet & Earnings Section
+        # Row 2: My Orders | My Balance
         [
+            InlineKeyboardButton(get_message("btn_my_orders", lang), callback_data="menu:my_orders"),
             InlineKeyboardButton(get_message("btn_my_balance", lang), callback_data="menu:my_balance"),
-            InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"),
         ],
+        # Row 3: Withdraw | History
+        [
+            InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"),
+            InlineKeyboardButton(get_message("btn_history", lang), callback_data="menu:history"),
+        ],
+        # Row 4: Rewards & Rates | Refer & Earn
+        [
+            InlineKeyboardButton(get_message("btn_rewards_rates", lang), callback_data="menu:rewards_rates"),
+            InlineKeyboardButton(get_message("btn_refer_earn", lang), callback_data="menu:refer_earn"),
+        ],
+        # Row 5: My Profile | Language
+        [
+            InlineKeyboardButton(get_message("btn_my_profile", lang), callback_data="menu:my_profile"),
+            InlineKeyboardButton(get_message("btn_change_language", lang), callback_data="menu:change_language"),
+        ],
+        # Row 6: Contact Admin | Help & Rules
+        [
+            InlineKeyboardButton(get_message("btn_contact_admin", lang), callback_data="menu:contact_admin"),
+            InlineKeyboardButton(get_message("btn_help_rules", lang), callback_data="menu:help_rules"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_history_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for the History submenu (Payment History, Transaction History, Back to Main Menu)."""
+    buttons = [
         [
             InlineKeyboardButton(get_message("btn_payment_history", lang), callback_data="menu:payment_history"),
             InlineKeyboardButton(get_message("btn_transaction_history", lang), callback_data="menu:transaction_history"),
         ],
         [
-            InlineKeyboardButton(get_message("btn_withdrawal_history", lang), callback_data="menu:withdrawal_history"),
-            InlineKeyboardButton(get_message("btn_rewards_rates", lang), callback_data="menu:rewards_rates"),
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
         ],
-        # Profile & Growth Section
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_history_back_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Navigation keyboard from history screens back to History hub or Main Menu."""
+    buttons = [
         [
-            InlineKeyboardButton(get_message("btn_my_profile", lang), callback_data="menu:my_profile"),
-            InlineKeyboardButton(get_message("btn_refer_earn", lang), callback_data="menu:refer_earn"),
+            InlineKeyboardButton("⬅️ " + get_message("btn_history", lang), callback_data="menu:history"),
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
         ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_help_rules_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for the Help & Rules submenu (Help & FAQ, Terms & Rules, Back to Main Menu)."""
+    buttons = [
         [
-            InlineKeyboardButton(get_message("btn_payment_method", lang), callback_data="menu:payment_method"),
-            InlineKeyboardButton(get_message("btn_notification_settings", lang), callback_data="menu:notification_settings"),
-        ],
-        # Support & Settings Section
-        [
-            InlineKeyboardButton(get_message("btn_change_language", lang), callback_data="menu:change_language"),
             InlineKeyboardButton(get_message("btn_help_faq", lang), callback_data="menu:help_faq"),
+            InlineKeyboardButton(get_message("btn_terms_rules", lang), callback_data="menu:terms_rules"),
         ],
         [
-            InlineKeyboardButton(get_message("btn_terms_rules", lang), callback_data="menu:terms_rules"),
-            InlineKeyboardButton(get_message("btn_contact_support", lang), callback_data="menu:contact_support"),
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_help_rules_back_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Navigation keyboard from help/terms screens back to Help & Rules hub or Main Menu."""
+    buttons = [
+        [
+            InlineKeyboardButton("⬅️ " + get_message("btn_help_rules", lang), callback_data="menu:help_rules"),
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
         ],
     ]
     return InlineKeyboardMarkup(buttons)

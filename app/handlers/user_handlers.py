@@ -15,6 +15,10 @@ from app.localization.messages import get_message
 from app.handlers.keyboards import (
     get_main_menu_keyboard,
     get_back_to_menu_keyboard,
+    get_history_keyboard,
+    get_history_back_keyboard,
+    get_help_rules_keyboard,
+    get_help_rules_back_keyboard,
 )
 from app.services.user_service import UserService
 from app.services.order_service import OrderService
@@ -182,7 +186,7 @@ async def show_transaction_history(update: Update, context: ContextTypes.DEFAULT
             )
         msg = "\n".join(lines)
 
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_history_back_keyboard(lang)
     if query:
         await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
     elif update.effective_message:
@@ -213,7 +217,7 @@ async def show_payment_history(update: Update, context: ContextTypes.DEFAULT_TYP
             )
         msg = "\n".join(lines)
 
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_history_back_keyboard(lang)
     if query:
         await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
     elif update.effective_message:
@@ -328,22 +332,55 @@ async def toggle_notifications_handler(update: Update, context: ContextTypes.DEF
         await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
+async def show_history_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the History Submenu (Payment History, Transaction History, Back to Main Menu)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("history_menu_text", lang)
+    reply_markup = get_history_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_help_rules_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the Help & Rules Submenu (Help & FAQ, Terms & Rules, Back to Main Menu)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("help_rules_menu_text", lang)
+    reply_markup = get_help_rules_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_contact_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Direct communication with admin (@PlayOrderSupport), zero ticket system."""
+    await show_contact_support(update, context)
+
+
 async def show_help_faq(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     lang = get_user_lang(update, context)
     text = get_message("help_faq_text", lang)
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_help_rules_back_keyboard(lang)
     if query:
         await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
 async def show_terms_rules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     lang = get_user_lang(update, context)
     text = get_message("terms_rules_text", lang)
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_help_rules_back_keyboard(lang)
     if query:
         await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
 async def show_contact_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -353,6 +390,8 @@ async def show_contact_support(update: Update, context: ContextTypes.DEFAULT_TYP
     reply_markup = get_back_to_menu_keyboard(lang)
     if query:
         await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
 async def show_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

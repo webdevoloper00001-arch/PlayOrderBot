@@ -89,11 +89,33 @@ class TestLocalization(unittest.TestCase):
         self.assertEqual(msg, "[non_existent_key_12345]")
 
     def test_main_menu_keyboard_structure(self):
-        """Verifies that all 16 required User buttons are present."""
+        """Verifies that all 11 approved User buttons with exact 6-row layout are present."""
         for lang in ("bn", "en", "zh"):
             kb = get_main_menu_keyboard(lang)
+            self.assertEqual(len(kb.inline_keyboard), 6, "Main menu must have exactly 6 rows")
+            # Row 1: Submit Order full-width (1 button)
+            self.assertEqual(len(kb.inline_keyboard[0]), 1)
+            self.assertEqual(kb.inline_keyboard[0][0].callback_data, "menu:submit_order")
+            # Rows 2 to 6: 2 buttons per row
+            for r in range(1, 6):
+                self.assertEqual(len(kb.inline_keyboard[r]), 2, f"Row {r+1} must contain exactly 2 buttons")
             total_buttons = sum(len(row) for row in kb.inline_keyboard)
-            self.assertEqual(total_buttons, 16)
+            self.assertEqual(total_buttons, 11)
+            callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+            expected_callbacks = [
+                "menu:submit_order",
+                "menu:my_orders",
+                "menu:my_balance",
+                "menu:withdraw",
+                "menu:history",
+                "menu:rewards_rates",
+                "menu:refer_earn",
+                "menu:my_profile",
+                "menu:change_language",
+                "menu:contact_admin",
+                "menu:help_rules",
+            ]
+            self.assertEqual(callbacks, expected_callbacks)
 
     def test_admin_dashboard_keyboard_structure(self):
         """Verifies that all 20 required Admin buttons + Exit button are present."""

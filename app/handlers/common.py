@@ -30,6 +30,9 @@ from app.handlers.user_handlers import (
     show_terms_rules,
     show_contact_support,
     toggle_notifications_handler,
+    show_history_menu,
+    show_help_rules_menu,
+    show_contact_admin,
 )
 from app.handlers.admin_handlers import (
     admin_dashboard,
@@ -217,11 +220,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # 3. User Feature Screens (All 16 User features mapped)
+    # 3. User Feature Screens (All User features mapped)
     user_screen_map = {
         "menu:my_profile": show_profile,
         "menu:my_balance": show_balance,
         "menu:my_orders": show_my_orders,
+        "menu:history": show_history_menu,
+        "menu:help_rules": show_help_rules_menu,
+        "menu:contact_admin": show_contact_admin,
         "menu:transaction_history": show_transaction_history,
         "menu:payment_history": show_payment_history,
         "menu:withdrawal_history": show_withdrawal_history,

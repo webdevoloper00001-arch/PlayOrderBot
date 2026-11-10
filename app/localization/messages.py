@@ -45,6 +45,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_notification_settings": "🔔 নোটিফিকেশন সেটিংস",
         "btn_withdrawal_history": "📑 উত্তোলন ইতিহাস",
         "btn_refer_earn": "🎁 রেফার ও ইনকাম",
+        "btn_history": "📜 ইতিহাস",
+        "btn_contact_admin": "📞 অ্যাডমিন যোগাযোগ",
+        "btn_help_rules": "ℹ️ সাহায্য ও নিয়মাবলি",
 
         "onboarding_welcome": (
             "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
@@ -153,6 +156,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "যেকোনো প্রশ্ন, অভিযোগ বা তদন্তের জন্য অ্যাডমিন টিমের সাথে যোগাযোগ করুন:\n\n"
             "• টেলিগ্রাম সাপোর্ট: @PlayOrderSupport\n"
             "• হেল্পডেস্ক সময়: প্রতিদিন সকাল ১০টা থেকে রাত ১০টা পর্যন্ত"
+        ),
+        "history_menu_text": (
+            "📜 **ইতিহাস হাব (History)**\n\n"
+            "আপনি কোন হিস্ট্রি দেখতে চান তা নিচের অপশন থেকে নির্বাচন করুন:"
+        ),
+        "help_rules_menu_text": (
+            "ℹ️ **সাহায্য ও প্ল্যাটফর্ম নিয়মাবলি (Help & Rules)**\n\n"
+            "সহায়তা পেতে বা প্ল্যাটফর্মের নিয়মাবলি জানতে নিচের অপশনটি বেছে নিন:"
         ),
 
         "submit_order_intro": (
@@ -297,6 +308,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_notification_settings": "🔔 Notification Settings",
         "btn_withdrawal_history": "📑 Withdrawal History",
         "btn_refer_earn": "🎁 Refer & Earn",
+        "btn_history": "📜 History",
+        "btn_contact_admin": "📞 Contact Admin",
+        "btn_help_rules": "ℹ️ Help & Rules",
 
         "onboarding_welcome": (
             "👋 **Welcome to PlayOrderBot!**\n\n"
@@ -405,6 +419,14 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "For inquiries, order investigations, or dispute assistance, contact the support team:\n\n"
             "• Telegram Support: @PlayOrderSupport\n"
             "• Operating Hours: 10:00 AM - 10:00 PM (Daily)"
+        ),
+        "history_menu_text": (
+            "📜 **History Hub**\n\n"
+            "Please select which history you would like to view:"
+        ),
+        "help_rules_menu_text": (
+            "ℹ️ **Help & Operating Rules**\n\n"
+            "Please select an option below to view FAQs or operational terms:"
         ),
 
         "submit_order_intro": (
@@ -549,6 +571,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_notification_settings": "🔔 通知设置",
         "btn_withdrawal_history": "📑 提现记录",
         "btn_refer_earn": "🎁 邀请返利",
+        "btn_history": "📜 历史记录",
+        "btn_contact_admin": "📞 联系管理员",
+        "btn_help_rules": "ℹ️ 帮助与规则",
 
         "onboarding_welcome": (
             "👋 **欢迎使用 PlayOrderBot！**\n\n"

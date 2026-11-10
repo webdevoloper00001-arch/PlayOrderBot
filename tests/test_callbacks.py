@@ -26,32 +26,27 @@ def run_async(coro):
 
 class TestCallbacks(unittest.TestCase):
     def test_all_user_callbacks_have_routes(self):
-        """Verifies that all 16 buttons from the user main menu have mapped targets."""
+        """Verifies that all 11 approved buttons from the user main menu have mapped targets and exact layout."""
         kb = get_main_menu_keyboard("en")
         user_callbacks = []
         for row in kb.inline_keyboard:
             for btn in row:
                 user_callbacks.append(btn.callback_data)
 
-        self.assertEqual(len(user_callbacks), 16)
+        self.assertEqual(len(user_callbacks), 11)
 
         expected_callbacks = {
             "menu:submit_order",
             "menu:my_orders",
             "menu:my_balance",
             "menu:withdraw",
-            "menu:payment_history",
-            "menu:transaction_history",
-            "menu:my_profile",
+            "menu:history",
             "menu:rewards_rates",
-            "menu:change_language",
-            "menu:help_faq",
-            "menu:terms_rules",
-            "menu:contact_support",
-            "menu:payment_method",
-            "menu:notification_settings",
-            "menu:withdrawal_history",
             "menu:refer_earn",
+            "menu:my_profile",
+            "menu:change_language",
+            "menu:contact_admin",
+            "menu:help_rules",
         }
 
         self.assertEqual(set(user_callbacks), expected_callbacks)
