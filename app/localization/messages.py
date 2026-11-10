@@ -48,6 +48,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_history": "📜 ইতিহাস",
         "btn_contact_admin": "📞 অ্যাডমিন যোগাযোগ",
         "btn_help_rules": "ℹ️ সাহায্য ও নিয়মাবলি",
+        "btn_withdraw_methods": "💳 উত্তোলন মাধ্যম",
 
         "onboarding_welcome": (
             "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
@@ -88,16 +89,26 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_header": "📋 **প্রধান মেনু (Main Menu)**\n\nদয়া করে একটি অপশন নির্বাচন করুন:",
 
         "profile_card": (
-            "👤 **আমার প্রোফাইল**\n\n"
-            "• নাম: {name}\n"
-            "• ইউজারনেম: @{username}\n"
-            "• টেলিগ্রাম আইডি: `{telegram_id}`\n"
-            "• অ্যাকাউন্ট স্ট্যাটাস: **{status}**\n"
-            "• ভাষা: {language}\n"
-            "• ডিফল্ট ওয়ালেট: {wallet_info}\n"
-            "• নোটিফিকেশন: {notifications}\n"
-            "• সফল রেফারেল: {referrals} জন\n"
-            "• যোগদানের তারিখ: {created_at}"
+            "👤 {user_full_name}\n\n"
+            "🆔 টেলিগ্রাম আইডি (Telegram ID): `{telegram_id}`\n\n"
+            "ইউজারনেম (Username): {username_display}\n\n"
+            "💱 **Rates (রেট সমূহ):**\n\n"
+            "- GPC: {gpc_rate} BDT\n"
+            "- Coupon: {coupon_rate} BDT\n"
+            "- প্রতি ১ ইউনিট (Per 1 unit)\n\n"
+            "✅ **Available (উপলব্ধ ব্যালান্স):**\n\n"
+            "- GPC: `{available_gpc}`\n"
+            "- Coupon: `{available_coupon}`\n"
+            "- Total (সর্বমোট): `{total_available_bdt}` BDT\n\n"
+            "Use Withdraw Balance option from menu to get payment.\n\n"
+            "↩️ **Refunded (deducted after a refund) / রিফান্ডকৃত:**\n\n"
+            "- GPC: `{refunded_gpc}`\n"
+            "- Coupon: `{refunded_coupon}`\n\n"
+            "💳 **Payment methods (পেমেন্ট মাধ্যম):**\n\n"
+            "**Binance ⭐ Preferred**\n\n"
+            "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n\n"
+            "UID: {binance_uid_display}\n\n"
+            "Username: {binance_username_display}"
         ),
         "balance_card": (
             "💰 **আমার অ্যাকাউন্টের ব্যালান্স**\n\n"
@@ -164,6 +175,29 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "help_rules_menu_text": (
             "ℹ️ **সাহায্য ও প্ল্যাটফর্ম নিয়মাবলি (Help & Rules)**\n\n"
             "সহায়তা পেতে বা প্ল্যাটফর্মের নিয়মাবলি জানতে নিচের অপশনটি বেছে নিন:"
+        ),
+        "withdraw_methods_info": (
+            "💳 **সমর্থিত উত্তোলন মাধ্যম সমূহ (Withdrawal Methods)**\n\n"
+            "PlayOrderBot-এ অনুমোদিত ব্যালান্স উত্তোলনের জন্য নিচের ৪টি মাধ্যম সমর্থিত:\n\n"
+            "১. **বিকাশ (bKash) 📱**\n"
+            "• প্রয়োজনীয় তথ্য: ১১ ডিজিটের পার্সোনাল বিকাশ মোবাইল নম্বর (যেমন: `01XXXXXXXXX`)।\n"
+            "• অ্যাকাউন্টের ধরন: শুধুমাত্র পার্সোনাল অ্যাকাউন্ট (এজেন্ট বা মার্চেন্ট নম্বর সমর্থিত নয়)।\n"
+            "• মুদ্রা: BDT (বাংলাদেশি টাকা)।\n\n"
+            "২. **নগদ (Nagad) 📱**\n"
+            "• প্রয়োজনীয় তথ্য: ১১ ডিজিটের পার্সোনাল নগদ মোবাইল নম্বর (যেমন: `01XXXXXXXXX`)।\n"
+            "• অ্যাকাউন্টের ধরন: শুধুমাত্র পার্সোনাল অ্যাকাউন্ট (এজেন্ট বা মার্চেন্ট নম্বর সমর্থিত নয়)।\n"
+            "• মুদ্রা: BDT (বাংলাদেশি টাকা)।\n\n"
+            "৩. **Binance UID ⭐ প্রিফার্ড**\n"
+            "• প্রয়োজনীয় তথ্য: বাইন্যান্সের নিউমেরিক ইউজার আইডি (UID) এবং বাইন্যান্স ইউজারনেম।\n"
+            "• উত্তোলনের নিয়ম: পেন্ডিং পেমেন্ট থেকে প্রতি ১ USDT এর জন্য ১২৯ BDT হিসাবে প্রদান।\n"
+            "• সুবিধা: বাইন্যান্স পে-এর মাধ্যমে দ্রুত ও জিরো ফি-তে সরাসরি ট্রান্সফার।\n\n"
+            "৪. **USDT BEP20 💎 (BNB Smart Chain)**\n"
+            "• প্রয়োজনীয় তথ্য: BEP20 সাপোর্টেড USDT ডিপোজিট ওয়ালেট অ্যাড্রেস (`0x...` দিয়ে শুরু)।\n"
+            "• ⚠️ **জরুরি নেটওয়ার্ক সতর্কতা (STRICT NETWORK REQUIREMENT):**\n"
+            "  - নেটওয়ার্ক: **শুধুমাত্র BEP20 (BNB Smart Chain / BSC)** সমর্থিত।\n"
+            "  - **TRC20 (Tron) বা ERC20 (Ethereum) কোনোভাবেই সমর্থিত নয়।**\n"
+            "  - ভুল নেটওয়ার্কের (TRC20 বা ERC20) অ্যাড্রেস প্রদান করলে তহবিল স্থায়ীভাবে নষ্ট হয়ে যাবে এবং কোনোভাবেই উদ্ধার করা সম্ভব হবে না।\n\n"
+            "ℹ️ *বিশেষ দ্রষ্টব্য: এটি শুধুমাত্র তথ্য প্রদর্শনের জন্য। ব্যালান্স উত্তোলনের জন্য প্রধান মেনু থেকে **টাকা উত্তোলন (Withdraw)** বাটন ব্যবহার করুন।*"
         ),
 
         "submit_order_intro": (
@@ -311,6 +345,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_history": "📜 History",
         "btn_contact_admin": "📞 Contact Admin",
         "btn_help_rules": "ℹ️ Help & Rules",
+        "btn_withdraw_methods": "💳 Withdraw Methods",
 
         "onboarding_welcome": (
             "👋 **Welcome to PlayOrderBot!**\n\n"
@@ -351,16 +386,26 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_header": "📋 **Main Menu**\n\nPlease select an option:",
 
         "profile_card": (
-            "👤 **My User Profile**\n\n"
-            "• Name: {name}\n"
-            "• Username: @{username}\n"
-            "• Telegram ID: `{telegram_id}`\n"
-            "• Account Status: **{status}**\n"
-            "• Language: {language}\n"
-            "• Default Wallet: {wallet_info}\n"
-            "• Notifications: {notifications}\n"
-            "• Successful Referrals: {referrals}\n"
-            "• Member Since: {created_at}"
+            "👤 {user_full_name}\n\n"
+            "🆔 Telegram ID: `{telegram_id}`\n\n"
+            "Username: {username_display}\n\n"
+            "💱 **Rates:**\n\n"
+            "- GPC: {gpc_rate} BDT\n"
+            "- Coupon: {coupon_rate} BDT\n"
+            "- Per 1 unit\n\n"
+            "✅ **Available:**\n\n"
+            "- GPC: `{available_gpc}`\n"
+            "- Coupon: `{available_coupon}`\n"
+            "- Total: `{total_available_bdt}` BDT\n\n"
+            "Use Withdraw Balance option from menu to get payment.\n\n"
+            "↩️ **Refunded (deducted after a refund):**\n\n"
+            "- GPC: `{refunded_gpc}`\n"
+            "- Coupon: `{refunded_coupon}`\n\n"
+            "💳 **Payment methods:**\n\n"
+            "**Binance ⭐ Preferred**\n\n"
+            "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n\n"
+            "UID: {binance_uid_display}\n\n"
+            "Username: {binance_username_display}"
         ),
         "balance_card": (
             "💰 **Account Financial Balance**\n\n"
@@ -427,6 +472,29 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "help_rules_menu_text": (
             "ℹ️ **Help & Operating Rules**\n\n"
             "Please select an option below to view FAQs or operational terms:"
+        ),
+        "withdraw_methods_info": (
+            "💳 **Supported Withdrawal Methods**\n\n"
+            "PlayOrderBot supports 4 payout methods for disbursing approved user earnings:\n\n"
+            "1. **bKash 📱**\n"
+            "• Required Information: 11-digit Personal bKash mobile number (e.g., `01XXXXXXXXX`).\n"
+            "• Account Type: Personal account only (Agent or Merchant numbers are not supported).\n"
+            "• Currency: BDT.\n\n"
+            "2. **Nagad 📱**\n"
+            "• Required Information: 11-digit Personal Nagad mobile number (e.g., `01XXXXXXXXX`).\n"
+            "• Account Type: Personal account only (Agent or Merchant numbers are not supported).\n"
+            "• Currency: BDT.\n\n"
+            "3. **Binance UID ⭐ Preferred**\n"
+            "• Required Information: Binance Numeric User ID (UID) and Binance account username.\n"
+            "• Payout Rule: Disbursed at 129 BDT per 1 USDT from pending payment balance.\n"
+            "• Advantage: Instant, zero-fee direct internal Binance transfer.\n\n"
+            "4. **USDT BEP20 💎 (BNB Smart Chain)**\n"
+            "• Required Information: Valid BEP20-compatible USDT deposit address (starts with `0x...`).\n"
+            "• ⚠️ **CRITICAL NETWORK REQUIREMENT:**\n"
+            "  - Supported Network: **BEP20 (BNB Smart Chain / BSC) ONLY**.\n"
+            "  - **TRC20 (Tron) and ERC20 (Ethereum) are STRICTLY NOT SUPPORTED.**\n"
+            "  - Submitting a TRC20 or ERC20 address will result in irreversible transaction failure and permanent loss of funds.\n\n"
+            "ℹ️ *Note: This screen is for informational purposes only. To submit a withdrawal request, please use the **Withdraw** option from the Main Menu.*"
         ),
 
         "submit_order_intro": (
@@ -574,6 +642,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_history": "📜 历史记录",
         "btn_contact_admin": "📞 联系管理员",
         "btn_help_rules": "ℹ️ 帮助与规则",
+        "btn_withdraw_methods": "💳 提现方式",
 
         "onboarding_welcome": (
             "👋 **欢迎使用 PlayOrderBot！**\n\n"
@@ -614,16 +683,26 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "menu_header": "📋 **主菜单 (Main Menu)**\n\n请选择一个选项：",
 
         "profile_card": (
-            "👤 **个人资料**\n\n"
-            "• 姓名：{name}\n"
-            "• 用户名：@{username}\n"
-            "• Telegram ID：`{telegram_id}`\n"
-            "• 账户状态：**{status}**\n"
-            "• 当前语言：{language}\n"
-            "• 默认钱包：{wallet_info}\n"
-            "• 消息通知：{notifications}\n"
-            "• 成功推荐：{referrals} 人\n"
-            "• 注册时间：{created_at}"
+            "👤 {user_full_name}\n\n"
+            "🆔 Telegram ID: `{telegram_id}`\n\n"
+            "Username: {username_display}\n\n"
+            "💱 **Rates (汇率):**\n\n"
+            "- GPC: {gpc_rate} BDT\n"
+            "- Coupon: {coupon_rate} BDT\n"
+            "- 每 1 单位 (Per 1 unit)\n\n"
+            "✅ **Available (可用余额):**\n\n"
+            "- GPC: `{available_gpc}`\n"
+            "- Coupon: `{available_coupon}`\n"
+            "- Total: `{total_available_bdt}` BDT\n\n"
+            "Use Withdraw Balance option from menu to get payment.\n\n"
+            "↩️ **Refunded (deducted after a refund):**\n\n"
+            "- GPC: `{refunded_gpc}`\n"
+            "- Coupon: `{refunded_coupon}`\n\n"
+            "💳 **Payment methods (支付方式):**\n\n"
+            "**Binance ⭐ Preferred**\n\n"
+            "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n\n"
+            "UID: {binance_uid_display}\n\n"
+            "Username: {binance_username_display}"
         ),
         "balance_card": (
             "💰 **账户资金余额**\n\n"

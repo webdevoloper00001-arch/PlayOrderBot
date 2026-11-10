@@ -3,6 +3,7 @@ User feature handlers for all 16 user buttons and interactive workflows.
 Includes Order Submission, Balance Inquiries, Withdrawals, Profiles, and Settings.
 """
 
+from decimal import Decimal
 import logging
 import re
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -59,29 +60,96 @@ async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     lang = get_user_lang(update, context)
     us: UserService = context.bot_data["user_service"]
+    ss: Optional[SettingsService] = context.bot_data.get("settings_service")
 
-    profile = us.get_or_create_user(user.id, user.username, user.first_name)
-    referrals = us.count_referrals(user.id)
+    user_id_val = user.id if (user and isinstance(getattr(user, "id", None), int)) else 0
+    username_val = user.username if (user and isinstance(getattr(user, "username", None), str)) else None
+    first_name_val = user.first_name if (user and isinstance(getattr(user, "first_name", None), str)) else None
 
-    wallet_info = (
-        f"{profile.get('default_payment_method', 'N/A')} ({profile.get('default_wallet_number', 'None')})"
-        if profile.get("default_wallet_number")
-        else ("সেট করা নেই" if lang == "bn" else "Not Configured")
+    profile = us.get_or_create_user(
+        user_id_val,
+        username_val,
+        first_name_val,
     )
-    notif_text = "সক্রিয় (Active)" if profile.get("notifications_enabled") else "নিষ্ক্রিয় (Disabled)"
+    user_id = profile["id"]
+
+    # 1. User Information (Actual Telegram account details)
+    fn = getattr(user, "full_name", None) if user else None
+    if isinstance(fn, str) and fn.strip():
+        user_full_name = fn.strip()
+    elif user and isinstance(getattr(user, "first_name", None), str) and user.first_name.strip():
+        last = user.last_name if isinstance(getattr(user, "last_name", None), str) else ""
+        user_full_name = f"{user.first_name} {last}".strip()
+    else:
+        user_full_name = profile.get("first_name") or "User"
+
+    telegram_id = profile["telegram_id"]
+
+    raw_uname = getattr(user, "username", None) if user else profile.get("username")
+    username = raw_uname if (isinstance(raw_uname, str) and raw_uname.strip()) else profile.get("username")
+    if username and isinstance(username, str) and username.strip():
+        clean_uname = username.strip().lstrip("@")
+        username_display = f"`@{clean_uname}`"
+    else:
+        username_display = "None" if lang == "en" else "সেট নেই (None)"
+
+    # 2. Configurable Display Rates
+    gpc_rate = ss.get_int("profile_rate_gpc_bdt", 85) if ss else 85
+    coupon_rate = ss.get_int("profile_rate_coupon_bdt", 75) if ss else 75
+    binance_rate = ss.get_int("binance_usdt_bdt_rate", 129) if ss else 129
+
+    # 3. Available and Refunded Product Balances
+    product_balances = us.get_user_product_balances(user_id)
+    available_gpc_val = product_balances.get("available_gpc", 0)
+    available_coupon_val = product_balances.get("available_coupon", 0)
+    refunded_gpc_val = product_balances.get("refunded_gpc", 0)
+    refunded_coupon_val = product_balances.get("refunded_coupon", 0)
+
+    total_calc = (float(available_gpc_val) * gpc_rate) + (float(available_coupon_val) * coupon_rate)
+    if isinstance(available_gpc_val, int) and isinstance(available_coupon_val, int) and float(total_calc).is_integer():
+        total_available_bdt_val = int(total_calc)
+    else:
+        total_available_bdt_val = total_calc
+
+    def _fmt_amount(val):
+        if isinstance(val, int):
+            return f"{val}"
+        elif isinstance(val, (float, Decimal)):
+            return f"{float(val):.2f}"
+        return str(val)
+
+    available_gpc = _fmt_amount(available_gpc_val)
+    available_coupon = _fmt_amount(available_coupon_val)
+    total_available_bdt = _fmt_amount(total_available_bdt_val)
+    refunded_gpc = _fmt_amount(refunded_gpc_val)
+    refunded_coupon = _fmt_amount(refunded_coupon_val)
+
+    # 4. Actual Saved Binance Payment Details
+    binance_uid = profile.get("binance_uid")
+    if not binance_uid and profile.get("default_payment_method") == "Binance":
+        binance_uid = profile.get("default_wallet_number")
+    binance_username = profile.get("binance_username")
+
+    not_added_text = "Not Added" if lang == "en" else "যুক্ত করা হয়নি (Not Added)"
+    binance_uid_display = f"`{binance_uid}`" if binance_uid else not_added_text
+    binance_username_display = f"`{binance_username}`" if binance_username else not_added_text
 
     text = get_message(
         "profile_card",
         lang,
-        name=profile.get("first_name") or "User",
-        username=profile.get("username") or "none",
-        telegram_id=profile["telegram_id"],
-        status=profile.get("account_status", "ACTIVE"),
-        language="বাংলা 🇧🇩" if profile.get("language") == "bn" else "English 🇺🇸",
-        wallet_info=wallet_info,
-        notifications=notif_text,
-        referrals=referrals,
-        created_at=str(profile.get("created_at", "N/A"))[:10],
+        user_full_name=user_full_name,
+        telegram_id=telegram_id,
+        username_display=username_display,
+        gpc_rate=gpc_rate,
+        coupon_rate=coupon_rate,
+        binance_rate=binance_rate,
+        available_gpc=available_gpc,
+        available_coupon=available_coupon,
+        total_available_bdt=total_available_bdt,
+        refunded_gpc=refunded_gpc,
+        refunded_coupon=refunded_coupon,
+        binance_uid_display=binance_uid_display,
+        binance_username_display=binance_username_display,
     )
     reply_markup = get_back_to_menu_keyboard(lang)
     if query:
@@ -425,6 +493,18 @@ async def show_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
+async def show_withdraw_methods(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the dedicated informational screen for supported withdrawal methods (bKash, Nagad, Binance UID, USDT BEP20)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("withdraw_methods_info", lang)
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
 # ==============================================================================
 # Order Submission Conversation Flow (4 Steps)
 # ==============================================================================
@@ -620,7 +700,8 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return ConversationHandler.END
 
     if msg == "VERIFIED":
-        reward_bdt = f"{reward_paisa / 100.0:.2f}"
+        final_paisa = order_row.get("reward_amount_minor", reward_paisa) if order_row else reward_paisa
+        reward_bdt = f"{final_paisa / 100.0:.2f}"
         ack_text = get_message("order_verified_success", lang, order_code=order_row["order_code"], reward_bdt=reward_bdt)
     elif msg == "REJECTED_BY_API":
         ack_text = get_message("order_rejected_api", lang)

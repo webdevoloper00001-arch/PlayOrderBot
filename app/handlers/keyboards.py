@@ -9,10 +9,10 @@ from app.localization.messages import get_message
 
 def get_main_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
     """
-    Builds the approved 11-button User Main Menu:
+    Builds the approved 12-button User Main Menu:
     Row 1 (full-width): Submit Order
     Row 2: My Orders | My Balance
-    Row 3: Withdraw | History
+    Row 3: Withdraw | Withdraw Methods | History
     Row 4: Rewards & Rates | Refer & Earn
     Row 5: My Profile | Language
     Row 6: Contact Admin | Help & Rules
@@ -27,9 +27,10 @@ def get_main_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
             InlineKeyboardButton(get_message("btn_my_orders", lang), callback_data="menu:my_orders"),
             InlineKeyboardButton(get_message("btn_my_balance", lang), callback_data="menu:my_balance"),
         ],
-        # Row 3: Withdraw | History
+        # Row 3: Withdraw | Withdraw Methods | History
         [
             InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"),
+            InlineKeyboardButton(get_message("btn_withdraw_methods", lang), callback_data="menu:withdraw_methods"),
             InlineKeyboardButton(get_message("btn_history", lang), callback_data="menu:history"),
         ],
         # Row 4: Rewards & Rates | Refer & Earn

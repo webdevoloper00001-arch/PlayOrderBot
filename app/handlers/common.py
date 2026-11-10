@@ -33,6 +33,7 @@ from app.handlers.user_handlers import (
     show_history_menu,
     show_help_rules_menu,
     show_contact_admin,
+    show_withdraw_methods,
 )
 from app.handlers.admin_handlers import (
     admin_dashboard,
@@ -228,6 +229,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "menu:history": show_history_menu,
         "menu:help_rules": show_help_rules_menu,
         "menu:contact_admin": show_contact_admin,
+        "menu:withdraw_methods": show_withdraw_methods,
         "menu:transaction_history": show_transaction_history,
         "menu:payment_history": show_payment_history,
         "menu:withdrawal_history": show_withdrawal_history,
@@ -274,7 +276,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await admin_map[data](update, context)
             return
 
-    if data.startswith("adm_appr_ord:") or data.startswith("adm_rej_ord:"):
+    if data.startswith("adm_appr_ord:") or data.startswith("adm_rej_ord:") or data.startswith("adm_ref_ord:"):
         await admin_order_decision(update, context)
         return
 

@@ -96,17 +96,21 @@ class TestLocalization(unittest.TestCase):
             # Row 1: Submit Order full-width (1 button)
             self.assertEqual(len(kb.inline_keyboard[0]), 1)
             self.assertEqual(kb.inline_keyboard[0][0].callback_data, "menu:submit_order")
-            # Rows 2 to 6: 2 buttons per row
-            for r in range(1, 6):
-                self.assertEqual(len(kb.inline_keyboard[r]), 2, f"Row {r+1} must contain exactly 2 buttons")
+            # Row 3: 3 buttons (Withdraw | Withdraw Methods | History), Rows 2, 4, 5, 6: 2 buttons
+            self.assertEqual(len(kb.inline_keyboard[1]), 2)
+            self.assertEqual(len(kb.inline_keyboard[2]), 3)
+            self.assertEqual(len(kb.inline_keyboard[3]), 2)
+            self.assertEqual(len(kb.inline_keyboard[4]), 2)
+            self.assertEqual(len(kb.inline_keyboard[5]), 2)
             total_buttons = sum(len(row) for row in kb.inline_keyboard)
-            self.assertEqual(total_buttons, 11)
+            self.assertEqual(total_buttons, 12)
             callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
             expected_callbacks = [
                 "menu:submit_order",
                 "menu:my_orders",
                 "menu:my_balance",
                 "menu:withdraw",
+                "menu:withdraw_methods",
                 "menu:history",
                 "menu:rewards_rates",
                 "menu:refer_earn",

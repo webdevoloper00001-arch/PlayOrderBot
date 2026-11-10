@@ -95,7 +95,7 @@ class TestOnboarding(unittest.TestCase):
             _, edit_kwargs = mock_query.edit_message_text.call_args
             reply_markup = edit_kwargs.get("reply_markup")
             total_buttons = sum(len(row) for row in reply_markup.inline_keyboard)
-            self.assertEqual(total_buttons, 11)  # Approved 11-button menu
+            self.assertEqual(total_buttons, 12)  # Approved 12-button menu
 
             # Verify database state
             u = self.user_service.get_user_by_telegram_id(9002)
@@ -127,9 +127,9 @@ class TestOnboarding(unittest.TestCase):
         # Must contain English welcome text
         self.assertIn("Welcome, John!", reply_text)
 
-        # Keyboard must be the approved 11-button Main Menu directly
+        # Keyboard must be the approved 12-button Main Menu directly
         total_buttons = sum(len(row) for row in reply_markup.inline_keyboard)
-        self.assertEqual(total_buttons, 11)
+        self.assertEqual(total_buttons, 12)
 
         # Menu contains Change Language button
         callbacks = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]

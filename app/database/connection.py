@@ -67,6 +67,18 @@ class Database:
                 "ALTER TABLE orders ADD COLUMN purchase_token_hash TEXT;",
                 "ALTER TABLE orders ADD COLUMN verification_data TEXT;",
                 "ALTER TABLE orders ADD COLUMN verified_at TIMESTAMP;",
+                "ALTER TABLE users ADD COLUMN binance_uid TEXT;",
+                "ALTER TABLE users ADD COLUMN binance_username TEXT;",
+                "ALTER TABLE users ADD COLUMN gpc_balance INTEGER DEFAULT 0;",
+                "ALTER TABLE users ADD COLUMN coupon_balance INTEGER DEFAULT 0;",
+                "ALTER TABLE users ADD COLUMN refunded_gpc INTEGER DEFAULT 0;",
+                "ALTER TABLE users ADD COLUMN refunded_coupon INTEGER DEFAULT 0;",
+                "ALTER TABLE orders ADD COLUMN item_type TEXT DEFAULT 'GPC';",
+                "ALTER TABLE orders ADD COLUMN quantity INTEGER DEFAULT 1;",
+                "ALTER TABLE orders ADD COLUMN list_price REAL;",
+                "ALTER TABLE orders ADD COLUMN total_price REAL;",
+                "ALTER TABLE orders ADD COLUMN rounded_amount REAL;",
+                "ALTER TABLE orders ADD COLUMN category_rate REAL;",
             ]
             for mig in migrations:
                 try:
@@ -90,6 +102,12 @@ class Database:
             "default_usd_bdt_rate": "60.0",
             "maintenance_mode": "false",
             "commission_rate_percent": "0",
+            "profile_rate_gpc_bdt": "85",
+            "profile_rate_coupon_bdt": "75",
+            "rate_gpc_bdt": "85",
+            "rate_coupon_bdt": "75",
+            "gpc_coupon_threshold_usd": "0.05",
+            "binance_usdt_bdt_rate": "129",
         }
         with self.transaction() as conn:
             for key, val in defaults.items():

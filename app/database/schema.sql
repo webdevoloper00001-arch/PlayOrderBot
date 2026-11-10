@@ -12,8 +12,14 @@ CREATE TABLE IF NOT EXISTS users (
     language TEXT DEFAULT 'bn',
     language_selected INTEGER DEFAULT 0,
     account_status TEXT DEFAULT 'ACTIVE', -- ACTIVE, SUSPENDED, TRUSTED
-    default_payment_method TEXT,          -- bKash, Nagad
+    default_payment_method TEXT,          -- bKash, Nagad, Binance
     default_wallet_number TEXT,
+    binance_uid TEXT,
+    binance_username TEXT,
+    gpc_balance INTEGER DEFAULT 0,
+    coupon_balance INTEGER DEFAULT 0,
+    refunded_gpc INTEGER DEFAULT 0,
+    refunded_coupon INTEGER DEFAULT 0,
     notifications_enabled INTEGER DEFAULT 1,
     referred_by INTEGER,                  -- telegram_id of referrer
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -34,6 +40,12 @@ CREATE TABLE IF NOT EXISTS orders (
     purchase_date TEXT,
     evidence_file_id TEXT,
     declaration_accepted INTEGER DEFAULT 1,
+    item_type TEXT DEFAULT 'GPC',
+    quantity INTEGER DEFAULT 1,
+    list_price REAL,
+    total_price REAL,
+    rounded_amount REAL,
+    category_rate REAL,
     submission_status TEXT DEFAULT 'PENDING_REVIEW', -- PENDING_REVIEW, NEEDS_INFORMATION, APPROVED, REJECTED, DUPLICATE, CANCELLED
     verification_status TEXT DEFAULT 'NOT_CHECKED',  -- NOT_CHECKED, MANUAL_REVIEW, GOOGLE_API_CONFIRMED, GOOGLE_API_FAILED, PURCHASE_PENDING, UNVERIFIABLE
     financial_status TEXT DEFAULT 'NOT_ELIGIBLE',    -- NOT_ELIGIBLE, AWAITING_CREDIT, CREDITED, REVERSED

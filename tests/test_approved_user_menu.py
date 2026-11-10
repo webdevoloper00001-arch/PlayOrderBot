@@ -93,10 +93,10 @@ class TestApprovedUserMenu(unittest.TestCase):
             self.assertEqual(len(rows[0]), 1, f"Row 1 must have exactly 1 button in {lang}")
             self.assertEqual(rows[0][0].callback_data, "menu:submit_order")
 
-            # Rows 2-6: exactly 2 buttons per row
+            # Rows 2, 4, 5, 6: 2 buttons per row; Row 3: 3 buttons (Withdraw | Withdraw Methods | History)
             expected_row_callbacks = [
                 ["menu:my_orders", "menu:my_balance"],
-                ["menu:withdraw", "menu:history"],
+                ["menu:withdraw", "menu:withdraw_methods", "menu:history"],
                 ["menu:rewards_rates", "menu:refer_earn"],
                 ["menu:my_profile", "menu:change_language"],
                 ["menu:contact_admin", "menu:help_rules"],
@@ -106,8 +106,8 @@ class TestApprovedUserMenu(unittest.TestCase):
                 actual_row = rows[idx]
                 self.assertEqual(
                     len(actual_row),
-                    2,
-                    f"Row {idx+1} must have exactly 2 buttons in {lang}, got {len(actual_row)}",
+                    len(expected),
+                    f"Row {idx+1} button count mismatch in {lang}: expected {len(expected)}, got {len(actual_row)}",
                 )
                 actual_cbs = [btn.callback_data for btn in actual_row]
                 self.assertEqual(
@@ -116,9 +116,9 @@ class TestApprovedUserMenu(unittest.TestCase):
                     f"Row {idx+1} callbacks mismatch in {lang}: expected {expected}, got {actual_cbs}",
                 )
 
-            # Total button count must be exactly 11
+            # Total button count must be exactly 12
             total_buttons = sum(len(row) for row in rows)
-            self.assertEqual(total_buttons, 11, f"Expected exactly 11 buttons in {lang}, got {total_buttons}")
+            self.assertEqual(total_buttons, 12, f"Expected exactly 12 buttons in {lang}, got {total_buttons}")
 
     def test_item_3_all_11_buttons_visible_and_labeled(self):
         """Verify all 11 buttons are visible and correctly labeled in English and Bengali."""
@@ -129,6 +129,7 @@ class TestApprovedUserMenu(unittest.TestCase):
         self.assertIn("📋 My Orders", en_labels)
         self.assertIn("💰 My Balance", en_labels)
         self.assertIn("💸 Withdraw", en_labels)
+        self.assertIn("💳 Withdraw Methods", en_labels)
         self.assertIn("📜 History", en_labels)
         self.assertIn("🏷️ Rewards & Rates", en_labels)
         self.assertIn("🎁 Refer & Earn", en_labels)
@@ -144,6 +145,7 @@ class TestApprovedUserMenu(unittest.TestCase):
         self.assertIn("📋 আমার অর্ডার", bn_labels)
         self.assertIn("💰 আমার ব্যালান্স", bn_labels)
         self.assertIn("💸 টাকা উত্তোলন", bn_labels)
+        self.assertIn("💳 উত্তোলন মাধ্যম", bn_labels)
         self.assertIn("📜 ইতিহাস", bn_labels)
         self.assertIn("🏷️ রিওয়ার্ড ও রেট", bn_labels)
         self.assertIn("🎁 রেফার ও ইনকাম", bn_labels)
@@ -153,17 +155,18 @@ class TestApprovedUserMenu(unittest.TestCase):
         self.assertIn("ℹ️ সাহায্য ও নিয়মাবলি", bn_labels)
 
     def test_item_4_navigation_for_every_button(self):
-        """Test routing for all 11 main menu buttons through callback_router."""
+        """Test routing for all main menu buttons through callback_router."""
         mock_user = MagicMock(id=8801, username="menu_tester", first_name="Rahim")
 
         # Callbacks that edit message directly via callback_router
         test_callbacks = [
             ("menu:my_orders", "My Orders"),
             ("menu:my_balance", "Balance"),
+            ("menu:withdraw_methods", "bKash"),
             ("menu:history", "History Hub"),
             ("menu:rewards_rates", "Reward"),
             ("menu:refer_earn", "Refer"),
-            ("menu:my_profile", "User Profile"),
+            ("menu:my_profile", "Telegram ID"),
             ("menu:change_language", "Select"),
             ("menu:contact_admin", "@PlayOrderSupport"),
             ("menu:help_rules", "Operating Rules"),
@@ -305,10 +308,10 @@ class TestApprovedUserMenu(unittest.TestCase):
         mock_query.edit_message_text.assert_awaited()
         reply_markup = mock_query.edit_message_text.call_args[1]["reply_markup"]
 
-        # Exactly 11 buttons in 6 rows
+        # Exactly 12 buttons in 6 rows
         self.assertEqual(len(reply_markup.inline_keyboard), 6)
         total_buttons = sum(len(row) for row in reply_markup.inline_keyboard)
-        self.assertEqual(total_buttons, 11)
+        self.assertEqual(total_buttons, 12)
         self.assertEqual(len(reply_markup.inline_keyboard[0]), 1)
         self.assertEqual(reply_markup.inline_keyboard[0][0].callback_data, "menu:submit_order")
 
@@ -353,7 +356,7 @@ class TestApprovedUserMenu(unittest.TestCase):
             kb = get_main_menu_keyboard(lang=lang)
             self.assertEqual(len(kb.inline_keyboard), 6)
             total_buttons = sum(len(row) for row in kb.inline_keyboard)
-            self.assertEqual(total_buttons, 11)
+            self.assertEqual(total_buttons, 12)
 
             # Ensure every button has non-empty text without error brackets
             for row in kb.inline_keyboard:
