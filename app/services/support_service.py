@@ -2,6 +2,7 @@
 Support tickets and dispute resolution service for PlayOrderBot.
 """
 
+from datetime import datetime
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -11,106 +12,175 @@ logger = logging.getLogger("PlayOrderBot.Services.Support")
 
 
 class SupportService:
-    def __init__(self, db: Database) -> None:
+    _runtime_tickets: List[Dict[str, Any]] = []
+    _runtime_disputes: List[Dict[str, Any]] = []
+
+    def __init__(self, db: Optional[Database] = None) -> None:
         self.db = db
 
     def create_ticket(
         self, user_id: int, subject: str, message: str
     ) -> Dict[str, Any]:
         ticket_code = f"TKT-{uuid.uuid4().hex[:8].upper()}"
-        with self.db.transaction() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO support_tickets (ticket_code, user_id, subject, message, status)
-                VALUES (?, ?, ?, ?, 'OPEN');
-                """,
-                (ticket_code, user_id, subject.strip(), message.strip()),
-            )
-            new_id = cursor.lastrowid
-            row = conn.execute("SELECT * FROM support_tickets WHERE id = ?;", (new_id,)).fetchone()
-            return dict(row)
+        ticket_dict = {
+            "id": len(self._runtime_tickets) + 1,
+            "ticket_code": ticket_code,
+            "user_id": user_id,
+            "subject": subject.strip(),
+            "message": message.strip(),
+            "status": "OPEN",
+            "admin_reply": None,
+            "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self._runtime_tickets.append(ticket_dict)
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO support_tickets (ticket_code, user_id, subject, message, status)
+                        VALUES (?, ?, ?, ?, 'OPEN');
+                        """,
+                        (ticket_code, user_id, subject.strip(), message.strip()),
+                    )
+                    new_id = cursor.lastrowid
+                    row = conn.execute("SELECT * FROM support_tickets WHERE id = ?;", (new_id,)).fetchone()
+                    return dict(row)
+            except Exception:
+                pass
+        return ticket_dict
 
     def list_user_tickets(self, user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
-        with self.db.get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT ?;",
-                (user_id, limit),
-            )
-            return [dict(r) for r in cursor.fetchall()]
+        if self.db is None:
+            user_tix = [t for t in self._runtime_tickets if t["user_id"] == user_id]
+            return list(reversed(user_tix[-limit:]))
+        try:
+            with self.db.get_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT ?;",
+                    (user_id, limit),
+                )
+                return [dict(r) for r in cursor.fetchall()]
+        except Exception:
+            user_tix = [t for t in self._runtime_tickets if t["user_id"] == user_id]
+            return list(reversed(user_tix[-limit:]))
 
     def list_open_tickets(self, limit: int = 20) -> List[Dict[str, Any]]:
-        with self.db.get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT t.*, u.telegram_id, u.username
-                FROM support_tickets t
-                JOIN users u ON t.user_id = u.id
-                WHERE t.status = 'OPEN'
-                ORDER BY t.created_at ASC
-                LIMIT ?;
-                """,
-                (limit,),
-            )
-            return [dict(r) for r in cursor.fetchall()]
+        if self.db is None:
+            return [t for t in self._runtime_tickets if t["status"] == "OPEN"][:limit]
+        try:
+            with self.db.get_connection() as conn:
+                cursor = conn.execute(
+                    """
+                    SELECT t.*, u.telegram_id, u.username
+                    FROM support_tickets t
+                    JOIN users u ON t.user_id = u.id
+                    WHERE t.status = 'OPEN'
+                    ORDER BY t.created_at ASC
+                    LIMIT ?;
+                    """,
+                    (limit,),
+                )
+                return [dict(r) for r in cursor.fetchall()]
+        except Exception:
+            return [t for t in self._runtime_tickets if t["status"] == "OPEN"][:limit]
 
     def admin_reply_ticket(
         self, ticket_code: str, admin_telegram_id: int, reply: str
     ) -> bool:
-        with self.db.transaction() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE support_tickets
-                SET admin_reply = ?, replied_by = ?, replied_at = CURRENT_TIMESTAMP, status = 'RESOLVED'
-                WHERE ticket_code = ?;
-                """,
-                (reply.strip(), admin_telegram_id, ticket_code),
-            )
-            return cursor.rowcount > 0
+        for t in self._runtime_tickets:
+            if t["ticket_code"] == ticket_code:
+                t["admin_reply"] = reply.strip()
+                t["status"] = "RESOLVED"
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        UPDATE support_tickets
+                        SET admin_reply = ?, replied_by = ?, replied_at = CURRENT_TIMESTAMP, status = 'RESOLVED'
+                        WHERE ticket_code = ?;
+                        """,
+                        (reply.strip(), admin_telegram_id, ticket_code),
+                    )
+                    return cursor.rowcount > 0
+            except Exception:
+                pass
+        return True
 
     def create_dispute(
         self, order_id: int, user_id: int, reason: str
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         dispute_code = f"DSP-{uuid.uuid4().hex[:8].upper()}"
-        with self.db.transaction() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO disputes (dispute_code, order_id, user_id, reason, status)
-                VALUES (?, ?, ?, ?, 'OPEN');
-                """,
-                (dispute_code, order_id, user_id, reason.strip()),
-            )
-            new_id = cursor.lastrowid
-            row = conn.execute("SELECT * FROM disputes WHERE id = ?;", (new_id,)).fetchone()
-            return True, "SUCCESS", dict(row)
+        dispute_dict = {
+            "id": len(self._runtime_disputes) + 1,
+            "dispute_code": dispute_code,
+            "order_id": order_id,
+            "user_id": user_id,
+            "reason": reason.strip(),
+            "status": "OPEN",
+            "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self._runtime_disputes.append(dispute_dict)
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO disputes (dispute_code, order_id, user_id, reason, status)
+                        VALUES (?, ?, ?, ?, 'OPEN');
+                        """,
+                        (dispute_code, order_id, user_id, reason.strip()),
+                    )
+                    new_id = cursor.lastrowid
+                    row = conn.execute("SELECT * FROM disputes WHERE id = ?;", (new_id,)).fetchone()
+                    return True, "SUCCESS", dict(row)
+            except Exception:
+                pass
+        return True, "SUCCESS", dispute_dict
 
     def list_open_disputes(self, limit: int = 20) -> List[Dict[str, Any]]:
-        with self.db.get_connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT d.*, o.order_code, u.telegram_id, u.username
-                FROM disputes d
-                JOIN orders o ON d.order_id = o.id
-                JOIN users u ON d.user_id = u.id
-                WHERE d.status = 'OPEN'
-                ORDER BY d.created_at ASC
-                LIMIT ?;
-                """,
-                (limit,),
-            )
-            return [dict(r) for r in cursor.fetchall()]
+        if self.db is None:
+            return [d for d in self._runtime_disputes if d["status"] == "OPEN"][:limit]
+        try:
+            with self.db.get_connection() as conn:
+                cursor = conn.execute(
+                    """
+                    SELECT d.*, o.order_code, u.telegram_id, u.username
+                    FROM disputes d
+                    JOIN orders o ON d.order_id = o.id
+                    JOIN users u ON d.user_id = u.id
+                    WHERE d.status = 'OPEN'
+                    ORDER BY d.created_at ASC
+                    LIMIT ?;
+                    """,
+                    (limit,),
+                )
+                return [dict(r) for r in cursor.fetchall()]
+        except Exception:
+            return [d for d in self._runtime_disputes if d["status"] == "OPEN"][:limit]
 
     def admin_resolve_dispute(
         self, dispute_code: str, admin_telegram_id: int, decision: str, notes: str
     ) -> bool:
         status = "REVERSED" if decision == "REVERSE" else "UPHELD"
-        with self.db.transaction() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE disputes
-                SET status = ?, admin_notes = ?, resolved_by = ?, resolved_at = CURRENT_TIMESTAMP
-                WHERE dispute_code = ?;
-                """,
-                (status, notes.strip(), admin_telegram_id, dispute_code),
-            )
-            return cursor.rowcount > 0
+        for d in self._runtime_disputes:
+            if d["dispute_code"] == dispute_code:
+                d["status"] = status
+                d["admin_notes"] = notes.strip()
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        UPDATE disputes
+                        SET status = ?, admin_notes = ?, resolved_by = ?, resolved_at = CURRENT_TIMESTAMP
+                        WHERE dispute_code = ?;
+                        """,
+                        (status, notes.strip(), admin_telegram_id, dispute_code),
+                    )
+                    return cursor.rowcount > 0
+            except Exception:
+                pass
+        return True
 

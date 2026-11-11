@@ -11,6 +11,7 @@ Features:
 """
 
 import logging
+import os
 import sys
 from telegram import Update
 from telegram.ext import (
@@ -68,6 +69,7 @@ from app.handlers.user_handlers import (
     withdraw_amount_received,
     withdraw_confirmed,
     cancel_conversation,
+    ref_handle_menu_text_message,
 )
 from app.localization.messages import get_message
 
@@ -112,7 +114,10 @@ def create_application() -> Application:
     app_config.ensure_directories()
 
     # Initialize Database & Services
-    db = Database(app_config.database_path)
+    disable_db = os.getenv("DISABLE_DATABASE", "").lower() in ("true", "1", "yes") or not getattr(app_config, "database_path", None)
+    db = None if disable_db else Database(app_config.database_path)
+    if db is None:
+        logger.info("Operating in-memory without database dependency (DISABLE_DATABASE=%s)", disable_db)
     user_service = UserService(db)
     ledger_service = LedgerService(db)
     google_play_service = GooglePlayService(
@@ -170,6 +175,7 @@ def create_application() -> Application:
             ],
         },
         fallbacks=[
+            MessageHandler(filters.Regex(r"^[🧾💰📄🔎👤💳💸✏️ℹ️]"), cancel_conversation),
             CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
             CommandHandler("cancel", cancel_conversation),
         ],
@@ -197,6 +203,7 @@ def create_application() -> Application:
             ],
         },
         fallbacks=[
+            MessageHandler(filters.Regex(r"^[🧾💰📄🔎👤💳💸✏️ℹ️]"), cancel_conversation),
             CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
             CommandHandler("cancel", cancel_conversation),
         ],
@@ -212,7 +219,8 @@ def create_application() -> Application:
     application.add_handler(CommandHandler("cancel", cancel_handler))
     application.add_handler(CommandHandler("admin", admin_handler))
 
-    # 4. Central Callback Router
+    # 4. Central Callback Router & Reference UI Text Message Router
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ref_handle_menu_text_message))
     application.add_handler(CallbackQueryHandler(callback_router))
 
     # 5. Global Error Handler

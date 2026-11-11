@@ -106,7 +106,7 @@ class Database:
             "profile_rate_coupon_bdt": "75",
             "rate_gpc_bdt": "85",
             "rate_coupon_bdt": "75",
-            "gpc_coupon_threshold_usd": "0.05",
+            "gpc_coupon_threshold_usd": "0.20",
             "binance_usdt_bdt_rate": "129",
         }
         with self.transaction() as conn:

@@ -11,6 +11,7 @@ from config import AppConfig
 from app.localization.messages import SUPPORTED_LANGUAGES, get_message
 from app.handlers.keyboards import (
     get_main_menu_keyboard,
+    get_reference_reply_keyboard,
     get_language_keyboard,
     get_back_to_menu_keyboard,
     get_admin_dashboard_keyboard,
@@ -34,6 +35,11 @@ from app.handlers.user_handlers import (
     show_help_rules_menu,
     show_contact_admin,
     show_withdraw_methods,
+    ref_handle_help,
+    ref_orders_pdf_callback,
+    ref_payment_method_callback,
+    ref_payment_history_callback,
+    ref_help_tutorial_callback,
 )
 from app.handlers.admin_handlers import (
     admin_dashboard,
@@ -127,14 +133,14 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles /help command."""
-    await show_help_faq(update, context)
+    await ref_handle_help(update, context)
 
 
 async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handles /menu command to present the main inline menu."""
+    """Handles /menu command to present the reference Reply Keyboard."""
     lang = get_user_lang(update, context)
     menu_text = get_message("menu_header", lang)
-    reply_markup = get_main_menu_keyboard(lang)
+    reply_markup = get_reference_reply_keyboard(lang)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -219,6 +225,23 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             text=get_message("select_language", lang),
             reply_markup=get_language_keyboard(lang),
         )
+        return
+
+    # Reference UI PDF Reports & Callbacks
+    if data.startswith("orders_pdf:"):
+        await ref_orders_pdf_callback(update, context)
+        return
+
+    if data.startswith("pay_method:"):
+        await ref_payment_method_callback(update, context)
+        return
+
+    if data.startswith("pay_history:"):
+        await ref_payment_history_callback(update, context)
+        return
+
+    if data.startswith("help:"):
+        await ref_help_tutorial_callback(update, context)
         return
 
     # 3. User Feature Screens (All User features mapped)

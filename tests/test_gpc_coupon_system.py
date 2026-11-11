@@ -89,6 +89,9 @@ class TestGpcCouponSystem(unittest.TestCase):
         )
         self.user_service = UserService(self.db)
 
+        # Configure approved production threshold (0.20 USD)
+        self.settings_service.set("gpc_coupon_threshold_usd", "0.20")
+
         # Standard test user
         self.user_profile = self.user_service.get_or_create_user(
             telegram_id=123456789,
@@ -101,47 +104,84 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.temp_dir.cleanup()
 
     # =========================================================================
-    # Group 1: Automatic Detection (Scenarios 1-5)
+    # Group 1: Automatic Detection (Approved 0.20 USD Threshold & Boundary Tests)
     # =========================================================================
 
-    def test_01_gpc_detection_when_list_price_equals_total(self):
-        """1. GPC detection when List Price equals Total (diff == 0.00 <= 0.05)."""
+    def test_00_owner_approved_default_threshold_is_0_20_usd(self):
+        """0. Verify that default threshold is Decimal('0.20') USD even when setting is absent or invalid."""
+        # 1. From database seeded defaults
+        self.assertEqual(self.gpc_coupon_service.get_threshold(), Decimal("0.20"))
+
+        # 2. When setting is completely removed from database
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'gpc_coupon_threshold_usd';")
+        self.assertEqual(self.gpc_coupon_service.get_threshold(), Decimal("0.20"))
+
+        # Classification functions seamlessly with default 0.20 threshold
         cat, diff = self.gpc_coupon_service.detect_order_category("1.99", "1.99")
         self.assertEqual(cat, "GPC")
         self.assertEqual(diff, Decimal("0.00"))
 
-    def test_02_gpc_detection_within_threshold(self):
-        """2. GPC detection within threshold (diff == 0.04 <= 0.05)."""
-        cat, diff = self.gpc_coupon_service.detect_order_category("1.99", "1.95")
-        self.assertEqual(cat, "GPC")
-        self.assertEqual(diff, Decimal("0.04"))
+        # 3. When setting contains invalid non-numeric string
+        self.settings_service.set("gpc_coupon_threshold_usd", "corrupted_value")
+        self.assertEqual(self.gpc_coupon_service.get_threshold(), Decimal("0.20"))
 
-    def test_03_coupon_detection_difference_exceeds_threshold(self):
-        """3. Coupon detection when difference exceeds threshold (diff == 1.00 > 0.05)."""
-        cat, diff = self.gpc_coupon_service.detect_order_category("1.99", "0.99")
+        # Restore valid 0.20 setting
+        self.settings_service.set("gpc_coupon_threshold_usd", "0.20")
+
+    def test_01_difference_0_00_detected_as_gpc(self):
+        """1. Difference 0.00 -> GPC (abs(1.99 - 1.99) == 0.00 <= 0.20)."""
+        cat, diff = self.gpc_coupon_service.detect_order_category("1.99", "1.99")
+        self.assertEqual(cat, "GPC")
+        self.assertEqual(diff, Decimal("0.00"))
+        self.assertIsInstance(diff, Decimal)
+
+    def test_02_difference_0_10_detected_as_gpc(self):
+        """2. Difference 0.10 -> GPC (abs(1.99 - 1.89) == 0.10 <= 0.20)."""
+        cat, diff = self.gpc_coupon_service.detect_order_category("1.99", "1.89")
+        self.assertEqual(cat, "GPC")
+        self.assertEqual(diff, Decimal("0.10"))
+        self.assertIsInstance(diff, Decimal)
+
+    def test_03_difference_0_20_exact_boundary_detected_as_gpc(self):
+        """3. Difference 0.20 (exact boundary) -> GPC (abs(2.00 - 1.80) == 0.20 <= 0.20)."""
+        cat, diff = self.gpc_coupon_service.detect_order_category("2.00", "1.80")
+        self.assertEqual(cat, "GPC")
+        self.assertEqual(diff, Decimal("0.20"))
+        self.assertIsInstance(diff, Decimal)
+
+    def test_04_difference_0_21_boundary_exceeded_detected_as_coupon(self):
+        """4. Difference 0.21 (boundary exceeded) -> Coupon (abs(2.00 - 1.79) == 0.21 > 0.20)."""
+        cat, diff = self.gpc_coupon_service.detect_order_category("2.00", "1.79")
         self.assertEqual(cat, "Coupon")
-        self.assertEqual(diff, Decimal("1.00"))
+        self.assertEqual(diff, Decimal("0.21"))
+        self.assertIsInstance(diff, Decimal)
 
-    def test_04_border_case_exact_threshold(self):
-        """4. Border case at exact threshold (diff == 0.05 <= 0.05 -> GPC)."""
-        cat, diff = self.gpc_coupon_service.detect_order_category("2.00", "1.95")
+    def test_05_difference_1_82_detected_as_coupon(self):
+        """5. Difference 1.82 -> Coupon (abs(2.49 - 0.67) == 1.82 > 0.20)."""
+        cat, diff = self.gpc_coupon_service.detect_order_category("2.49", "0.67")
+        self.assertEqual(cat, "Coupon")
+        self.assertEqual(diff, Decimal("1.82"))
+        self.assertIsInstance(diff, Decimal)
+
+    def test_05b_configurable_threshold_override(self):
+        """5b. Configurable threshold: custom setting dynamically changes boundary."""
+        # Under default 0.20 threshold, difference 0.15 is GPC
+        cat, diff = self.gpc_coupon_service.detect_order_category("2.00", "1.85")
+        self.assertEqual(diff, Decimal("0.15"))
         self.assertEqual(cat, "GPC")
-        self.assertEqual(diff, Decimal("0.05"))
 
-    def test_05_configurable_threshold_behavior(self):
-        """5. Configurable threshold behavior (diff 0.08 is Coupon under 0.05, but GPC under 0.10)."""
-        # Under default threshold (0.05)
-        cat_default, diff = self.gpc_coupon_service.detect_order_category("2.00", "1.92")
-        self.assertEqual(diff, Decimal("0.08"))
-        self.assertEqual(cat_default, "Coupon")
-
-        # Update threshold to 0.10 in system settings
+        # Dynamically change threshold setting to 0.10
         self.settings_service.set("gpc_coupon_threshold_usd", "0.10")
         self.assertEqual(self.gpc_coupon_service.get_threshold(), Decimal("0.10"))
 
-        cat_updated, diff_updated = self.gpc_coupon_service.detect_order_category("2.00", "1.92")
-        self.assertEqual(diff_updated, Decimal("0.08"))
-        self.assertEqual(cat_updated, "GPC")
+        # Now difference 0.15 > 0.10 -> Coupon
+        cat_updated, diff_updated = self.gpc_coupon_service.detect_order_category("2.00", "1.85")
+        self.assertEqual(diff_updated, Decimal("0.15"))
+        self.assertEqual(cat_updated, "Coupon")
+
+        # Reset back to owner-approved default 0.20
+        self.settings_service.set("gpc_coupon_threshold_usd", "0.20")
 
     # =========================================================================
     # Group 2: Category Rounding (Scenarios 6-14)

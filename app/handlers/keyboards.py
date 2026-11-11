@@ -3,8 +3,111 @@ Inline keyboard builders for PlayOrderBot.
 Provides complete bilingual layouts for all 16 User and 20 Admin features.
 """
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 from app.localization.messages import get_message
+
+
+def get_reference_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """
+    Builds the 9-button Reply Keyboard matching the reference bot (Noman006Bot):
+    Row 1: [ 🧾 Submit Order ID ] (full width)
+    Row 2: [ 💰 Withdraw Balance ] [ 📄 My All Orders ]
+    Row 3: [ 🔎 Search Order ID ] [ 👤 My Profile ]
+    Row 4: [ 💳 Payment Method ] [ 💸 Payment History ]
+    Row 5: [ ✏️ Change Name ] [ ℹ️ Help ]
+    """
+    keyboard = [
+        # Row 1: Full-width Submit Order ID
+        [
+            KeyboardButton(get_message("btn_ref_submit_order", lang)),
+        ],
+        # Row 2: Withdraw Balance | My All Orders
+        [
+            KeyboardButton(get_message("btn_ref_withdraw", lang)),
+            KeyboardButton(get_message("btn_ref_my_all_orders", lang)),
+        ],
+        # Row 3: Search Order ID | My Profile
+        [
+            KeyboardButton(get_message("btn_ref_search_order", lang)),
+            KeyboardButton(get_message("btn_ref_my_profile", lang)),
+        ],
+        # Row 4: Payment Method | Payment History
+        [
+            KeyboardButton(get_message("btn_ref_payment_method", lang)),
+            KeyboardButton(get_message("btn_ref_payment_history", lang)),
+        ],
+        # Row 5: Change Name | Help
+        [
+            KeyboardButton(get_message("btn_ref_change_name", lang)),
+            KeyboardButton(get_message("btn_ref_help", lang)),
+        ],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+
+
+def get_orders_report_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for My All Orders report selection (PDF)."""
+    buttons = [
+        [
+            InlineKeyboardButton("📄 All Submitted Orders", callback_data="orders_pdf:all"),
+            InlineKeyboardButton("↩️ Refunded Orders", callback_data="orders_pdf:refunded"),
+        ],
+        [
+            InlineKeyboardButton("❌ Rejected Orders", callback_data="orders_pdf:rejected"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_payment_method_keyboard(
+    has_bkash: bool = False,
+    has_nagad: bool = False,
+    has_cellfin: bool = False,
+    has_bank: bool = False,
+    lang: str = "en",
+) -> InlineKeyboardMarkup:
+    """Builds inline keyboard for Payment Method management."""
+    buttons = [
+        [
+            InlineKeyboardButton("✏️ Edit bKash" if has_bkash else "➕ Add bKash", callback_data="pay_method:bkash"),
+            InlineKeyboardButton("✏️ Edit Nagad" if has_nagad else "➕ Add Nagad", callback_data="pay_method:nagad"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit CellFin" if has_cellfin else "➕ Add CellFin (IBBL)", callback_data="pay_method:cellfin"),
+            InlineKeyboardButton("✏️ Edit Bank" if has_bank else "➕ Add Bank", callback_data="pay_method:bank"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Binance", callback_data="pay_method:binance"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_payment_history_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for Payment History (PDF or last 5)."""
+    buttons = [
+        [
+            InlineKeyboardButton("📄 All Payments (PDF)", callback_data="pay_history:pdf"),
+            InlineKeyboardButton("🕒 Last 5 Payments", callback_data="pay_history:last5"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_help_tutorial_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for Help tutorials."""
+    buttons = [
+        [
+            InlineKeyboardButton("🎬 Tutorial #1", callback_data="help:tut1"),
+            InlineKeyboardButton("🎬 Tutorial #11", callback_data="help:tut11"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
 
 
 def get_main_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:

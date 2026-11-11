@@ -285,7 +285,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "withdraw_prompt_amount": (
             "💵 **উত্তোলনের পরিমাণ**\n\n"
-            "আপনি কত টাকা উত্তোলন করতে চান? (পূর্ণসংখ্যায় লিখুন, যেমন: `500`):"
+            "আপনি কত টাকা উত্তোলন করতে চান? (পূর্ণসংখ্যায় লিখুন, যেমন: `300`):"
         ),
         "withdraw_submitted_success": (
             "✅ **উত্তোলনের অনুরোধ সফলভাবে গ্রহণ করা হয়েছে!**\n\n"
@@ -310,6 +310,111 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "admin_access_denied": "⛔ দুঃখিত, এই প্যানেলটি শুধুমাত্র অনুমোদিত অ্যাডমিনিস্ট্রেটরদের জন্য সংরক্ষিত।",
         "maintenance_notice": "🚧 **সিস্টেম রক্ষণাবেক্ষণ চলছে**\n\nসাময়িক সময়ের জন্য নতুন অর্ডার জমা ও উত্তোলন বন্ধ রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
+
+        # Reference UI Clone Strings (Noman006Bot) - Bengali
+        "btn_ref_submit_order": "🧾 অর্ডার আইডি জমা দিন",
+        "btn_ref_withdraw": "💰 ব্যালেন্স উত্তোলন",
+        "btn_ref_my_all_orders": "📄 আমার সমস্ত অর্ডার",
+        "btn_ref_search_order": "🔎 অর্ডার আইডি অনুসন্ধান",
+        "btn_ref_my_profile": "👤 আমার প্রোফাইল",
+        "btn_ref_payment_method": "💳 পেমেন্ট মাধ্যম",
+        "btn_ref_payment_history": "💸 পেমেন্ট ইতিহাস",
+        "btn_ref_change_name": "✏️ নাম পরিবর্তন",
+        "btn_ref_help": "ℹ️ সাহায্য",
+
+        "ref_submit_order_prompt": "🧾 অনুগ্রহ করে আপনার গুগল প্লে অর্ডার আইডি লিখুন।\n\nউদাহরণ:\nGPA.1234-1234-1234-12345",
+        "ref_submit_order_duplicate": "❌ এই অর্ডার আইডিটি ইতিমধ্যে {claimant} দ্বারা জমা দেওয়া হয়েছে। প্রতিটি অর্ডার কেবল একবারই দাবি করা যাবে।",
+        "ref_submit_order_invalid": "❌ ভুল গুগল প্লে অর্ডার আইডি ফরম্যাট।\n\nদয়া করে সঠিক অর্ডার আইডি লিখুন (যেমন: GPA.1234-1234-1234-12345):",
+        "ref_submit_order_success": "✅ **অর্ডার সফলভাবে যাচাই ও ক্রেডিট করা হয়েছে!**\n\n🧾 অর্ডার আইডি: `{order_id}`\n📦 ক্যাটাগরি: **{category}**\n💲 রাউন্ডেড পরিমাণ: `{rounded_amount}`\n💰 রিওয়ার্ড: `{reward_bdt}` BDT\n\nআপনার উপলব্ধ ব্যালেন্স আপডেট করা হয়েছে।",
+        "ref_submit_order_rejected": "❌ **অর্ডার যাচাইকরণ ব্যর্থ হয়েছে**\n\n{reason}\n\nএই অর্ডারটিতে রিওয়ার্ড প্রদান করা সম্ভব নয়।",
+        "ref_submit_order_pending": "⏳ **অর্ডার পর্যালোচনার জন্য জমা রয়েছে**\n\nঅর্ডার আইডি: `{order_id}`\nস্ট্যাটাস: PENDING_REVIEW\n\n{reason}",
+
+        "ref_withdraw_no_balance": "ℹ️ বর্তমানে আপনার তোলার মতো কোনো ব্যালেন্স নেই।",
+        "ref_withdraw_min_error": (
+            "⚠️ **ন্যূনতম উত্তোলন সীমা পূরণ হয়নি!**\n\n"
+            "• ন্যূনতম উত্তোলন সীমা: `{min_payout_bdt}` BDT\n"
+            "• আপনার বর্তমান ব্যালেন্স: `{available_bdt}` BDT\n"
+            "• উত্তোলন করতে আরও প্রয়োজন: `{needed_bdt}` BDT\n\n"
+            "অনুগ্রহ করে পর্যাপ্ত অর্ডার জমা দিয়ে ব্যালেন্স বৃদ্ধি করুন।"
+        ),
+        "ref_withdraw_in_queue": "⏳ আপনি ইতিমধ্যে পেমেন্ট কিউতে রয়েছেন।\n\nআপনার সিরিয়াল অবস্থান: #{position}\n\nদয়া করে অপেক্ষা করুন, অ্যাডমিন এই ক্রমানুসারেই পরিশোধ করছেন।",
+        "ref_withdraw_success": "✅ **উত্তোলনের আবেদন জমা হয়েছে!**\n\n⏳ আপনি পেমেন্ট কিউতে যুক্ত হয়েছেন।\nআপনার অবস্থান: **#{position}**\nপরিমাণ: `{amount}` BDT\nপদ্ধতি: **{method}** ({wallet})\n\nদয়া করে অপেক্ষা করুন, অ্যাডমিন এই ক্রমানুসারেই পরিশোধ করছেন।",
+        "ref_withdraw_need_method": "⚠️ দয়া করে প্রথমে প্রধান মেনুর 💳 **পেমেন্ট মাধ্যম** অপশন থেকে আপনার অ্যাকাউন্ট সেট করুন।",
+
+        "ref_my_all_orders_menu": "📄 **আমার সমস্ত অর্ডার**\n\nএকটি রিপোর্ট নির্বাচন করুন (PDF আকারে পাঠানো হবে):",
+        "ref_orders_none_submitted": "ℹ️ আপনি এখনো কোনো অর্ডার জমা দেননি।",
+        "ref_orders_none_refunded": "✅ আপনার কোনো অর্ডার রিফান্ড করা হয়নি।",
+        "ref_orders_none_rejected": "✅ আপনার কোনো বাতিল অর্ডার নেই।",
+
+        "ref_search_order_prompt": "আপনি যে অর্ডার আইডিটি অনুসন্ধান করতে চান তা পাঠান।",
+        "ref_search_order_result": "🔎 **অর্ডার বিবরণ**\n\nঅর্ডার আইডি: `{order_id}`\nনাম: {username}\nইউজার আইডি: `{telegram_id}`\nস্ট্যাটাস: **{status}**\nপরিমাণ: `{amount}` {category}\nজমার সময়: {date_time} (বিডি সময়)",
+        "ref_search_order_not_found": "❌ কোনো অর্ডার পাওয়া যায়নি।\nআপনি কেবল আপনার নিজের জমা দেওয়া অর্ডার অনুসন্ধান করতে পারবেন।",
+
+        "ref_profile_card": (
+            "👤 {display_name}\n"
+            "🆔 Telegram ID: `{telegram_id}`\n"
+            "💱 Rates: GPC {gpc_rate} BDT / Coupon {coupon_rate} BDT (per 1)\n"
+            "Username: @{username}\n\n"
+            "✅ Available:\n"
+            "   • GPC: `{available_gpc}`\n"
+            "   • Coupon: `{available_coupon}`\n"
+            "   • Total: `{total_available_bdt}` BDT\n\n"
+            "Use Withdraw Balance option from menu to get payment.\n\n"
+            "↩️ Refunded:\n"
+            "   • GPC: `{refunded_gpc}`\n"
+            "   • Coupon: `{refunded_coupon}`\n\n"
+            "💳 Payment methods:\n"
+            "Binance ⭐ preferred\n"
+            "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n"
+            "UID: `{binance_uid}`\n"
+            "Username: `{binance_username}`\n\n"
+            "Tap any highlighted value to copy it."
+        ),
+
+        "ref_payment_method_menu": (
+            "💳 **আপনার পেমেন্ট মাধ্যম সমূহ:**\n\n"
+            "Binance ⭐ default\n"
+            "{binance_rate} BDT per 1 USDT\n"
+            "UID: `{binance_uid}`\n"
+            "Username: `{binance_username}`\n\n"
+            "{extra_methods}"
+        ),
+
+        "ref_payment_history_menu": "💸 **পেমেন্ট ইতিহাস**",
+        "ref_payment_history_empty": "আপনি এখনো কোনো পেমেন্ট পাননি।",
+
+        "ref_change_name_prompt": "আপনার নতুন নাম পাঠান (সর্বোচ্চ ৩০ অক্ষর, কোনো সংখ্যা ছাড়া)।",
+        "ref_change_name_invalid": "❌ ভুল নাম। নামটি ৩০ অক্ষরের মধ্যে হতে হবে এবং কোনো সংখ্যা থাকা যাবে না। আবার চেষ্টা করুন:",
+        "ref_change_name_success": "✅ আপনার নাম সফলভাবে পরিবর্তন করা হয়েছে: **{new_name}**",
+
+        "ref_help_text": (
+            "ℹ️ **How Play Earning works**\n\n"
+            "1. 🧾 **Submit Order ID** চাপুন এবং আপনার গুগল প্লে অর্ডার আইডি পাঠান।\n"
+            "2. অনুমোদিত GPC/Coupon নিয়ম অনুযায়ী ভ্যালিড অর্ডার আপনার ব্যালেন্সে যোগ হবে।\n"
+            "3. গুগল প্লেতে কোনো অর্ডার রিফান্ড হলে সংশ্লিষ্ট ব্যালেন্স রিভার্স হয়ে রিফান্ডে যুক্ত হবে।\n"
+            "4. 💰 **Withdraw Balance** চেপে FIFO পেমেন্ট কিউতে যোগ দিন।\n"
+            "5. অ্যাডমিন কিউয়ের সিরিয়াল অনুযায়ী টাকা পরিশোধ করেন।\n"
+            "6. 👤 **My Profile**-এ রেট ও ব্যালান্স দেখতে পাবেন।\n"
+            "7. 📄 **My All Orders** থেকে PDF রিপোর্ট ডাউনলোড করতে পারবেন।\n"
+            "8. কোনো প্রশ্ন থাকলে অ্যাডমিনের সাথে যোগাযোগ করুন।"
+        ),
+        "ref_tutorial_1_text": (
+            "🎬 **Tutorial #1: How to Submit Google Play Orders**\n\n"
+            "১. গুগল প্লে থেকে বৈধ ইন-অ্যাপ পারচেজ সম্পন্ন করুন।\n"
+            "২. রসিদ থেকে আপনার অর্ডার আইডি (যেমন: `GPA.1234-5678-9012-34567`) কপি করুন।\n"
+            "৩. প্রধান মেনু থেকে **🧾 Submit Order ID** চাপুন।\n"
+            "৪. আপনার অর্ডার আইডিটি পাঠান।\n"
+            "৫. স্বয়ংক্রিয়ভাবে গুগল প্লে এপিআই দ্বারা অর্ডার ভেরিফাই হবে।\n"
+            "৬. অনুমোদিত অর্ডার সরাসরি ০.২০ USD থ্রেশহোল্ড নিয়ম অনুযায়ী GPC বা Coupon ব্যালেন্সে যুক্ত হবে।"
+        ),
+        "ref_tutorial_11_text": (
+            "🎬 **Tutorial #11: How to Withdraw Your Balance**\n\n"
+            "১. **💳 Payment Method** অপশন থেকে আপনার পছন্দের ওয়ালেট (Binance, বিকাশ, নগদ, CellFin, Bank) সংরক্ষণ করুন।\n"
+            "২. ব্যালান্স থাকলে **💰 Withdraw Balance** চাপুন।\n"
+            "৩. আপনি রিয়েল FIFO সিরিয়াল নম্বর (#N) সহ পেমেন্ট কিউতে যুক্ত হবেন।\n"
+            "৪. অ্যাডমিন সিরিয়াল অনুযায়ী টাকা পাঠাবেন।\n"
+            "৫. টাকা পাঠানো হলে স্ট্যাটাস PAID হবে এবং ট্রানজাকশন আইডি যুক্ত হবে।"
+        ),
 
         "empty_list": "📭 এখানে প্রদর্শনের মতো কোনো তথ্য নেই।",
         "action_cancelled": "❌ আপনার চলমান কাজটি বাতিল করা হয়েছে।",
@@ -582,7 +687,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "withdraw_prompt_amount": (
             "💵 **Withdrawal Amount**\n\n"
-            "Enter the amount in BDT you wish to withdraw (whole integer, e.g., `500`):"
+            "Enter the amount in BDT you wish to withdraw (whole integer, e.g., `300`):"
         ),
         "withdraw_submitted_success": (
             "✅ **Withdrawal Request Received!**\n\n"
@@ -607,6 +712,111 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "admin_access_denied": "⛔ Access denied. This panel is strictly restricted to authorized administrators.",
         "maintenance_notice": "🚧 **System Maintenance in Progress**\n\nNew order submissions and withdrawal requests are temporarily paused. Please try again shortly.",
+
+        # Reference UI Clone Strings (Noman006Bot)
+        "btn_ref_submit_order": "🧾 Submit Order ID",
+        "btn_ref_withdraw": "💰 Withdraw Balance",
+        "btn_ref_my_all_orders": "📄 My All Orders",
+        "btn_ref_search_order": "🔎 Search Order ID",
+        "btn_ref_my_profile": "👤 My Profile",
+        "btn_ref_payment_method": "💳 Payment Method",
+        "btn_ref_payment_history": "💸 Payment History",
+        "btn_ref_change_name": "✏️ Change Name",
+        "btn_ref_help": "ℹ️ Help",
+
+        "ref_submit_order_prompt": "🧾 Please enter your Google Play Order ID.\n\nExample:\nGPA.1234-1234-1234-12345",
+        "ref_submit_order_duplicate": "❌ This order ID was already submitted by {claimant}. Each order can only be claimed once.",
+        "ref_submit_order_invalid": "❌ Invalid Google Play Order ID format.\n\nPlease enter a valid Order ID (e.g. GPA.1234-1234-1234-12345):",
+        "ref_submit_order_success": "✅ **Order Verified & Credited Successfully!**\n\n🧾 Order ID: `{order_id}`\n📦 Category: **{category}**\n💲 Rounded Amount: `{rounded_amount}`\n💰 Reward: `{reward_bdt}` BDT\n\nYour available balance has been updated.",
+        "ref_submit_order_rejected": "❌ **Order Verification Failed**\n\n{reason}\n\nThis order cannot be credited.",
+        "ref_submit_order_pending": "⏳ **Order Queued for Review**\n\nOrder ID: `{order_id}`\nStatus: PENDING_REVIEW\n\n{reason}",
+
+        "ref_withdraw_no_balance": "ℹ️ You have nothing to be paid right now.",
+        "ref_withdraw_min_error": (
+            "⚠️ **Minimum Withdrawal Threshold Not Met!**\n\n"
+            "• Minimum Withdrawal: `{min_payout_bdt}` BDT\n"
+            "• Your Available Balance: `{available_bdt}` BDT\n"
+            "• Additional Needed: `{needed_bdt}` BDT\n\n"
+            "Please submit more orders to reach the minimum payout threshold."
+        ),
+        "ref_withdraw_in_queue": "⏳ You're already in the payment queue.\n\nYour position: #{position}\n\nPlease wait, the admin pays in this order.",
+        "ref_withdraw_success": "✅ **Withdrawal Request Placed!**\n\n⏳ You have joined the payment queue.\nYour position: **#{position}**\nAmount: `{amount}` BDT\nPayment Method: **{method}** ({wallet})\n\nPlease wait, the admin pays in this order.",
+        "ref_withdraw_need_method": "⚠️ Please set up a payment method first using the 💳 **Payment Method** option in the main menu.",
+
+        "ref_my_all_orders_menu": "📄 **My All Orders**\n\nChoose a report (sent as a PDF):",
+        "ref_orders_none_submitted": "ℹ️ You haven't submitted any orders yet.",
+        "ref_orders_none_refunded": "✅ None of your orders were refunded.",
+        "ref_orders_none_rejected": "✅ You have no rejected orders.",
+
+        "ref_search_order_prompt": "Send the order ID you want to look up.",
+        "ref_search_order_result": "🔎 **Order**\n\nOrder ID: `{order_id}`\nName: {username}\nUser ID: `{telegram_id}`\nStatus: **{status}**\nAmount: `{amount}` {category}\nSubmitted: {date_time} (BD time)",
+        "ref_search_order_not_found": "❌ Order not found.\nYou can only search your own submitted orders.",
+
+        "ref_profile_card": (
+            "👤 {display_name}\n"
+            "🆔 Telegram ID: `{telegram_id}`\n"
+            "💱 Rates: GPC {gpc_rate} BDT / Coupon {coupon_rate} BDT (per 1)\n"
+            "Username: @{username}\n\n"
+            "✅ Available:\n"
+            "   • GPC: `{available_gpc}`\n"
+            "   • Coupon: `{available_coupon}`\n"
+            "   • Total: `{total_available_bdt}` BDT\n\n"
+            "Use Withdraw Balance option from menu to get payment.\n\n"
+            "↩️ Refunded:\n"
+            "   • GPC: `{refunded_gpc}`\n"
+            "   • Coupon: `{refunded_coupon}`\n\n"
+            "💳 Payment methods:\n"
+            "Binance ⭐ preferred\n"
+            "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n"
+            "UID: `{binance_uid}`\n"
+            "Username: `{binance_username}`\n\n"
+            "Tap any highlighted value to copy it."
+        ),
+
+        "ref_payment_method_menu": (
+            "💳 **Your payment methods:**\n\n"
+            "Binance ⭐ default\n"
+            "{binance_rate} BDT per 1 USDT\n"
+            "UID: `{binance_uid}`\n"
+            "Username: `{binance_username}`\n\n"
+            "{extra_methods}"
+        ),
+
+        "ref_payment_history_menu": "💸 **Payment History**",
+        "ref_payment_history_empty": "You haven't received any payments yet.",
+
+        "ref_change_name_prompt": "Send your new name (up to 30 characters, no numbers).",
+        "ref_change_name_invalid": "❌ Invalid name. Name must be up to 30 characters and cannot contain numbers. Please try again:",
+        "ref_change_name_success": "✅ Your name has been updated to: **{new_name}**",
+
+        "ref_help_text": (
+            "ℹ️ **How Play Earning works**\n\n"
+            "1. Tap 🧾 **Submit Order ID** and send your Google Play Order ID.\n"
+            "2. Valid orders are credited to Available balance according to the approved GPC/Coupon rules.\n"
+            "3. If an order is refunded on Google Play, the corresponding balance is reversed and marked as refunded.\n"
+            "4. Tap 💰 **Withdraw Balance** to join the FIFO payment queue.\n"
+            "5. Admin processes payouts in strict queue order.\n"
+            "6. 👤 **My Profile** displays your current rates, balances, and payment details.\n"
+            "7. 📄 **My All Orders** provides downloadable PDF order reports.\n"
+            "8. Questions? Contact the admin."
+        ),
+        "ref_tutorial_1_text": (
+            "🎬 **Tutorial #1: How to Submit Google Play Orders**\n\n"
+            "1. Complete a legitimate in-app purchase on Google Play.\n"
+            "2. Find your Order ID in your Google Play receipt (e.g. `GPA.1234-5678-9012-34567`).\n"
+            "3. Tap **🧾 Submit Order ID** on the main menu.\n"
+            "4. Send your Google Play Order ID.\n"
+            "5. PlayOrderBot verifies your purchase authoritatively with Google Play.\n"
+            "6. Eligible orders are immediately credited to your GPC or Coupon balance based on the approved 0.20 USD detection threshold."
+        ),
+        "ref_tutorial_11_text": (
+            "🎬 **Tutorial #11: How to Withdraw Your Balance**\n\n"
+            "1. Save your preferred payment method under **💳 Payment Method** (Binance UID, bKash, Nagad, CellFin, Bank).\n"
+            "2. Tap **💰 Withdraw Balance**.\n"
+            "3. You will join the payment queue with a real FIFO position number (#N).\n"
+            "4. The admin pays out requests sequentially in queue order.\n"
+            "5. Once disbursed, your payment status is marked PAID with a transaction reference."
+        ),
 
         "empty_list": "📭 No records found.",
         "action_cancelled": "❌ The active action has been cancelled.",
@@ -837,7 +1047,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "withdraw_prompt_amount": (
             "💵 **提现金额**\n\n"
-            "请输入您要提现的整数金额（例如：`500`）："
+            "请输入您要提现的整数金额（例如：`300`）："
         ),
         "withdraw_submitted_success": (
             "✅ **提现申请已受理！**\n\n"

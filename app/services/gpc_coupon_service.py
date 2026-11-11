@@ -2,7 +2,9 @@
 GPC and Coupon automatic detection, rounding, and reward calculation service.
 Enforces:
 1. Strict Decimal arithmetic for all currency and financial computations.
-2. Configurable detection threshold (default 0.05 USD) to classify GPC vs Coupon.
+2. Configurable detection threshold (owner-approved default: 0.20 USD) to classify GPC vs Coupon:
+   - abs(List Price - Total) <= 0.20 USD -> GPC
+   - abs(List Price - Total) > 0.20 USD -> Coupon
 3. List Price rounding to nearest 0.50 increment using floor((list_price * 2) + 0.5) / 2.
 4. Category reward calculation: reward_bdt = rounded_amount * category_rate.
 5. User balance tracking (Available GPC, Available Coupon, Refunded GPC, Refunded Coupon).
@@ -17,26 +19,36 @@ from app.services.settings_service import SettingsService
 
 logger = logging.getLogger("PlayOrderBot.Services.GpcCoupon")
 
-DEFAULT_THRESHOLD_USD = Decimal("0.05")
+DEFAULT_THRESHOLD_USD = Decimal("0.20")
 DEFAULT_GPC_RATE = Decimal("85.0")
 DEFAULT_COUPON_RATE = Decimal("75.0")
 
 
 class GpcCouponService:
-    """Service handling GPC/Coupon classification, price rounding, and reward calculations."""
+    """Service handling in-memory GPC/Coupon classification, price rounding, and reward calculations."""
 
     def __init__(self, settings_service: Optional[SettingsService] = None) -> None:
         self.settings_service = settings_service
 
     def get_threshold(self) -> Decimal:
-        """Returns the configurable detection threshold (default 0.05 USD)."""
+        """
+        Returns the configurable detection threshold (owner-approved default: 0.20 USD).
+        If the setting is missing, empty, or invalid, safely falls back to DEFAULT_THRESHOLD_USD (0.20).
+        """
         if self.settings_service:
             raw = self.settings_service.get("gpc_coupon_threshold_usd", "")
-            if raw:
+            if raw and str(raw).strip():
                 try:
-                    return Decimal(str(raw))
+                    val = Decimal(str(raw).strip())
+                    if val >= Decimal("0"):
+                        return val
+                    logger.warning("Configured threshold %s is negative; using default %s", val, DEFAULT_THRESHOLD_USD)
                 except (InvalidOperation, ValueError):
-                    pass
+                    logger.warning(
+                        "Invalid threshold setting %s; falling back to default %s",
+                        raw,
+                        DEFAULT_THRESHOLD_USD,
+                    )
         return DEFAULT_THRESHOLD_USD
 
     def get_category_rate(self, category: str) -> Decimal:
@@ -173,6 +185,10 @@ class GpcCouponService:
             return None, None
 
         thresh = threshold if threshold is not None else self.get_threshold()
+        if thresh is None or thresh < Decimal("0"):
+            logger.warning("Invalid detection threshold %s; auto-classification blocked.", thresh)
+            return None, None
+
         diff = abs(lp - tp).quantize(Decimal("0.01"))
 
         if diff <= thresh:
