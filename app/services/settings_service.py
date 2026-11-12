@@ -26,10 +26,18 @@ class SettingsService:
         "binance_usdt_bdt_rate": "129",
     }
 
-    def __init__(self, db: Optional[Database] = None) -> None:
+    def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
         self.db = db
+        self.firestore_repo = firestore_repo
 
     def get(self, key: str, default: str = "") -> str:
+        if self.firestore_repo is not None:
+            try:
+                v = self.firestore_repo.get_setting(key)
+                if v is not None:
+                    return str(v)
+            except Exception:
+                pass
         if self.db is None:
             return self._runtime_settings.get(key, default)
         try:
@@ -61,6 +69,11 @@ class SettingsService:
 
     def set(self, key: str, value: str, updated_by: str = "SYSTEM") -> None:
         self._runtime_settings[key] = str(value)
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.set_setting(key, value, updated_by=updated_by)
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
@@ -82,24 +95,29 @@ class SettingsService:
         return self.get_bool("maintenance_mode", False)
 
     def get_all(self) -> Dict[str, str]:
-        if self.db is None:
-            return dict(self._runtime_settings)
-        try:
-            with self.db.get_connection() as conn:
-                cursor = conn.execute("SELECT key, value FROM settings;")
-                res = dict(self._runtime_settings)
-                for r in cursor.fetchall():
-                    res[r["key"]] = str(r["value"])
-                return res
-        except Exception:
-            return dict(self._runtime_settings)
+        res = dict(self._runtime_settings)
+        if self.firestore_repo is not None:
+            try:
+                res.update(self.firestore_repo.get_all_settings())
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute("SELECT key, value FROM settings;")
+                    for r in cursor.fetchall():
+                        res[r["key"]] = str(r["value"])
+            except Exception:
+                pass
+        return res
 
 
 class AuditService:
     _runtime_logs: List[Dict[str, Any]] = []
 
-    def __init__(self, db: Optional[Database] = None) -> None:
+    def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
         self.db = db
+        self.firestore_repo = firestore_repo
 
     def log(
         self,
@@ -120,6 +138,17 @@ class AuditService:
             "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._runtime_logs.append(log_entry)
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.record_audit(
+                    actor_telegram_id=actor_telegram_id,
+                    action=action,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    details=details_str,
+                )
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:

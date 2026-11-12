@@ -16,8 +16,9 @@ logger = logging.getLogger("PlayOrderBot.Services.Ledger")
 class LedgerService:
     _runtime_entries: List[Dict[str, Any]] = []
 
-    def __init__(self, db: Optional[Database] = None) -> None:
+    def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
         self.db = db
+        self.firestore_repo = firestore_repo
 
     def append_entry(
         self,
@@ -47,6 +48,12 @@ class LedgerService:
             "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._runtime_entries.append(entry_dict)
+
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.append_ledger_entry(entry_dict)
+            except Exception as exc:
+                logger.warning("Firestore append_ledger_entry fallback: %s", exc)
 
         sql = """
         INSERT INTO ledger_entries (
@@ -96,6 +103,19 @@ class LedgerService:
         - lifetime_credited_paisa: Total earned from approved orders & adjustments
         - lifetime_paid_paisa: Total successfully disbursed
         """
+        if self.firestore_repo is not None:
+            try:
+                b = self.firestore_repo.get_user_balance(user_id)
+                if b:
+                    return {
+                        "available_paisa": b.get("available_paisa", 0),
+                        "reserved_paisa": b.get("reserved_paisa", 0),
+                        "lifetime_credited_paisa": b.get("lifetime_credited_paisa", 0),
+                        "lifetime_paid_paisa": b.get("lifetime_paid_paisa", 0),
+                    }
+            except Exception:
+                pass
+
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -180,6 +200,13 @@ class LedgerService:
         }
 
     def list_user_transactions(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                entries = self.firestore_repo.list_user_ledger_entries(user_id, limit=limit)
+                if entries:
+                    return entries
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -199,6 +226,13 @@ class LedgerService:
         return list(reversed(user_txs[-limit:]))
 
     def list_all_transactions(self, limit: int = 25) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                entries = self.firestore_repo.list_all_ledger_entries(limit=limit)
+                if entries:
+                    return entries
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:

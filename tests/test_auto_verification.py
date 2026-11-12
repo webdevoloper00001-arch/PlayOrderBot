@@ -6,6 +6,7 @@ and safety fallbacks using isolated temporary SQLite databases.
 
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock
 
@@ -61,7 +62,7 @@ class TestAutoVerification(unittest.TestCase):
             "purchaseState": 0,
             "consumptionState": 0,
             "acknowledgementState": 1,
-            "purchaseTimeMillis": "1729000000000",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
         }
 
         tok = "unique_purchase_token_alpha_1"
@@ -97,6 +98,7 @@ class TestAutoVerification(unittest.TestCase):
         mock_get.return_value.execute.return_value = {
             "orderId": "GPA.1111-2222-3333-44444",
             "purchaseState": 0,
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
         }
 
         tok = "replayed_token_xyz"
@@ -215,6 +217,7 @@ class TestAutoVerification(unittest.TestCase):
         mock_get.return_value.execute.return_value = {
             "orderId": "GPA.6666-7777-8888-99999",
             "purchaseState": 0,
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
         }
 
         ok, msg, order = self.order_service.submit_order(
@@ -254,7 +257,7 @@ class TestAutoVerification(unittest.TestCase):
             "orderId": "GPA.8888-1111-2222-33333",
             "state": "PROCESSED",
             "purchaseToken": "tok_order_id_flow_1",
-            "purchaseTimeMillis": "1729000000000",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "toolkit_pro_lifetime", "productTitle": "Pro"}],
         }
         mock_prod_get = self.mock_client.purchases().products().get
@@ -293,6 +296,7 @@ class TestAutoVerification(unittest.TestCase):
             "orderId": "GPA.1111-0000-1111-00000",
             "state": "PROCESSED",
             "purchaseToken": "tok_dup_test_1",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "toolkit_pro_lifetime"}],
         }
         self.mock_client.purchases().products().get.return_value.execute.return_value = {
@@ -328,6 +332,7 @@ class TestAutoVerification(unittest.TestCase):
             "orderId": "GPA.2222-1111-2222-11111",
             "state": "PROCESSED",
             "purchaseToken": "shared_replay_token",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "toolkit_pro_lifetime"}],
         }
         self.mock_client.purchases().products().get.return_value.execute.return_value = {
@@ -348,6 +353,7 @@ class TestAutoVerification(unittest.TestCase):
             "orderId": "GPA.3333-1111-3333-11111",
             "state": "PROCESSED",
             "purchaseToken": "shared_replay_token",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "toolkit_pro_lifetime"}],
         }
         self.mock_client.purchases().products().get.return_value.execute.return_value = {

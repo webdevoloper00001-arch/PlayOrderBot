@@ -251,6 +251,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "Google Play Developer API reported this purchase token as invalid or canceled. "
             "The submission has been rejected and no reward was credited."
         ),
+        "order_expired": (
+            "❌ Order Expired\n\n"
+            "Purchase Date: {purchase_date}\n"
+            "Expiration Date: {expiration_date}\n\n"
+            "This Google Play order is older than the allowed 2-month period and cannot be accepted."
+        ),
         "order_pending_api": (
             "⏳ **Purchase is Pending**\n\n"
             "Google Play reported that this purchase payment has not finalized yet. "
@@ -653,6 +659,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "Google Play Developer API reported this purchase token as invalid or canceled. "
             "The submission has been rejected and no reward was credited."
         ),
+        "order_expired": (
+            "❌ Order Expired\n\n"
+            "Purchase Date: {purchase_date}\n"
+            "Expiration Date: {expiration_date}\n\n"
+            "This Google Play order is older than the allowed 2-month period and cannot be accepted."
+        ),
         "order_pending_api": (
             "⏳ **Purchase is Pending**\n\n"
             "Google Play reported that this purchase payment has not finalized yet. "
@@ -1013,6 +1025,12 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "❌ **Verification Failed**\n\n"
             "Google Play Developer API reported this purchase token as invalid or canceled. "
             "The submission has been rejected and no reward was credited."
+        ),
+        "order_expired": (
+            "❌ Order Expired\n\n"
+            "Purchase Date: {purchase_date}\n"
+            "Expiration Date: {expiration_date}\n\n"
+            "This Google Play order is older than the allowed 2-month period and cannot be accepted."
         ),
         "order_pending_api": (
             "⏳ **Purchase is Pending**\n\n"

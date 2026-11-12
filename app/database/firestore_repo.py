@@ -1,0 +1,2191 @@
+"""
+PlayOrderBot Cloud Firestore Repository & Persistence Layer
+Project ID: playorderbot-a371b
+
+Provides transactional and idempotent data access for:
+- Users (telegram_id, profile, language, preferences)
+- Balances (available_paisa, reserved_paisa, lifetime stats, GPC/Coupon counts)
+- Orders (normalized order IDs, tokens, verification metadata, financial status)
+- Ledger Transactions (append-only immutable accounting entries)
+- Withdrawals (FIFO queue, payout reservations, payment references)
+- Payment Methods (bKash, Nagad, Cellfin, Bank, Binance)
+- Settings (configurable thresholds, rates, system flags)
+- Support Records & Disputes
+- Audit Logs
+"""
+
+import base64
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import threading
+from typing import Any, Dict, List, Optional, Tuple, Union
+import uuid
+
+logger = logging.getLogger("PlayOrderBot.Firestore")
+
+try:
+    from google.cloud import firestore
+    from google.cloud.firestore import Client, Transaction, transactional
+    HAS_FIRESTORE = True
+except ImportError:
+    firestore = None
+    Client = Any
+    Transaction = Any
+    transactional = lambda f: f
+    HAS_FIRESTORE = False
+
+try:
+    import firebase_admin
+    from firebase_admin import credentials as fb_credentials
+    from firebase_admin import firestore as fb_firestore
+    HAS_FIREBASE_ADMIN = True
+except ImportError:
+    firebase_admin = None
+    fb_credentials = None
+    fb_firestore = None
+    HAS_FIREBASE_ADMIN = False
+
+_firebase_app_lock = threading.Lock()
+
+
+def _get_utc_now_str() -> str:
+    """Returns current UTC timestamp formatted as ISO-8601 string."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _to_utc_datetime(val: Any) -> Optional[datetime]:
+    """Converts string or datetime into timezone-aware UTC datetime for Firestore TTL Timestamp compatibility."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+    s = str(val).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_service_account_json_env(raw_val: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Parses inline JSON or base64-encoded service account JSON safely."""
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return None, ""
+    if not cleaned.startswith("{"):
+        try:
+            decoded = base64.b64decode(cleaned).decode("utf-8").strip()
+            if decoded.startswith("{"):
+                cleaned = decoded
+        except Exception:
+            pass
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and (parsed.get("type") == "service_account" or "private_key" in parsed):
+            if isinstance(parsed.get("private_key"), str):
+                parsed["private_key"] = parsed["private_key"].replace("\\n", "\n")
+            return parsed, "json_env"
+    except Exception:
+        pass
+    return None, ""
+
+
+def _resolve_firestore_credentials() -> Tuple[Optional[Any], Optional[str], str]:
+    """
+    Resolves Firebase Admin / Google Cloud credentials safely without printing private keys.
+    Precedence:
+    1. Explicit inline/base64 JSON env (FIREBASE_SERVICE_ACCOUNT_JSON, GOOGLE_APPLICATION_CREDENTIALS_JSON)
+    2. Local / GCP Application Default Credentials (google.auth.default(), honors GOOGLE_APPLICATION_CREDENTIALS)
+    3. Explicit service account file env (FIREBASE_SERVICE_ACCOUNT_FILE)
+    4. Optional local fallback file (secrets/firebase-service-account.json)
+    """
+    try:
+        import google.auth
+        from google.oauth2 import service_account
+    except ImportError:
+        return None, None, "adc_default"
+
+    for env_key in ("FIREBASE_SERVICE_ACCOUNT_JSON", "GOOGLE_APPLICATION_CREDENTIALS_JSON"):
+        raw_json = os.getenv(env_key, "").strip()
+        if raw_json:
+            info, _ = _parse_service_account_json_env(raw_json)
+            if info:
+                creds = service_account.Credentials.from_service_account_info(info)
+                return creds, info.get("project_id"), f"env:{env_key}"
+            raise ValueError(f"Invalid service account JSON in {env_key}.")
+
+    prefer_adc = os.getenv("FIRESTORE_PREFER_ADC", "true").strip().lower() not in ("false", "0", "no")
+    if prefer_adc:
+        try:
+            adc_creds, adc_project = google.auth.default()
+            if adc_creds is not None:
+                source_tag = (
+                    "env:GOOGLE_APPLICATION_CREDENTIALS"
+                    if os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+                    else "adc_default"
+                )
+                return adc_creds, adc_project, source_tag
+        except Exception:
+            pass
+
+    file_candidates: List[Tuple[str, Path]] = []
+    for env_key in ("FIREBASE_SERVICE_ACCOUNT_FILE", "GOOGLE_APPLICATION_CREDENTIALS"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            file_candidates.append((f"file_env:{env_key}", Path(val)))
+    render_default = Path("/etc/secrets/firebase-service-account.json")
+    if render_default.is_file():
+        file_candidates.append(("render:/etc/secrets/firebase-service-account.json", render_default))
+    local_default = Path("secrets/firebase-service-account.json")
+    if local_default.is_file():
+        file_candidates.append(("local:secrets/firebase-service-account.json", local_default))
+
+    for source_label, fpath in file_candidates:
+        if fpath.is_file():
+            raw_text = fpath.read_text(encoding="utf-8")
+            info = json.loads(raw_text)
+            creds = service_account.Credentials.from_service_account_info(info)
+            return creds, info.get("project_id"), source_label
+
+    return None, None, "adc_default"
+
+
+def _build_firebase_admin_credential(
+    google_creds: Optional[Any] = None, is_emulator: bool = False
+) -> Optional[Any]:
+    """Wraps Google/emulator credentials in a Firebase Admin SDK `credentials.Base` adapter."""
+    if not HAS_FIREBASE_ADMIN or fb_credentials is None:
+        return google_creds
+
+    if is_emulator:
+        import google.auth.credentials
+
+        class _EmulatorAdminCred(fb_credentials.Base):
+            def get_credential(self):
+                return google.auth.credentials.AnonymousCredentials()
+
+        return _EmulatorAdminCred()
+
+    if google_creds is None:
+        return fb_credentials.ApplicationDefault()
+
+    if isinstance(google_creds, fb_credentials.Base):
+        return google_creds
+
+    class _WrappedGoogleAdminCred(fb_credentials.Base):
+        def __init__(self, creds: Any) -> None:
+            self._creds = creds
+
+        def get_credential(self):
+            return self._creds
+
+    return _WrappedGoogleAdminCred(google_creds)
+
+
+def _get_or_init_firebase_app(
+    project_id: str, admin_cred: Any, app_tag: str
+) -> Any:
+    """Safely retrieves or initializes a named Firebase Admin App without colliding on `[DEFAULT]`."""
+    safe_tag = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in app_tag)
+    app_name = f"playorderbot_{project_id}_{safe_tag}"
+    with _firebase_app_lock:
+        if app_name in firebase_admin._apps:
+            return firebase_admin.get_app(app_name)
+        return firebase_admin.initialize_app(
+            credential=admin_cred,
+            options={"projectId": project_id},
+            name=app_name,
+        )
+
+
+class FirestoreRepository:
+    """
+    Production Firestore repository with atomic transactions,
+    idempotency protection, and offline/emulator resilience.
+    """
+
+    def __init__(
+        self,
+        project_id: Optional[str] = None,
+        emulator_host: Optional[str] = None,
+        use_mock: bool = False,
+        credentials: Optional[Any] = None,
+        strict: Optional[bool] = None,
+    ) -> None:
+        explicit_project = project_id or os.getenv("FIREBASE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
+        self.project_id = explicit_project or "playorderbot-a371b"
+        self.emulator_host = emulator_host or os.getenv("FIRESTORE_EMULATOR_HOST")
+        self.use_mock = use_mock
+        self.auth_source = "mock" if use_mock else ("emulator" if self.emulator_host else "adc_default")
+
+        # Internal in-memory fallback/mock state for isolated hermetic tests
+        self._mock_data: Dict[str, Dict[str, Dict[str, Any]]] = {
+            "users": {},
+            "balances": {},
+            "orders": {},
+            "ledger_transactions": {},
+            "withdrawals": {},
+            "payment_methods": {},
+            "settings": {},
+            "support_records": {},
+            "disputes": {},
+            "audit_logs": {},
+            "bot_state": {},
+            "webhook_updates": {},
+        }
+        self._mock_transactions_lock = False
+        self._mock_lock = threading.RLock()
+
+        require_real = (
+            strict
+            if strict is not None
+            else (
+                not self.use_mock
+                and not self.emulator_host
+                and os.getenv("USE_FIRESTORE", "").lower() in ("true", "1", "yes")
+                and os.getenv("FIRESTORE_ALLOW_MOCK", "").lower() not in ("true", "1", "yes")
+            )
+        )
+
+        self.client: Optional[Any] = None
+        self.firebase_app: Optional[Any] = None
+        if not self.use_mock and HAS_FIRESTORE:
+            try:
+                if self.emulator_host:
+                    os.environ["FIRESTORE_EMULATOR_HOST"] = self.emulator_host
+                    self.auth_source = "emulator"
+                    if HAS_FIREBASE_ADMIN and fb_firestore is not None:
+                        emu_cred = _build_firebase_admin_credential(is_emulator=True)
+                        self.firebase_app = _get_or_init_firebase_app(
+                            self.project_id, emu_cred, f"emulator_{self.emulator_host}"
+                        )
+                        self.client = fb_firestore.client(app=self.firebase_app)
+                    else:
+                        self.client = firestore.Client(project=self.project_id)
+                else:
+                    resolved_creds = credentials
+                    inferred_project: Optional[str] = None
+                    if resolved_creds is not None:
+                        self.auth_source = "explicit_credentials"
+                    else:
+                        resolved_creds, inferred_project, self.auth_source = _resolve_firestore_credentials()
+                    if not explicit_project and inferred_project:
+                        self.project_id = str(inferred_project)
+
+                    if HAS_FIREBASE_ADMIN and fb_firestore is not None:
+                        admin_cred = _build_firebase_admin_credential(resolved_creds, is_emulator=False)
+                        app_tag = f"{self.auth_source}_{id(resolved_creds)}" if credentials is not None else self.auth_source
+                        self.firebase_app = _get_or_init_firebase_app(self.project_id, admin_cred, app_tag)
+                        self.client = fb_firestore.client(app=self.firebase_app)
+                    elif resolved_creds is not None:
+                        self.client = firestore.Client(project=self.project_id, credentials=resolved_creds)
+                    else:
+                        self.client = firestore.Client(project=self.project_id)
+                logger.info(
+                    "Connected to Firestore via Firebase Admin SDK (project=%s, emulator=%s, auth=%s)",
+                    self.project_id,
+                    self.emulator_host,
+                    self.auth_source,
+                )
+            except Exception as exc:
+                if require_real:
+                    raise RuntimeError(
+                        f"Strict Firestore initialization failed for project '{self.project_id}': {exc}"
+                    ) from exc
+                logger.warning("Failed to initialize native Firestore Client, falling back to mock: %s", exc)
+                self.client = None
+                self.use_mock = True
+        else:
+            if require_real and not HAS_FIRESTORE:
+                raise RuntimeError("google-cloud-firestore is not installed while USE_FIRESTORE=true.")
+            self.use_mock = True
+
+    # -------------------------------------------------------------------------
+    # USER OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def get_or_create_user(
+        self,
+        telegram_id: int,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        referrer_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Atomically gets an existing user or creates a new one with a default balance record."""
+        tid = int(telegram_id)
+        doc_id = str(tid)
+        now_str = _get_utc_now_str()
+
+        if not self.use_mock and self.client is not None:
+            user_ref = self.client.collection("users").document(doc_id)
+            user_doc = user_ref.get()
+            if user_doc.exists:
+                data = user_doc.to_dict() or {}
+                updates: Dict[str, Any] = {"updated_at": now_str}
+                if username and username != data.get("username"):
+                    updates["username"] = username
+                    data["username"] = username
+                if first_name and first_name != data.get("first_name"):
+                    updates["first_name"] = first_name
+                    data["first_name"] = first_name
+                user_ref.update(updates)
+                data["is_new"] = False
+                return data
+
+            # Create new user & balance atomically
+            valid_ref = int(referrer_id) if (referrer_id and referrer_id != tid) else None
+            new_user = {
+                "id": tid,
+                "telegram_id": tid,
+                "username": username,
+                "first_name": first_name or f"User_{tid}",
+                "language": "en",
+                "language_selected": 0,
+                "account_status": "ACTIVE",
+                "referred_by": valid_ref,
+                "default_payment_method": None,
+                "default_wallet_number": None,
+                "binance_uid": None,
+                "binance_username": None,
+                "created_at": now_str,
+                "updated_at": now_str,
+            }
+            new_balance = {
+                "user_id": tid,
+                "telegram_id": tid,
+                "available_paisa": 0,
+                "reserved_paisa": 0,
+                "lifetime_credited_paisa": 0,
+                "lifetime_paid_paisa": 0,
+                "available_gpc": 0,
+                "available_coupon": 0,
+                "refunded_gpc": 0,
+                "refunded_coupon": 0,
+                "updated_at": now_str,
+            }
+            batch = self.client.batch()
+            batch.set(user_ref, new_user)
+            balance_ref = self.client.collection("balances").document(doc_id)
+            batch.set(balance_ref, new_balance)
+            batch.commit()
+            result = dict(new_user)
+            result["is_new"] = True
+            return result
+
+        # Mock / In-Memory Mode
+        users = self._mock_data["users"]
+        if doc_id in users:
+            u = users[doc_id]
+            if username:
+                u["username"] = username
+            if first_name:
+                u["first_name"] = first_name
+            u["updated_at"] = now_str
+            res = dict(u)
+            res["is_new"] = False
+            return res
+
+        valid_ref = int(referrer_id) if (referrer_id and referrer_id != tid) else None
+        new_u = {
+            "id": tid,
+            "telegram_id": tid,
+            "username": username,
+            "first_name": first_name or f"User_{tid}",
+            "language": "en",
+            "language_selected": 0,
+            "account_status": "ACTIVE",
+            "referred_by": valid_ref,
+            "default_payment_method": None,
+            "default_wallet_number": None,
+            "binance_uid": None,
+            "binance_username": None,
+            "created_at": now_str,
+            "updated_at": now_str,
+        }
+        users[doc_id] = new_u
+        self._mock_data["balances"][doc_id] = {
+            "user_id": tid,
+            "telegram_id": tid,
+            "available_paisa": 0,
+            "reserved_paisa": 0,
+            "lifetime_credited_paisa": 0,
+            "lifetime_paid_paisa": 0,
+            "available_gpc": 0,
+            "available_coupon": 0,
+            "refunded_gpc": 0,
+            "refunded_coupon": 0,
+            "updated_at": now_str,
+        }
+        res = dict(new_u)
+        res["is_new"] = True
+        return res
+
+    def get_user_by_telegram_id(self, telegram_id: int) -> Optional[Dict[str, Any]]:
+        """Retrieves user profile by Telegram ID."""
+        doc_id = str(int(telegram_id))
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("users").document(doc_id).get()
+            if doc.exists:
+                return doc.to_dict()
+            return None
+        return self._mock_data["users"].get(doc_id)
+
+    def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Retrieves user profile by system ID."""
+        return self.get_user_by_telegram_id(user_id)
+
+    def update_user(self, telegram_id: int, **fields: Any) -> None:
+        """Updates arbitrary user attributes."""
+        doc_id = str(int(telegram_id))
+        fields["updated_at"] = _get_utc_now_str()
+        if not self.use_mock and self.client is not None:
+            self.client.collection("users").document(doc_id).update(fields)
+            return
+        if doc_id in self._mock_data["users"]:
+            self._mock_data["users"][doc_id].update(fields)
+
+    def set_user_display_name(self, telegram_id: int, display_name: str) -> None:
+        """Sets user display name."""
+        name = str(display_name).strip() if display_name else ""
+        self.update_user(telegram_id, first_name=name)
+
+    def get_user_display_name(self, telegram_id: int) -> Optional[str]:
+        """Gets user display name."""
+        u = self.get_user_by_telegram_id(telegram_id)
+        return u.get("first_name") if u else None
+
+    def get_user_payment_methods(self, telegram_id: int) -> Dict[str, Optional[str]]:
+        """Retrieves stored payment credentials for a user."""
+        doc_id = str(int(telegram_id))
+        default_methods = {
+            "bkash": None,
+            "nagad": None,
+            "cellfin": None,
+            "bank": None,
+            "binance_uid": None,
+            "binance_username": None,
+        }
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("payment_methods").document(doc_id).get()
+            if doc.exists:
+                data = doc.to_dict() or {}
+                default_methods.update({k: v for k, v in data.items() if k in default_methods})
+            return default_methods
+
+        stored = self._mock_data["payment_methods"].get(doc_id, {})
+        default_methods.update({k: v for k, v in stored.items() if k in default_methods})
+        return default_methods
+
+    def set_user_payment_method(self, telegram_id: int, method: str, value: str) -> None:
+        """Persists a payment method identifier."""
+        doc_id = str(int(telegram_id))
+        field_map = {
+            "bkash": "bkash",
+            "nagad": "nagad",
+            "cellfin": "cellfin",
+            "bank": "bank",
+            "binance": "binance_uid",
+            "binance_uid": "binance_uid",
+            "binance_username": "binance_username",
+        }
+        key = field_map.get(method.lower(), method.lower())
+        clean_v = str(value).replace("UID:", "").strip() if key == "binance_uid" else str(value).strip()
+        payload = {key: clean_v, "updated_at": _get_utc_now_str()}
+        if not self.use_mock and self.client is not None:
+            self.client.collection("payment_methods").document(doc_id).set(payload, merge=True)
+            return
+
+        if doc_id not in self._mock_data["payment_methods"]:
+            self._mock_data["payment_methods"][doc_id] = {}
+        self._mock_data["payment_methods"][doc_id].update(payload)
+
+    def count_users(self) -> int:
+        """Counts total registered users."""
+        if not self.use_mock and self.client is not None:
+            # Firestore count query
+            count_query = self.client.collection("users").count()
+            results = count_query.get()
+            return int(results[0][0].value) if results else 0
+        return len(self._mock_data["users"])
+
+    # -------------------------------------------------------------------------
+    # BALANCE & PRODUCT BALANCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def get_user_balance(self, user_id: int) -> Dict[str, Any]:
+        """
+        Retrieves user financial balance in integer paisa and GPC/Coupon counts.
+        """
+        doc_id = str(int(user_id))
+        defaults = {
+            "user_id": int(user_id),
+            "telegram_id": int(user_id),
+            "available_paisa": 0,
+            "reserved_paisa": 0,
+            "lifetime_credited_paisa": 0,
+            "lifetime_paid_paisa": 0,
+            "available_gpc": 0,
+            "available_coupon": 0,
+            "refunded_gpc": 0,
+            "refunded_coupon": 0,
+            "gpc_balance": 0,
+            "coupon_balance": 0,
+        }
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("balances").document(doc_id).get()
+            if doc.exists:
+                d = doc.to_dict() or {}
+                res = dict(defaults)
+                res.update(d)
+                res["gpc_balance"] = res.get("available_gpc", 0)
+                res["coupon_balance"] = res.get("available_coupon", 0)
+                return res
+            return defaults
+
+        stored = self._mock_data["balances"].get(doc_id, {})
+        res = dict(defaults)
+        res.update(stored)
+        res["gpc_balance"] = res.get("available_gpc", 0)
+        res["coupon_balance"] = res.get("available_coupon", 0)
+        return res
+
+    def get_user_product_balances(self, user_id: int) -> Dict[str, int]:
+        """Returns GPC and Coupon counts for profile screen."""
+        b = self.get_user_balance(user_id)
+        return {
+            "available_gpc": b.get("available_gpc", 0),
+            "gpc_balance": b.get("available_gpc", 0),
+            "available_coupon": b.get("available_coupon", 0),
+            "coupon_balance": b.get("available_coupon", 0),
+            "refunded_gpc": b.get("refunded_gpc", 0),
+            "refunded_coupon": b.get("refunded_coupon", 0),
+        }
+
+    # -------------------------------------------------------------------------
+    # ATOMIC FINANCIAL TRANSACTIONS
+    # -------------------------------------------------------------------------
+
+    def atomic_credit_order(
+        self,
+        user_id: int,
+        order_code: str,
+        amount_minor: int,
+        item_type: str = "GPC",
+        order_updates: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Atomically approves and credits an order, writes an immutable ledger entry,
+        and increments the user's available balance and GPC/Coupon count.
+        Enforces transaction-level duplicate credit guards per order_code and normalized Google Play Order ID.
+        """
+        uid = int(user_id)
+        doc_id = str(uid)
+        now_str = _get_utc_now_str()
+        item_type_upper = (item_type or "GPC").strip().upper()
+        norm_from_updates = str((order_updates or {}).get("order_id_normalized") or "").strip().upper()
+
+        if order_updates and order_updates.get("is_expired") is True:
+            logger.warning("Refused to credit expired order %s.", order_code)
+            return False
+
+        def _credit_entry_code(norm_oid: str) -> str:
+            if norm_oid:
+                oid_hash = hashlib.sha256(norm_oid.encode("utf-8")).hexdigest()[:12].upper()
+                return f"TX-CRD-{oid_hash}"
+            return f"TX-CRD-{order_code}"
+
+        if not self.use_mock and self.client is not None:
+            transaction = self.client.transaction()
+            balance_ref = self.client.collection("balances").document(doc_id)
+            order_ref = self.client.collection("orders").document(order_code)
+
+            @transactional
+            def _txn(txn: Transaction) -> bool:
+                o_snap = order_ref.get(transaction=txn)
+                o_existing = (o_snap.to_dict() or {}) if o_snap.exists else {}
+                if o_snap.exists:
+                    if (
+                        o_existing.get("is_expired") is True
+                        or o_existing.get("verification_status") == "ORDER_EXPIRED"
+                    ):
+                        return False
+                    if (
+                        o_existing.get("financial_status") == "CREDITED"
+                        or o_existing.get("submission_status") == "APPROVED"
+                    ):
+                        logger.warning("Refused duplicate credit for already-credited order %s.", order_code)
+                        return False
+
+                norm_oid = norm_from_updates or str(o_existing.get("order_id_normalized") or "").strip().upper()
+                entry_code = _credit_entry_code(norm_oid)
+                ledger_ref = self.client.collection("ledger_transactions").document(entry_code)
+
+                b_snap = balance_ref.get(transaction=txn)
+                l_snap = ledger_ref.get(transaction=txn)
+                if l_snap.exists:
+                    logger.warning(
+                        "Refused duplicate ORDER_CREDIT via ledger lock (%s / %s).",
+                        order_code,
+                        entry_code,
+                    )
+                    return False
+
+                b_data = b_snap.to_dict() if b_snap.exists else {}
+
+                cur_avail = int(b_data.get("available_paisa", 0))
+                cur_lifetime = int(b_data.get("lifetime_credited_paisa", 0))
+                cur_gpc = int(b_data.get("available_gpc", 0))
+                cur_coupon = int(b_data.get("available_coupon", 0))
+
+                new_avail = cur_avail + amount_minor
+                new_lifetime = cur_lifetime + amount_minor
+                if item_type_upper == "GPC":
+                    cur_gpc += 1
+                else:
+                    cur_coupon += 1
+
+                # Update Balance
+                txn.set(
+                    balance_ref,
+                    {
+                        "user_id": uid,
+                        "telegram_id": uid,
+                        "available_paisa": new_avail,
+                        "lifetime_credited_paisa": new_lifetime,
+                        "available_gpc": cur_gpc,
+                        "available_coupon": cur_coupon,
+                        "updated_at": now_str,
+                    },
+                    merge=True,
+                )
+
+                # Update/Create Order atomically only inside this committed credit transaction
+                o_payload = dict(order_updates) if order_updates else {}
+                o_payload["order_code"] = order_code
+                o_payload.setdefault("user_id", uid)
+                o_payload.setdefault("telegram_id", uid)
+                o_payload.setdefault("created_at", now_str)
+                o_payload["submission_status"] = "APPROVED"
+                o_payload["financial_status"] = "CREDITED"
+                o_payload["reward_amount_minor"] = amount_minor
+                o_payload["verified_at"] = now_str
+                o_payload["updated_at"] = now_str
+                if o_payload.get("expire_at") is not None:
+                    parsed_exp = _to_utc_datetime(o_payload["expire_at"])
+                    if parsed_exp is not None:
+                        o_payload["expire_at"] = parsed_exp
+                txn.set(order_ref, o_payload, merge=True)
+
+                # Write Immutable Ledger Entry
+                ledger_payload = {
+                    "entry_code": entry_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "entry_type": "ORDER_CREDIT",
+                    "amount_minor": amount_minor,
+                    "currency": "BDT",
+                    "related_order_id": order_code,
+                    "idempotency_key": f"credit_{norm_oid or order_code}",
+                    "created_by": "SYSTEM",
+                    "reason": f"Order {order_code} ({item_type_upper}) verification reward",
+                    "created_at": now_str,
+                }
+                txn.set(ledger_ref, ledger_payload)
+                return True
+
+            try:
+                return _txn(transaction)
+            except Exception as exc:
+                logger.warning("Transaction error in atomic_credit_order (%s): %s", order_code, exc)
+                return False
+
+        # Mock Mode
+        with self._mock_lock:
+            existing_order = self._mock_data["orders"].get(order_code)
+            if existing_order is not None:
+                if (
+                    existing_order.get("is_expired") is True
+                    or existing_order.get("verification_status") == "ORDER_EXPIRED"
+                ):
+                    return False
+                if (
+                    existing_order.get("financial_status") == "CREDITED"
+                    or existing_order.get("submission_status") == "APPROVED"
+                ):
+                    logger.warning("Refused duplicate credit for already-credited order %s.", order_code)
+                    return False
+
+            norm_oid = norm_from_updates or str(
+                (existing_order or {}).get("order_id_normalized") or ""
+            ).strip().upper()
+            entry_code = _credit_entry_code(norm_oid)
+            if entry_code in self._mock_data["ledger_transactions"]:
+                logger.warning(
+                    "Refused duplicate ORDER_CREDIT via mock ledger lock (%s / %s).",
+                    order_code,
+                    entry_code,
+                )
+                return False
+
+            b = self._mock_data["balances"].setdefault(doc_id, {
+                "user_id": uid,
+                "telegram_id": uid,
+                "available_paisa": 0,
+                "reserved_paisa": 0,
+                "lifetime_credited_paisa": 0,
+                "lifetime_paid_paisa": 0,
+                "available_gpc": 0,
+                "available_coupon": 0,
+                "refunded_gpc": 0,
+                "refunded_coupon": 0,
+                "updated_at": now_str,
+            })
+            b["available_paisa"] = int(b.get("available_paisa", 0)) + amount_minor
+            b["lifetime_credited_paisa"] = int(b.get("lifetime_credited_paisa", 0)) + amount_minor
+            if item_type_upper == "GPC":
+                b["available_gpc"] = int(b.get("available_gpc", 0)) + 1
+            else:
+                b["available_coupon"] = int(b.get("available_coupon", 0)) + 1
+            b["updated_at"] = now_str
+
+            # Update/Create order in mock (matches Firestore merge=True behavior)
+            o = self._mock_data["orders"].setdefault(
+                order_code, {"order_code": order_code, "user_id": uid, "telegram_id": uid, "created_at": now_str}
+            )
+            if order_updates:
+                o.update(order_updates)
+            o["order_code"] = order_code
+            o.setdefault("user_id", uid)
+            o.setdefault("telegram_id", uid)
+            o.setdefault("created_at", now_str)
+            o["submission_status"] = "APPROVED"
+            o["financial_status"] = "CREDITED"
+            o["reward_amount_minor"] = amount_minor
+            o["verified_at"] = now_str
+            o["updated_at"] = now_str
+
+            # Insert Ledger Entry
+            self._mock_data["ledger_transactions"][entry_code] = {
+                "entry_code": entry_code,
+                "user_id": uid,
+                "telegram_id": uid,
+                "entry_type": "ORDER_CREDIT",
+                "amount_minor": amount_minor,
+                "currency": "BDT",
+                "related_order_id": order_code,
+                "idempotency_key": f"credit_{norm_oid or order_code}",
+                "created_by": "SYSTEM",
+                "reason": f"Order {order_code} ({item_type_upper}) verification reward",
+                "created_at": now_str,
+            }
+            return True
+
+    def atomic_reserve_payout(
+        self,
+        user_id: int,
+        payout_code: str,
+        amount_minor: int,
+        payment_method: str,
+        recipient_wallet: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Atomically validates balance, enforces idempotency per payout/confirmation key,
+        locks funds (available -> reserved), creates a payout request, and logs PAYOUT_RESERVATION.
+        """
+        uid = int(user_id)
+        doc_id = str(uid)
+        now_str = _get_utc_now_str()
+        clean_idem = str(idempotency_key).strip() if idempotency_key else None
+        if clean_idem:
+            idem_hash = hashlib.sha256(f"{uid}:{clean_idem}".encode("utf-8")).hexdigest()[:12].upper()
+            entry_code = f"TX-RSV-{idem_hash}"
+            ledger_idem = f"rsv_idem_{idem_hash}"
+        else:
+            entry_code = f"TX-RSV-{payout_code}"
+            ledger_idem = f"rsv_{payout_code}"
+
+        if amount_minor < 30000:
+            return False, "MINIMUM_NOT_MET"
+
+        if not self.use_mock and self.client is not None:
+            transaction = self.client.transaction()
+            balance_ref = self.client.collection("balances").document(doc_id)
+            payout_ref = self.client.collection("withdrawals").document(payout_code)
+            ledger_ref = self.client.collection("ledger_transactions").document(entry_code)
+
+            @transactional
+            def _txn(txn: Transaction) -> Tuple[bool, str]:
+                p_snap = payout_ref.get(transaction=txn)
+                l_snap = ledger_ref.get(transaction=txn)
+                b_snap = balance_ref.get(transaction=txn)
+
+                if p_snap.exists:
+                    return True, f"IDEMPOTENT_EXISTING:{payout_code}"
+                if l_snap.exists:
+                    existing_code = (l_snap.to_dict() or {}).get("related_payout_id") or payout_code
+                    return True, f"IDEMPOTENT_EXISTING:{existing_code}"
+
+                if not b_snap.exists:
+                    return False, "INSUFFICIENT_FUNDS"
+                b_data = b_snap.to_dict() or {}
+                avail = int(b_data.get("available_paisa", 0))
+                if avail < amount_minor:
+                    return False, "INSUFFICIENT_FUNDS"
+
+                cur_reserved = int(b_data.get("reserved_paisa", 0))
+                new_avail = avail - amount_minor
+                new_reserved = cur_reserved + amount_minor
+
+                txn.update(balance_ref, {
+                    "available_paisa": new_avail,
+                    "reserved_paisa": new_reserved,
+                    "updated_at": now_str,
+                })
+
+                payout_payload = {
+                    "payout_code": payout_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "amount_minor": amount_minor,
+                    "currency": "BDT",
+                    "payment_method": payment_method,
+                    "recipient_wallet": recipient_wallet,
+                    "status": "REQUESTED",
+                    "idempotency_key": clean_idem,
+                    "reviewed_by": None,
+                    "reviewed_at": None,
+                    "payment_reference": None,
+                    "review_note": None,
+                    "created_at": now_str,
+                    "updated_at": now_str,
+                }
+                txn.set(payout_ref, payout_payload)
+
+                ledger_payload = {
+                    "entry_code": entry_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "entry_type": "PAYOUT_RESERVATION",
+                    "amount_minor": -amount_minor,
+                    "currency": "BDT",
+                    "related_payout_id": payout_code,
+                    "idempotency_key": ledger_idem,
+                    "created_by": "SYSTEM",
+                    "reason": f"Funds reserved for withdrawal {payout_code}",
+                    "created_at": now_str,
+                }
+                txn.set(ledger_ref, ledger_payload)
+                return True, "SUCCESS"
+
+            try:
+                return _txn(transaction)
+            except Exception as exc:
+                logger.warning("Transaction error in atomic_reserve_payout (%s): %s", payout_code, exc)
+                return False, "TRANSACTION_CONCURRENCY_ERROR"
+
+        # Mock Mode
+        with self._mock_lock:
+            if payout_code in self._mock_data["withdrawals"]:
+                return True, f"IDEMPOTENT_EXISTING:{payout_code}"
+            existing_ledger = self._mock_data["ledger_transactions"].get(entry_code)
+            if existing_ledger is not None:
+                existing_code = existing_ledger.get("related_payout_id") or payout_code
+                return True, f"IDEMPOTENT_EXISTING:{existing_code}"
+
+            b = self._mock_data["balances"].setdefault(doc_id, {
+                "user_id": uid,
+                "telegram_id": uid,
+                "available_paisa": 0,
+                "reserved_paisa": 0,
+                "lifetime_credited_paisa": 0,
+                "lifetime_paid_paisa": 0,
+                "available_gpc": 0,
+                "available_coupon": 0,
+                "refunded_gpc": 0,
+                "refunded_coupon": 0,
+                "updated_at": now_str,
+            })
+            avail = int(b.get("available_paisa", 0))
+            if avail < amount_minor:
+                return False, "INSUFFICIENT_FUNDS"
+
+            b["available_paisa"] = avail - amount_minor
+            b["reserved_paisa"] = int(b.get("reserved_paisa", 0)) + amount_minor
+            b["updated_at"] = now_str
+
+            self._mock_data["withdrawals"][payout_code] = {
+                "payout_code": payout_code,
+                "user_id": uid,
+                "telegram_id": uid,
+                "amount_minor": amount_minor,
+                "currency": "BDT",
+                "payment_method": payment_method,
+                "recipient_wallet": recipient_wallet,
+                "status": "REQUESTED",
+                "idempotency_key": clean_idem,
+                "reviewed_by": None,
+                "reviewed_at": None,
+                "payment_reference": None,
+                "review_note": None,
+                "created_at": now_str,
+                "updated_at": now_str,
+            }
+
+            self._mock_data["ledger_transactions"][entry_code] = {
+                "entry_code": entry_code,
+                "user_id": uid,
+                "telegram_id": uid,
+                "entry_type": "PAYOUT_RESERVATION",
+                "amount_minor": -amount_minor,
+                "currency": "BDT",
+                "related_payout_id": payout_code,
+                "idempotency_key": ledger_idem,
+                "created_by": "SYSTEM",
+                "reason": f"Funds reserved for withdrawal {payout_code}",
+                "created_at": now_str,
+            }
+            return True, "SUCCESS"
+
+    def atomic_complete_payout(
+        self,
+        payout_code: str,
+        admin_telegram_id: int,
+        payment_reference: str,
+        review_note: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Atomically approves payout, transitions status to PAID,
+        moves reserved paisa to lifetime_paid_paisa, and records PAYOUT_COMPLETED.
+        """
+        now_str = _get_utc_now_str()
+        entry_code = f"TX-CMP-{uuid.uuid4().hex[:8].upper()}"
+
+        if not self.use_mock and self.client is not None:
+            transaction = self.client.transaction()
+            payout_ref = self.client.collection("withdrawals").document(payout_code)
+            ledger_ref = self.client.collection("ledger_transactions").document(entry_code)
+
+            @transactional
+            def _txn(txn: Transaction) -> Tuple[bool, str]:
+                p_snap = payout_ref.get(transaction=txn)
+                if not p_snap.exists:
+                    return False, "PAYOUT_NOT_FOUND"
+                p_data = p_snap.to_dict() or {}
+                if p_data.get("status") not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING"):
+                    return False, "INVALID_STATUS"
+
+                uid = int(p_data["user_id"])
+                amount_minor = int(p_data["amount_minor"])
+                balance_ref = self.client.collection("balances").document(str(uid))
+                b_snap = balance_ref.get(transaction=txn)
+                b_data = b_snap.to_dict() or {}
+
+                cur_reserved = int(b_data.get("reserved_paisa", 0))
+                cur_paid = int(b_data.get("lifetime_paid_paisa", 0))
+
+                new_reserved = max(0, cur_reserved - amount_minor)
+                new_paid = cur_paid + amount_minor
+
+                txn.update(balance_ref, {
+                    "reserved_paisa": new_reserved,
+                    "lifetime_paid_paisa": new_paid,
+                    "updated_at": now_str,
+                })
+
+                txn.update(payout_ref, {
+                    "status": "PAID",
+                    "reviewed_by": int(admin_telegram_id),
+                    "reviewed_at": now_str,
+                    "payment_reference": payment_reference,
+                    "review_note": review_note,
+                    "updated_at": now_str,
+                })
+
+                txn.set(ledger_ref, {
+                    "entry_code": entry_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "entry_type": "PAYOUT_COMPLETED",
+                    "amount_minor": 0,
+                    "currency": "BDT",
+                    "related_payout_id": payout_code,
+                    "idempotency_key": f"cmp_{payout_code}",
+                    "created_by": str(admin_telegram_id),
+                    "reason": f"Payout {payout_code} approved and transferred (ref: {payment_reference})",
+                    "created_at": now_str,
+                })
+                return True, "SUCCESS"
+
+            try:
+                return _txn(transaction)
+            except Exception as exc:
+                logger.warning("Transaction error in atomic_reserve_payout (%s): %s", payout_code, exc)
+                return False, "TRANSACTION_CONCURRENCY_ERROR"
+
+        # Mock Mode
+        p = self._mock_data["withdrawals"].get(payout_code)
+        if not p:
+            return False, "PAYOUT_NOT_FOUND"
+        if p.get("status") not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING"):
+            return False, "INVALID_STATUS"
+
+        uid = int(p["user_id"])
+        amount_minor = int(p["amount_minor"])
+        b = self._mock_data["balances"].setdefault(str(uid), {})
+        cur_reserved = int(b.get("reserved_paisa", 0))
+        cur_paid = int(b.get("lifetime_paid_paisa", 0))
+
+        b["reserved_paisa"] = max(0, cur_reserved - amount_minor)
+        b["lifetime_paid_paisa"] = cur_paid + amount_minor
+        b["updated_at"] = now_str
+
+        p["status"] = "PAID"
+        p["reviewed_by"] = int(admin_telegram_id)
+        p["reviewed_at"] = now_str
+        p["payment_reference"] = payment_reference
+        p["review_note"] = review_note
+        p["updated_at"] = now_str
+
+        self._mock_data["ledger_transactions"][entry_code] = {
+            "entry_code": entry_code,
+            "user_id": uid,
+            "telegram_id": uid,
+            "entry_type": "PAYOUT_COMPLETED",
+            "amount_minor": 0,
+            "currency": "BDT",
+            "related_payout_id": payout_code,
+            "idempotency_key": f"cmp_{payout_code}",
+            "created_by": str(admin_telegram_id),
+            "reason": f"Payout {payout_code} approved and transferred (ref: {payment_reference})",
+            "created_at": now_str,
+        }
+        return True, "SUCCESS"
+
+    def atomic_reject_payout(
+        self,
+        payout_code: str,
+        admin_telegram_id: int,
+        review_note: str,
+    ) -> Tuple[bool, str]:
+        """
+        Atomically rejects payout, marks REJECTED, releases reserved paisa back to available,
+        and logs PAYOUT_RELEASE in the ledger.
+        """
+        now_str = _get_utc_now_str()
+        entry_code = f"TX-REL-{uuid.uuid4().hex[:8].upper()}"
+
+        if not self.use_mock and self.client is not None:
+            transaction = self.client.transaction()
+            payout_ref = self.client.collection("withdrawals").document(payout_code)
+            ledger_ref = self.client.collection("ledger_transactions").document(entry_code)
+
+            @transactional
+            def _txn(txn: Transaction) -> Tuple[bool, str]:
+                p_snap = payout_ref.get(transaction=txn)
+                if not p_snap.exists:
+                    return False, "PAYOUT_NOT_FOUND"
+                p_data = p_snap.to_dict() or {}
+                if p_data.get("status") not in ("REQUESTED", "UNDER_REVIEW", "PROCESSING"):
+                    return False, "INVALID_STATUS"
+
+                uid = int(p_data["user_id"])
+                amount_minor = int(p_data["amount_minor"])
+                balance_ref = self.client.collection("balances").document(str(uid))
+                b_snap = balance_ref.get(transaction=txn)
+                b_data = b_snap.to_dict() or {}
+
+                cur_reserved = int(b_data.get("reserved_paisa", 0))
+                cur_avail = int(b_data.get("available_paisa", 0))
+
+                new_reserved = max(0, cur_reserved - amount_minor)
+                new_avail = cur_avail + amount_minor
+
+                txn.update(balance_ref, {
+                    "reserved_paisa": new_reserved,
+                    "available_paisa": new_avail,
+                    "updated_at": now_str,
+                })
+
+                txn.update(payout_ref, {
+                    "status": "REJECTED",
+                    "reviewed_by": int(admin_telegram_id),
+                    "reviewed_at": now_str,
+                    "review_note": review_note,
+                    "updated_at": now_str,
+                })
+
+                txn.set(ledger_ref, {
+                    "entry_code": entry_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "entry_type": "PAYOUT_RELEASE",
+                    "amount_minor": amount_minor,
+                    "currency": "BDT",
+                    "related_payout_id": payout_code,
+                    "idempotency_key": f"rel_{payout_code}",
+                    "created_by": str(admin_telegram_id),
+                    "reason": f"Payout {payout_code} rejected: {review_note}",
+                    "created_at": now_str,
+                })
+                return True, "SUCCESS"
+
+            try:
+                return _txn(transaction)
+            except Exception as exc:
+                logger.warning("Transaction error in atomic_reserve_payout (%s): %s", payout_code, exc)
+                return False, "TRANSACTION_CONCURRENCY_ERROR"
+
+        # Mock Mode
+        p = self._mock_data["withdrawals"].get(payout_code)
+        if not p:
+            return False, "PAYOUT_NOT_FOUND"
+        if p.get("status") not in ("REQUESTED", "UNDER_REVIEW", "PROCESSING"):
+            return False, "INVALID_STATUS"
+
+        uid = int(p["user_id"])
+        amount_minor = int(p["amount_minor"])
+        b = self._mock_data["balances"].setdefault(str(uid), {})
+        cur_reserved = int(b.get("reserved_paisa", 0))
+        cur_avail = int(b.get("available_paisa", 0))
+
+        b["reserved_paisa"] = max(0, cur_reserved - amount_minor)
+        b["available_paisa"] = cur_avail + amount_minor
+        b["updated_at"] = now_str
+
+        p["status"] = "REJECTED"
+        p["reviewed_by"] = int(admin_telegram_id)
+        p["reviewed_at"] = now_str
+        p["review_note"] = review_note
+        p["updated_at"] = now_str
+
+        self._mock_data["ledger_transactions"][entry_code] = {
+            "entry_code": entry_code,
+            "user_id": uid,
+            "telegram_id": uid,
+            "entry_type": "PAYOUT_RELEASE",
+            "amount_minor": amount_minor,
+            "currency": "BDT",
+            "related_payout_id": payout_code,
+            "idempotency_key": f"rel_{payout_code}",
+            "created_by": str(admin_telegram_id),
+            "reason": f"Payout {payout_code} rejected: {review_note}",
+            "created_at": now_str,
+        }
+        return True, "SUCCESS"
+
+    def atomic_refund_order(
+        self,
+        order_code: str,
+        admin_telegram_id: int,
+        review_note: str,
+    ) -> Tuple[bool, str]:
+        """
+        Atomically executes an order refund:
+        - Sets financial_status='REVERSED', submission_status='REJECTED'
+        - Reverses user available paisa
+        - Increments refunded GPC/Coupon count and decrements available count
+        - Inserts an append-only REVERSAL ledger entry
+        """
+        now_str = _get_utc_now_str()
+        entry_code = f"TX-REV-{uuid.uuid4().hex[:8].upper()}"
+
+        if not self.use_mock and self.client is not None:
+            transaction = self.client.transaction()
+            order_ref = self.client.collection("orders").document(order_code)
+            ledger_ref = self.client.collection("ledger_transactions").document(entry_code)
+
+            @transactional
+            def _txn(txn: Transaction) -> Tuple[bool, str]:
+                o_snap = order_ref.get(transaction=txn)
+                if not o_snap.exists:
+                    return False, "ORDER_NOT_FOUND"
+                o_data = o_snap.to_dict() or {}
+                if o_data.get("financial_status") != "CREDITED":
+                    return False, "ORDER_NOT_CREDITED"
+
+                uid = int(o_data["user_id"])
+                reward_minor = int(o_data.get("reward_amount_minor", 0))
+                item_type = (o_data.get("item_type") or "GPC").strip().upper()
+
+                balance_ref = self.client.collection("balances").document(str(uid))
+                b_snap = balance_ref.get(transaction=txn)
+                b_data = b_snap.to_dict() or {}
+
+                cur_avail = int(b_data.get("available_paisa", 0))
+                new_avail = max(0, cur_avail - reward_minor)
+
+                updates: Dict[str, Any] = {
+                    "available_paisa": new_avail,
+                    "updated_at": now_str,
+                }
+                if item_type == "GPC":
+                    updates["available_gpc"] = max(0, int(b_data.get("available_gpc", 0)) - 1)
+                    updates["refunded_gpc"] = int(b_data.get("refunded_gpc", 0)) + 1
+                else:
+                    updates["available_coupon"] = max(0, int(b_data.get("available_coupon", 0)) - 1)
+                    updates["refunded_coupon"] = int(b_data.get("refunded_coupon", 0)) + 1
+
+                txn.update(balance_ref, updates)
+
+                txn.update(order_ref, {
+                    "submission_status": "REJECTED",
+                    "financial_status": "REVERSED",
+                    "reviewed_by": int(admin_telegram_id),
+                    "reviewed_at": now_str,
+                    "review_note": review_note,
+                    "updated_at": now_str,
+                })
+
+                txn.set(ledger_ref, {
+                    "entry_code": entry_code,
+                    "user_id": uid,
+                    "telegram_id": uid,
+                    "entry_type": "REVERSAL",
+                    "amount_minor": -reward_minor,
+                    "currency": "BDT",
+                    "related_order_id": order_code,
+                    "idempotency_key": f"rev_{order_code}",
+                    "created_by": str(admin_telegram_id),
+                    "reason": f"Order {order_code} refunded/reversed: {review_note}",
+                    "created_at": now_str,
+                })
+                return True, "SUCCESS"
+
+            try:
+                return _txn(transaction)
+            except Exception as exc:
+                logger.warning("Transaction error in atomic_reserve_payout (%s): %s", payout_code, exc)
+                return False, "TRANSACTION_CONCURRENCY_ERROR"
+
+        # Mock Mode
+        o = self._mock_data["orders"].get(order_code)
+        if not o:
+            return False, "ORDER_NOT_FOUND"
+        if o.get("financial_status") != "CREDITED":
+            return False, "ORDER_NOT_CREDITED"
+
+        uid = int(o["user_id"])
+        reward_minor = int(o.get("reward_amount_minor", 0))
+        item_type = (o.get("item_type") or "GPC").strip().upper()
+
+        b = self._mock_data["balances"].setdefault(str(uid), {})
+        cur_avail = int(b.get("available_paisa", 0))
+        b["available_paisa"] = max(0, cur_avail - reward_minor)
+        if item_type == "GPC":
+            b["available_gpc"] = max(0, int(b.get("available_gpc", 0)) - 1)
+            b["refunded_gpc"] = int(b.get("refunded_gpc", 0)) + 1
+        else:
+            b["available_coupon"] = max(0, int(b.get("available_coupon", 0)) - 1)
+            b["refunded_coupon"] = int(b.get("refunded_coupon", 0)) + 1
+        b["updated_at"] = now_str
+
+        o["submission_status"] = "REJECTED"
+        o["financial_status"] = "REVERSED"
+        o["reviewed_by"] = int(admin_telegram_id)
+        o["reviewed_at"] = now_str
+        o["review_note"] = review_note
+        o["updated_at"] = now_str
+
+        self._mock_data["ledger_transactions"][entry_code] = {
+            "entry_code": entry_code,
+            "user_id": uid,
+            "telegram_id": uid,
+            "entry_type": "REVERSAL",
+            "amount_minor": -reward_minor,
+            "currency": "BDT",
+            "related_order_id": order_code,
+            "idempotency_key": f"rev_{order_code}",
+            "created_by": str(admin_telegram_id),
+            "reason": f"Order {order_code} refunded/reversed: {review_note}",
+            "created_at": now_str,
+        }
+        return True, "SUCCESS"
+
+    # -------------------------------------------------------------------------
+    # ORDER OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def create_order(self, order_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates a new order document."""
+        code = order_data.get("order_code") or f"ORD-{uuid.uuid4().hex[:8].upper()}"
+        order_dict = dict(order_data)
+        order_dict["order_code"] = code
+        now_str = _get_utc_now_str()
+        order_dict.setdefault("created_at", now_str)
+        order_dict.setdefault("updated_at", now_str)
+
+        if not self.use_mock and self.client is not None:
+            fs_doc = dict(order_dict)
+            if fs_doc.get("expire_at") is not None:
+                parsed_exp = _to_utc_datetime(fs_doc["expire_at"])
+                if parsed_exp is not None:
+                    fs_doc["expire_at"] = parsed_exp
+            self.client.collection("orders").document(code).set(fs_doc)
+            return order_dict
+
+        self._mock_data["orders"][code] = order_dict
+        return order_dict
+
+    def get_order_by_code(self, order_code: str) -> Optional[Dict[str, Any]]:
+        """Retrieves order by order_code."""
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("orders").document(order_code).get()
+            return doc.to_dict() if doc.exists else None
+        return self._mock_data["orders"].get(order_code)
+
+    def check_duplicate_order_id(self, normalized_order_id: str) -> Optional[Dict[str, Any]]:
+        """Checks if a normalized order ID is already approved or pending."""
+        norm_id = str(normalized_order_id).strip().upper()
+        if not norm_id:
+            return None
+
+        active_statuses = ["APPROVED", "PENDING_REVIEW", "UNDER_INVESTIGATION"]
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("order_id_normalized", "==", norm_id)
+                .where("submission_status", "in", active_statuses)
+                .limit(1)
+            )
+            docs = list(query.stream())
+            if docs:
+                return docs[0].to_dict()
+            return None
+
+        for o in self._mock_data["orders"].values():
+            if o.get("order_id_normalized") == norm_id and o.get("submission_status") in active_statuses:
+                return dict(o)
+        return None
+
+    def check_token_duplicate(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        """Checks if purchase token hash has already been used in an active order."""
+        if not token_hash:
+            return None
+        active_statuses = ["APPROVED", "PENDING_REVIEW", "UNDER_INVESTIGATION"]
+
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("purchase_token_hash", "==", token_hash)
+                .where("submission_status", "in", active_statuses)
+                .limit(1)
+            )
+            docs = list(query.stream())
+            if docs:
+                return docs[0].to_dict()
+            return None
+
+        for o in self._mock_data["orders"].values():
+            if o.get("purchase_token_hash") == token_hash and o.get("submission_status") in active_statuses:
+                return dict(o)
+        return None
+
+    def list_orders_for_user(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists recent orders submitted by a user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("user_id", "==", uid)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+
+        user_orders = [o for o in self._mock_data["orders"].values() if o.get("user_id") == uid]
+        user_orders.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return user_orders[:limit]
+
+    def cleanup_expired_orders(self, now_dt: Optional[datetime] = None) -> int:
+        """
+        Cleans up expired orders whose 2-month expiration deadline has passed.
+        In Firestore production, TTL policies automatically mark and purge documents on expire_at.
+        This method executes on-demand cleanup and mock-mode TTL emulation.
+        """
+        if now_dt is None:
+            now_dt = datetime.now(timezone.utc)
+        elif now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        if not self.use_mock and self.client is not None:
+            try:
+                query = self.client.collection("orders").where("expire_at", "<=", now_dt).limit(500)
+                docs = list(query.stream())
+                if not docs:
+                    return 0
+                batch = self.client.batch()
+                count = 0
+                for doc in docs:
+                    batch.delete(doc.reference)
+                    count += 1
+                batch.commit()
+                logger.info("Firestore TTL cleanup: purged %d expired orders.", count)
+                return count
+            except Exception as exc:
+                logger.error("Firestore cleanup_expired_orders error: %s", exc)
+                return 0
+
+        # Mock Mode
+        orders = self._mock_data.get("orders", {})
+        to_delete = []
+        for code, o in orders.items():
+            exp = o.get("expire_at") or o.get("expiration_date")
+            exp_dt = _to_utc_datetime(exp)
+            if exp_dt is not None and exp_dt <= now_dt:
+                to_delete.append(code)
+            elif isinstance(exp, str) and exp <= now_str:
+                to_delete.append(code)
+        for code in to_delete:
+            del orders[code]
+        if to_delete:
+            logger.info("Mock TTL cleanup: purged %d expired orders.", len(to_delete))
+        return len(to_delete)
+
+    # -------------------------------------------------------------------------
+    # WITHDRAWAL (PAYOUT) QUEUE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def list_payout_queue(self, status: str = "REQUESTED") -> List[Dict[str, Any]]:
+        """Lists payout queue ordered strictly FIFO (created_at ASCENDING)."""
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("withdrawals")
+                .where("status", "==", status)
+                .order_by("created_at", direction=firestore.Query.ASCENDING)
+            )
+            return [d.to_dict() for d in query.stream()]
+
+        queue = [p for p in self._mock_data["withdrawals"].values() if p.get("status") == status]
+        queue.sort(key=lambda x: x.get("created_at", ""))
+        return queue
+
+    def get_payout_by_code(self, payout_code: str) -> Optional[Dict[str, Any]]:
+        """Retrieves payout request by code."""
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("withdrawals").document(payout_code).get()
+            return doc.to_dict() if doc.exists else None
+        return self._mock_data["withdrawals"].get(payout_code)
+
+    def list_payouts_for_user(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists payouts for a given user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("withdrawals")
+                .where("user_id", "==", uid)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+
+        user_payouts = [p for p in self._mock_data["withdrawals"].values() if p.get("user_id") == uid]
+        user_payouts.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return user_payouts[:limit]
+
+    # -------------------------------------------------------------------------
+    # SETTINGS & AUDIT
+    # -------------------------------------------------------------------------
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Reads a system setting value."""
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("settings").document(key).get()
+            if doc.exists:
+                return (doc.to_dict() or {}).get("value", default)
+            return default
+        s = self._mock_data["settings"].get(key)
+        return s.get("value", default) if s else default
+
+    def set_setting(self, key: str, value: str, updated_by: str = "SYSTEM") -> None:
+        """Sets a system setting value."""
+        payload = {
+            "key": key,
+            "value": str(value),
+            "updated_by": str(updated_by),
+            "updated_at": _get_utc_now_str(),
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("settings").document(key).set(payload)
+            return
+        self._mock_data["settings"][key] = payload
+
+    def get_all_settings(self) -> Dict[str, str]:
+        """Returns all system settings as key-value pairs."""
+        if not self.use_mock and self.client is not None:
+            docs = self.client.collection("settings").stream()
+            return {d.id: (d.to_dict() or {}).get("value", "") for d in docs}
+        return {k: v.get("value", "") for k, v in self._mock_data["settings"].items()}
+
+    def record_audit(
+        self,
+        actor_telegram_id: int,
+        action: str,
+        entity_type: str,
+        entity_id: Optional[str] = None,
+        details: Optional[str] = None,
+    ) -> None:
+        """Records an audit trail event."""
+        log_id = f"AUD-{uuid.uuid4().hex[:12].upper()}"
+        payload = {
+            "id": log_id,
+            "actor_telegram_id": int(actor_telegram_id),
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id else None,
+            "details": details,
+            "created_at": _get_utc_now_str(),
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("audit_logs").document(log_id).set(payload)
+            return
+        self._mock_data["audit_logs"][log_id] = payload
+
+    # -------------------------------------------------------------------------
+    # SUPPORT TICKETS & DISPUTES
+    # -------------------------------------------------------------------------
+
+    def create_support_ticket(
+        self,
+        ticket_code: str,
+        user_id: int,
+        telegram_id: int,
+        message: str,
+        subject: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Creates a customer support ticket."""
+        now_str = _get_utc_now_str()
+        payload = {
+            "ticket_code": ticket_code,
+            "user_id": int(user_id),
+            "telegram_id": int(telegram_id),
+            "subject": subject,
+            "message": message,
+            "status": "OPEN",
+            "admin_reply": None,
+            "replied_by": None,
+            "replied_at": None,
+            "created_at": now_str,
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("support_records").document(ticket_code).set(payload)
+            return payload
+        self._mock_data["support_records"][ticket_code] = payload
+        return payload
+
+    def list_open_support_tickets(self) -> List[Dict[str, Any]]:
+        """Lists open support tickets."""
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("support_records").where("status", "==", "OPEN")
+            return [d.to_dict() for d in query.stream()]
+        return [t for t in self._mock_data["support_records"].values() if t.get("status") == "OPEN"]
+
+    def list_user_support_tickets(self, user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
+        """Lists tickets for a specific user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("support_records")
+                .where("user_id", "==", uid)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        tix = [t for t in self._mock_data["support_records"].values() if t.get("user_id") == uid]
+        tix.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return tix[:limit]
+
+    def resolve_support_ticket(self, ticket_code: str, admin_id: int, reply: str) -> bool:
+        """Resolves a support ticket with admin reply."""
+        now_str = _get_utc_now_str()
+        updates = {
+            "admin_reply": reply.strip(),
+            "replied_by": int(admin_id),
+            "replied_at": now_str,
+            "status": "RESOLVED",
+            "updated_at": now_str,
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("support_records").document(ticket_code).update(updates)
+            return True
+        if ticket_code in self._mock_data["support_records"]:
+            self._mock_data["support_records"][ticket_code].update(updates)
+            return True
+        return False
+
+    def create_dispute(self, dispute_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates a dispute record."""
+        code = dispute_data.get("dispute_code") or f"DSP-{uuid.uuid4().hex[:8].upper()}"
+        d = dict(dispute_data)
+        d["dispute_code"] = code
+        d.setdefault("created_at", _get_utc_now_str())
+        if not self.use_mock and self.client is not None:
+            self.client.collection("disputes").document(code).set(d)
+            return d
+        self._mock_data.setdefault("disputes", {})[code] = d
+        return d
+
+    def list_open_disputes(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Lists open disputes."""
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("disputes").where("status", "==", "OPEN").limit(limit)
+            return [d.to_dict() for d in query.stream()]
+        disputes = [d for d in self._mock_data.get("disputes", {}).values() if d.get("status") == "OPEN"]
+        return disputes[:limit]
+
+    def resolve_dispute(self, dispute_code: str, admin_id: int, decision: str, notes: str) -> bool:
+        """Resolves an open dispute."""
+        status = "REVERSED" if decision == "REVERSE" else "UPHELD"
+        now_str = _get_utc_now_str()
+        updates = {
+            "status": status,
+            "admin_notes": notes.strip(),
+            "resolved_by": int(admin_id),
+            "resolved_at": now_str,
+            "updated_at": now_str,
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("disputes").document(dispute_code).update(updates)
+            return True
+        if dispute_code in self._mock_data.get("disputes", {}):
+            self._mock_data["disputes"][dispute_code].update(updates)
+            return True
+        return False
+
+    # -------------------------------------------------------------------------
+    # USER CONVENIENCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def list_users(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists registered users ordered newest first."""
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("users").order_by("created_at", direction=firestore.Query.DESCENDING).limit(limit)
+            return [d.to_dict() for d in query.stream()]
+        users = list(self._mock_data["users"].values())
+        users.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return users[:limit]
+
+    def count_referrals(self, telegram_id: int) -> int:
+        """Counts referrals registered under this telegram_id."""
+        tid = int(telegram_id)
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("users").where("referred_by", "==", tid).count()
+            results = query.get()
+            return int(results[0][0].value) if results else 0
+        return sum(1 for u in self._mock_data["users"].values() if u.get("referred_by") == tid)
+
+    # -------------------------------------------------------------------------
+    # BALANCE CONVENIENCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def update_balances(self, user_id: int, **fields: Any) -> None:
+        """Updates balance document fields for a user."""
+        doc_id = str(int(user_id))
+        fields["updated_at"] = _get_utc_now_str()
+        if not self.use_mock and self.client is not None:
+            self.client.collection("balances").document(doc_id).set(fields, merge=True)
+            return
+        b = self._mock_data["balances"].setdefault(doc_id, {"user_id": int(user_id), "telegram_id": int(user_id)})
+        b.update(fields)
+
+    # -------------------------------------------------------------------------
+    # ORDER CONVENIENCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def update_order(self, order_code: str, **fields: Any) -> None:
+        """Updates order fields."""
+        fields["updated_at"] = _get_utc_now_str()
+        if not self.use_mock and self.client is not None:
+            self.client.collection("orders").document(order_code).update(fields)
+            return
+        if order_code in self._mock_data["orders"]:
+            self._mock_data["orders"][order_code].update(fields)
+
+    def count_orders_for_user(self, user_id: int) -> int:
+        """Counts total orders submitted by a user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("orders").where("user_id", "==", uid).count()
+            results = query.get()
+            return int(results[0][0].value) if results else 0
+        return sum(1 for o in self._mock_data["orders"].values() if o.get("user_id") == uid)
+
+    def get_pending_orders(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Retrieves orders waiting for review."""
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("submission_status", "==", "PENDING_REVIEW")
+                .order_by("created_at", direction=firestore.Query.ASCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        pending = [o for o in self._mock_data["orders"].values() if o.get("submission_status") == "PENDING_REVIEW"]
+        pending.sort(key=lambda x: x.get("created_at", ""))
+        return pending[:limit]
+
+    def count_pending_orders(self) -> int:
+        """Counts pending orders."""
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("orders").where("submission_status", "==", "PENDING_REVIEW").count()
+            results = query.get()
+            return int(results[0][0].value) if results else 0
+        return sum(1 for o in self._mock_data["orders"].values() if o.get("submission_status") == "PENDING_REVIEW")
+
+    def list_refunded_orders(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists refunded or reversed orders for user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("user_id", "==", uid)
+                .where("financial_status", "==", "REVERSED")
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        refunded = [
+            o for o in self._mock_data["orders"].values()
+            if o.get("user_id") == uid and (o.get("submission_status") in ("REFUNDED", "REJECTED") or o.get("financial_status") in ("REVERSED", "REFUNDED"))
+        ]
+        refunded.sort(key=lambda x: x.get("updated_at") or x.get("created_at", ""), reverse=True)
+        return refunded[:limit]
+
+    def list_rejected_orders(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists rejected orders for user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("orders")
+                .where("user_id", "==", uid)
+                .where("submission_status", "==", "REJECTED")
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        rej = [
+            o for o in self._mock_data["orders"].values()
+            if o.get("user_id") == uid and o.get("submission_status") == "REJECTED"
+        ]
+        rej.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return rej[:limit]
+
+    # -------------------------------------------------------------------------
+    # PAYOUT CONVENIENCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def get_user_active_payout(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Finds active payout for user in queue."""
+        uid = int(user_id)
+        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("withdrawals")
+                .where("user_id", "==", uid)
+                .where("status", "in", active_statuses)
+                .limit(1)
+            )
+            docs = list(query.stream())
+            return docs[0].to_dict() if docs else None
+        for p in self._mock_data["withdrawals"].values():
+            if p.get("user_id") == uid and p.get("status") in active_statuses:
+                return dict(p)
+        return None
+
+    def get_payout_queue_position(self, payout_identifier: Any) -> int:
+        """Calculates 1-based FIFO position for payout."""
+        p_code = str(payout_identifier)
+        p = self.get_payout_by_code(p_code)
+        if not p:
+            for item in self._mock_data["withdrawals"].values():
+                if str(item.get("id")) == p_code or item.get("payout_code") == p_code:
+                    p = item
+                    break
+        if not p:
+            return 1
+        t_time = p.get("created_at", "")
+        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("withdrawals")
+                .where("status", "in", active_statuses)
+                .where("created_at", "<=", t_time)
+            )
+            return len(list(query.stream())) or 1
+        pos = sum(
+            1 for w in self._mock_data["withdrawals"].values()
+            if w.get("status") in active_statuses and w.get("created_at", "") <= t_time
+        )
+        return max(1, pos)
+
+    def count_pending_payouts(self) -> int:
+        """Counts pending payouts in the queue."""
+        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("withdrawals").where("status", "in", active_statuses).count()
+            results = query.get()
+            return int(results[0][0].value) if results else 0
+        return sum(1 for w in self._mock_data["withdrawals"].values() if w.get("status") in active_statuses)
+
+    # -------------------------------------------------------------------------
+    # LEDGER CONVENIENCE OPERATIONS
+    # -------------------------------------------------------------------------
+
+    def append_ledger_entry(self, entry_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Appends an immutable ledger transaction."""
+        code = entry_dict.get("entry_code") or f"TX-{uuid.uuid4().hex[:8].upper()}"
+        d = dict(entry_dict)
+        d["entry_code"] = code
+        d.setdefault("created_at", _get_utc_now_str())
+        if not self.use_mock and self.client is not None:
+            self.client.collection("ledger_transactions").document(code).set(d)
+            return d
+        self._mock_data["ledger_transactions"][code] = d
+        return d
+
+    def list_user_ledger_entries(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        """Lists ledger entries for user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("ledger_transactions")
+                .where("user_id", "==", uid)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        entries = [e for e in self._mock_data["ledger_transactions"].values() if e.get("user_id") == uid]
+        entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return entries[:limit]
+
+    def list_all_ledger_entries(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """Lists all ledger entries across platform."""
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("ledger_transactions")
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        entries = list(self._mock_data["ledger_transactions"].values())
+        entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        return entries[:limit]
+
+    # -------------------------------------------------------------------------
+    # CONNECTIVITY, WEBHOOK DEDUPLICATION & BOT STATE PERSISTENCE
+    # -------------------------------------------------------------------------
+
+    def verify_connection(self) -> Tuple[bool, str]:
+        """Executes a non-destructive lightweight read to verify live Firestore connectivity."""
+        if self.use_mock or self.client is None:
+            return False, "Firestore client is running in mock mode (not connected to Cloud Firestore)."
+        try:
+            list(self.client.collection("settings").limit(1).stream())
+            return True, f"Connected to Cloud Firestore (project={self.project_id}, auth={self.auth_source})"
+        except Exception as exc:
+            return False, f"Firestore connectivity check failed ({type(exc).__name__}): {exc}"
+
+    @staticmethod
+    def _evaluate_webhook_claim(
+        existing: Optional[Dict[str, Any]],
+        update_id: int,
+        lease_seconds: int,
+        now_ts: float,
+    ) -> Tuple[bool, str, Optional[str], Optional[Dict[str, Any]]]:
+        """Evaluates atomic claim/recovery state transitions for `webhook_updates/{update_id}`."""
+        now_str = _get_utc_now_str()
+        uid_int = int(update_id)
+        if existing is None:
+            token = uuid.uuid4().hex
+            return (
+                True,
+                "PROCESSING",
+                token,
+                {
+                    "update_id": uid_int,
+                    "status": "PROCESSING",
+                    "claim_token": token,
+                    "claimed_at": now_str,
+                    "lease_expires_epoch": now_ts + float(lease_seconds),
+                    "processed_at": now_str,
+                    "attempt": 1,
+                },
+            )
+
+        status = str(existing.get("status") or "COMPLETED").upper()
+        if status == "COMPLETED":
+            return False, "COMPLETED", None, None
+
+        if status == "PROCESSING":
+            lease_exp = existing.get("lease_expires_epoch")
+            if isinstance(lease_exp, (int, float)) and now_ts < float(lease_exp):
+                return False, "PROCESSING", None, None
+            # Lease expired/stale -> fall through to atomic reclaim
+
+        if status in ("FAILED", "RETRYABLE", "PROCESSING"):
+            token = uuid.uuid4().hex
+            prev_attempt = int(existing.get("attempt") or 1)
+            new_doc = dict(existing)
+            new_doc.update(
+                {
+                    "update_id": uid_int,
+                    "status": "PROCESSING",
+                    "claim_token": token,
+                    "claimed_at": now_str,
+                    "lease_expires_epoch": now_ts + float(lease_seconds),
+                    "processed_at": now_str,
+                    "attempt": prev_attempt + 1,
+                }
+            )
+            return True, "PROCESSING", token, new_doc
+
+        return False, status, None, None
+
+    @staticmethod
+    def _transition_claimed_webhook_doc(
+        existing: Optional[Dict[str, Any]],
+        claim_token: Optional[str],
+        target_status: str,
+        error_type: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Transitions PROCESSING -> COMPLETED or FAILED only if claim_token matches."""
+        if not existing or not claim_token:
+            return None
+        if str(existing.get("status") or "").upper() != "PROCESSING":
+            return None
+        if existing.get("claim_token") != claim_token:
+            return None
+
+        now_str = _get_utc_now_str()
+        updated = dict(existing)
+        updated["status"] = target_status
+        updated["lease_expires_epoch"] = 0
+        updated["claim_token"] = None
+        if target_status == "COMPLETED":
+            updated["completed_at"] = now_str
+        else:
+            updated["failed_at"] = now_str
+            updated["last_error"] = str(error_type or "")[:120]
+        return updated
+
+    def claim_webhook_update(
+        self,
+        update_id: int,
+        lease_seconds: int = 65,
+        now_epoch: Optional[float] = None,
+    ) -> Tuple[bool, str, Optional[str]]:
+        """
+        Atomically claims a Telegram `update_id` in Firestore `webhook_updates`.
+        Returns `(claimed, status, claim_token)`:
+        - Newly received, `FAILED`/`RETRYABLE`, or expired `PROCESSING` lease -> `(True, "PROCESSING", token)`.
+        - Already `COMPLETED` or active valid `PROCESSING` lease -> `(False, status, None)`.
+        """
+        doc_key = str(int(update_id))
+        now_ts = float(now_epoch) if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+
+        if not self.use_mock and self.client is not None:
+            ref = self.client.collection("webhook_updates").document(doc_key)
+
+            @firestore.transactional
+            def _txn(txn: Transaction) -> Tuple[bool, str, Optional[str]]:
+                snap = ref.get(transaction=txn)
+                existing = snap.to_dict() if snap.exists else None
+                claimed, status, token, new_doc = self._evaluate_webhook_claim(
+                    existing, int(update_id), lease_seconds, now_ts
+                )
+                if claimed and new_doc is not None:
+                    txn.set(ref, new_doc)
+                return claimed, status, token
+
+            return _txn(self.client.transaction())
+
+        with self._mock_lock:
+            bucket = self._mock_data.setdefault("webhook_updates", {})
+            existing = bucket.get(doc_key)
+            claimed, status, token, new_doc = self._evaluate_webhook_claim(
+                existing, int(update_id), lease_seconds, now_ts
+            )
+            if claimed and new_doc is not None:
+                bucket[doc_key] = new_doc
+            return claimed, status, token
+
+    def _finalize_webhook_update(
+        self,
+        update_id: int,
+        claim_token: Optional[str],
+        target_status: str,
+        error_type: str = "",
+    ) -> bool:
+        """Atomically marks a claimed update COMPLETED or FAILED iff `claim_token` still matches."""
+        if not claim_token:
+            return False
+        doc_key = str(int(update_id))
+
+        if not self.use_mock and self.client is not None:
+            ref = self.client.collection("webhook_updates").document(doc_key)
+
+            @firestore.transactional
+            def _txn(txn: Transaction) -> bool:
+                snap = ref.get(transaction=txn)
+                existing = snap.to_dict() if snap.exists else None
+                updated = self._transition_claimed_webhook_doc(
+                    existing, claim_token, target_status, error_type=error_type
+                )
+                if updated is None:
+                    return False
+                txn.set(ref, updated)
+                return True
+
+            return _txn(self.client.transaction())
+
+        with self._mock_lock:
+            bucket = self._mock_data.setdefault("webhook_updates", {})
+            existing = bucket.get(doc_key)
+            updated = self._transition_claimed_webhook_doc(
+                existing, claim_token, target_status, error_type=error_type
+            )
+            if updated is None:
+                return False
+            bucket[doc_key] = updated
+            return True
+
+    def complete_webhook_update(self, update_id: int, claim_token: Optional[str]) -> bool:
+        """Marks a claimed Telegram update as COMPLETED iff `claim_token` owns it."""
+        return self._finalize_webhook_update(update_id, claim_token, "COMPLETED")
+
+    def fail_webhook_update(
+        self, update_id: int, claim_token: Optional[str], error_type: str = ""
+    ) -> bool:
+        """Marks a claimed Telegram update as FAILED/retryable iff `claim_token` still owns it."""
+        return self._finalize_webhook_update(
+            update_id, claim_token, "FAILED", error_type=error_type
+        )
+
+    def mark_webhook_update_processed(self, update_id: int) -> bool:
+        """
+        Backwards-compatible single-step helper that claims and marks COMPLETED.
+        Webhook handlers use `claim_webhook_update` + `complete_webhook_update` / `fail_webhook_update`.
+        """
+        claimed, _, token = self.claim_webhook_update(update_id)
+        if not claimed:
+            return False
+        self.complete_webhook_update(update_id, token)
+        return True
+
+    def get_bot_state(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        """Reads serialized Telegram bot conversation/user state document."""
+        if not self.use_mock and self.client is not None:
+            doc = self.client.collection("bot_state").document(str(doc_id)).get()
+            return doc.to_dict() if doc.exists else None
+        val = self._mock_data.setdefault("bot_state", {}).get(str(doc_id))
+        return dict(val) if val is not None else None
+
+    def set_bot_state(self, doc_id: str, payload: Dict[str, Any]) -> None:
+        """Persists serialized Telegram bot conversation/user state document."""
+        data = dict(payload)
+        data["updated_at"] = _get_utc_now_str()
+        if not self.use_mock and self.client is not None:
+            self.client.collection("bot_state").document(str(doc_id)).set(data)
+            return
+        self._mock_data.setdefault("bot_state", {})[str(doc_id)] = data
+
+    def update_bot_conversation_entry(
+        self, doc_id: str, encoded_key: str, new_state: Optional[Any]
+    ) -> Dict[str, Any]:
+        """
+        Atomically updates or deletes a single conversation key inside `bot_state/{doc_id}`
+        using a Firestore transaction so simultaneous requests for different users do not
+        clobber each other's conversation state in `entries_json`.
+        """
+        key_str = str(encoded_key)
+        doc_key = str(doc_id)
+
+        if not self.use_mock and self.client is not None:
+            doc_ref = self.client.collection("bot_state").document(doc_key)
+
+            @firestore.transactional
+            def _txn(txn: Transaction) -> Dict[str, Any]:
+                snap = doc_ref.get(transaction=txn)
+                entries: Dict[str, Any] = {}
+                if snap.exists:
+                    snap_data = snap.to_dict() or {}
+                    raw_entries = snap_data.get("entries_json")
+                    if isinstance(raw_entries, str) and raw_entries:
+                        parsed = json.loads(raw_entries)
+                        if isinstance(parsed, dict):
+                            entries = parsed
+
+                if new_state is None:
+                    entries.pop(key_str, None)
+                else:
+                    entries[key_str] = new_state
+
+                if not entries:
+                    txn.delete(doc_ref)
+                else:
+                    txn.set(
+                        doc_ref,
+                        {
+                            "entries_json": json.dumps(
+                                entries, default=str, separators=(",", ":")
+                            ),
+                            "updated_at": _get_utc_now_str(),
+                        },
+                    )
+                return dict(entries)
+
+            return _txn(self.client.transaction())
+
+        bucket = self._mock_data.setdefault("bot_state", {})
+        existing_doc = bucket.get(doc_key) or {}
+        entries = {}
+        raw_entries = existing_doc.get("entries_json")
+        if isinstance(raw_entries, str) and raw_entries:
+            parsed = json.loads(raw_entries)
+            if isinstance(parsed, dict):
+                entries = parsed
+
+        if new_state is None:
+            entries.pop(key_str, None)
+        else:
+            entries[key_str] = new_state
+
+        if not entries:
+            bucket.pop(doc_key, None)
+        else:
+            bucket[doc_key] = {
+                "entries_json": json.dumps(
+                    entries, default=str, separators=(",", ":")
+                ),
+                "updated_at": _get_utc_now_str(),
+            }
+        return dict(entries)
+
+    def delete_bot_state(self, doc_id: str) -> None:
+        """Removes a bot state document when dropped or cleared."""
+        if not self.use_mock and self.client is not None:
+            self.client.collection("bot_state").document(str(doc_id)).delete()
+            return
+        self._mock_data.setdefault("bot_state", {}).pop(str(doc_id), None)
+
+    def list_bot_state_prefix(self, prefix: str) -> Dict[str, Dict[str, Any]]:
+        """Loads all bot_state documents whose ID starts with the given prefix."""
+        if not self.use_mock and self.client is not None:
+            results: Dict[str, Dict[str, Any]] = {}
+            for doc in self.client.collection("bot_state").stream():
+                if doc.id.startswith(prefix):
+                    data = doc.to_dict()
+                    if data:
+                        results[doc.id] = data
+            return results
+        bucket = self._mock_data.setdefault("bot_state", {})
+        return {k: dict(v) for k, v in bucket.items() if k.startswith(prefix)}
+
+

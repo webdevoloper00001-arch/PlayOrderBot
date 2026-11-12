@@ -1,0 +1,740 @@
+"""
+Google Play Developer API Purchase Verification Service.
+Enforces strict package allowlisting, official Android Publisher API v3 purchase verification,
+typed error classification, token hashing, and secret protection.
+"""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+import hashlib
+import logging
+from pathlib import Path
+import re
+import socket
+from typing import Any, Dict, Optional, Set
+
+from google.oauth2 import service_account
+from googleapiclient.discovery import Resource, build
+from googleapiclient.errors import HttpError
+
+logger = logging.getLogger("PlayOrderBot.Services.GooglePlay")
+
+SCOPES = ["https://www.googleapis.com/auth/androidpublisher"]
+
+
+class VerificationStatus(str, Enum):
+    VERIFIED = "VERIFIED"
+    INVALID_PURCHASE = "INVALID_PURCHASE"
+    PURCHASE_PENDING = "PURCHASE_PENDING"
+    PURCHASE_CANCELED = "PURCHASE_CANCELED"
+    RETRYABLE_ERROR = "RETRYABLE_ERROR"
+    UNSUPPORTED_PRODUCT = "UNSUPPORTED_PRODUCT"
+    CONFIGURATION_ERROR = "CONFIGURATION_ERROR"
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """Strongly typed result from Google Play purchase verification."""
+    status: VerificationStatus
+    message: str
+    order_id: Optional[str] = None
+    purchase_time_millis: Optional[str] = None
+    purchase_state: Optional[int] = None
+    consumption_state: Optional[int] = None
+    acknowledgement_state: Optional[int] = None
+    sanitized_details: Optional[Dict[str, Any]] = None
+    package_name: Optional[str] = None
+    product_id: Optional[str] = None
+    purchase_token: Optional[str] = None
+    order_state: Optional[str] = None
+    list_price: Optional[Decimal] = None
+    total_price: Optional[Decimal] = None
+
+
+def hash_token(token: str) -> str:
+    """Computes a SHA-256 hash of the purchase token for safe storage and replay protection."""
+    if not token:
+        return ""
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+
+
+def mask_token(token: str) -> str:
+    """Masks purchase token to prevent credential leakage in logs."""
+    cleaned = token.strip()
+    if len(cleaned) <= 10:
+        return "***"
+    return f"{cleaned[:6]}...{cleaned[-4:]}"
+
+
+class GooglePlayService:
+    """Service wrapper for Google Play Developer API (Android Publisher v3)."""
+
+    def __init__(
+        self,
+        service_account_path: Optional[Path] = None,
+        service_account_info: Optional[Dict[str, Any]] = None,
+        owned_packages: Optional[Set[str]] = None,
+        allowed_skus: Optional[Set[str]] = None,
+        service_client: Optional[Resource] = None,
+        credential_source: Optional[str] = None,
+    ) -> None:
+        self.service_account_path = Path(service_account_path) if service_account_path else None
+        self.service_account_info = service_account_info
+        self.owned_packages = {p.strip() for p in owned_packages if p.strip()} if owned_packages else set()
+        self.allowed_skus = {s.strip() for s in allowed_skus if s.strip()} if allowed_skus else set()
+        self._client: Optional[Resource] = service_client
+        self._credential_source = credential_source
+
+    @property
+    def credential_source(self) -> str:
+        """Safe diagnostic identifying which credential source is selected."""
+        if self._credential_source:
+            return self._credential_source
+        if self._client is not None:
+            return "injected_client"
+        if self.service_account_info is not None:
+            if bool(
+                self.service_account_info.get("client_email")
+                or self.service_account_info.get("private_key")
+                or self.service_account_info.get("type")
+            ):
+                return "JSON environment variable"
+        if self.service_account_path is not None:
+            try:
+                if self.service_account_path.is_file():
+                    return "file"
+            except OSError:
+                pass
+        return "missing"
+
+    def is_owned_package(self, package_name: str) -> bool:
+        """Checks if a given package belongs to the verified owned-app allowlist."""
+        if not package_name:
+            return False
+        return package_name.strip() in self.owned_packages
+
+    def is_allowed_sku(self, sku: str) -> bool:
+        """Checks if SKU is in the allowed SKU allowlist (if configured)."""
+        if not self.allowed_skus:
+            return True  # If no specific SKU list configured, any SKU under owned package is acceptable
+        return sku.strip() in self.allowed_skus
+
+    def has_credentials(self) -> bool:
+        """Checks if service account credentials file exists, JSON info provided, or client is already injected."""
+        return self.credential_source != "missing"
+
+    def _get_client(self) -> Resource:
+        """Instantiates the Google Play API client safely using service account credentials."""
+        if self._client is not None:
+            return self._client
+
+        credentials = None
+
+        # 1. Prefer parsed JSON dictionary from environment variable (GOOGLE_SERVICE_ACCOUNT_JSON)
+        if self.service_account_info is not None:
+            try:
+                info_copy = dict(self.service_account_info)
+                if "private_key" in info_copy and isinstance(info_copy["private_key"], str):
+                    info_copy["private_key"] = info_copy["private_key"].replace("\\n", "\n")
+                credentials = service_account.Credentials.from_service_account_info(
+                    info_copy, scopes=SCOPES
+                )
+                logger.info("Initializing Google Play API client from JSON environment variable.")
+            except Exception as exc:
+                logger.error("Configuration Error: Failed to initialize credentials from service account JSON info: %s", type(exc).__name__)
+                raise ValueError("Invalid Google service account JSON credential data.") from exc
+
+        # 2. Fall back to credential file (GOOGLE_SERVICE_ACCOUNT_FILE or local secrets/...)
+        elif self.service_account_path is not None:
+            if not self.service_account_path.exists():
+                raise FileNotFoundError(
+                    f"Google service account key file not found at: {self.service_account_path}"
+                )
+            try:
+                credentials = service_account.Credentials.from_service_account_file(
+                    str(self.service_account_path), scopes=SCOPES
+                )
+                logger.info("Initializing Google Play API client from file at: %s", self.service_account_path.name)
+            except Exception as exc:
+                logger.error("Configuration Error: Failed to read Google service account file: %s", type(exc).__name__)
+                raise ValueError("Invalid Google service account credential file.") from exc
+        else:
+            raise FileNotFoundError("No Google service account credential file or JSON info provided.")
+
+        self._client = build(
+            "androidpublisher", "v3",
+            credentials=credentials,
+            cache_discovery=False,
+        )
+        return self._client
+
+    def verify_product_purchase(
+        self,
+        package_name: str,
+        product_id: str,
+        purchase_token: str,
+        expected_order_id: Optional[str] = None,
+    ) -> VerificationResult:
+        """
+        Authoritatively verifies an in-app product purchase using Google Play Developer API.
+        Enforces package ownership, valid purchase tokens, and state checking.
+        """
+        pkg = package_name.strip()
+        sku = product_id.strip()
+        tok = purchase_token.strip()
+
+        # 1. Package Ownership Guard (Fail Closed)
+        if not self.is_owned_package(pkg):
+            logger.info("Package '%s' is not in the owned-app allowlist. Rejecting auto-verification.", pkg)
+            return VerificationResult(
+                status=VerificationStatus.UNSUPPORTED_PRODUCT,
+                message=f"Package '{pkg}' is not registered in the owner's Google Play Console allowlist.",
+            )
+
+        # 2. SKU Guard (Fail Closed if allowlist active)
+        if not self.is_allowed_sku(sku):
+            logger.info("SKU '%s' is not in the approved SKU allowlist for package '%s'.", sku, pkg)
+            return VerificationResult(
+                status=VerificationStatus.UNSUPPORTED_PRODUCT,
+                message=f"Product SKU '{sku}' is not authorized for automatic verification.",
+            )
+
+        # 3. Parameter Validation
+        if not tok:
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message="Purchase token is missing or empty.",
+            )
+
+        # 4. Invoke Google Play API Client
+        if not self.has_credentials():
+            logger.info("Google Play service account credentials not configured (source: %s). Auto-verification unavailable.", self.credential_source)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+            )
+
+        try:
+            client = self._get_client()
+        except (FileNotFoundError, ValueError) as exc:
+            logger.error("Configuration Error: Service account credentials missing or invalid: %s", exc)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+            )
+        except Exception as exc:
+            logger.error("Configuration Error: Failed to initialize Google Play API client: %s", exc)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Failed to initialize Google Play client.",
+            )
+
+        masked_tok = mask_token(tok)
+        logger.info(
+            "Calling Google Play purchases.products.get for package=%s, sku=%s, token=%s",
+            pkg, sku, masked_tok,
+        )
+
+        try:
+            response = client.purchases().products().get(
+                packageName=pkg,
+                productId=sku,
+                token=tok,
+            ).execute()
+        except HttpError as err:
+            status_code = err.resp.status
+            logger.warning(
+                "Google Play API HttpError [%s] for package=%s, sku=%s: %s",
+                status_code, pkg, sku, err._get_reason(),
+            )
+            # 400 or 404: The token is not found or malformed for this package/SKU
+            if status_code in (400, 404):
+                return VerificationResult(
+                    status=VerificationStatus.INVALID_PURCHASE,
+                    message="Google Play reported this purchase token as invalid or not found.",
+                )
+            # 401 or 403: Service account permission denied (e.g. not linked in console or lacks financial access)
+            elif status_code in (401, 403):
+                return VerificationResult(
+                    status=VerificationStatus.CONFIGURATION_ERROR,
+                    message="Service account lacks Google Play Console permissions for this application.",
+                )
+            # 429 or 5xx: Rate limits or temporary Google outage
+            elif status_code == 429 or status_code >= 500:
+                return VerificationResult(
+                    status=VerificationStatus.RETRYABLE_ERROR,
+                    message=f"Temporary Google API issue (HTTP {status_code}). Please retry or await manual review.",
+                )
+            else:
+                return VerificationResult(
+                    status=VerificationStatus.RETRYABLE_ERROR,
+                    message=f"Unexpected Google API response (HTTP {status_code}).",
+                )
+        except (socket.timeout, TimeoutError) as err:
+            logger.warning("Google Play API timeout for package=%s, sku=%s: %s", pkg, sku, err)
+            return VerificationResult(
+                status=VerificationStatus.RETRYABLE_ERROR,
+                message="Google Play API timed out. Purchase safely retained for retry.",
+            )
+        except Exception as err:
+            logger.error("Unexpected error during Google Play verification: %s", err, exc_info=True)
+            return VerificationResult(
+                status=VerificationStatus.RETRYABLE_ERROR,
+                message=f"Network or connection error connecting to Google Play: {type(err).__name__}",
+            )
+
+        # 5. Authoritative Response Evaluation
+        api_order_id = response.get("orderId")
+        purchase_state = response.get("purchaseState")  # 0: Purchased, 1: Canceled, 2: Pending
+        consumption_state = response.get("consumptionState")  # 0: Yet to consume, 1: Consumed
+        ack_state = response.get("acknowledgementState")  # 0: Yet to ack, 1: Acknowledged
+        purchase_time = response.get("purchaseTimeMillis")
+
+        sanitized_details = {
+            "order_id": api_order_id,
+            "purchase_state": purchase_state,
+            "consumption_state": consumption_state,
+            "acknowledgement_state": ack_state,
+            "purchase_time_millis": purchase_time,
+            "region_code": response.get("regionCode"),
+            "purchase_type": response.get("purchaseType"),
+        }
+
+        # Check Order ID match if caller supplied expected GPA ID
+        if expected_order_id and api_order_id:
+            norm_expected = expected_order_id.strip().upper()
+            norm_actual = api_order_id.strip().upper()
+            if norm_expected != norm_actual:
+                logger.warning(
+                    "Order ID mismatch: expected=%s, authoritative=%s",
+                    norm_expected, norm_actual,
+                )
+                return VerificationResult(
+                    status=VerificationStatus.INVALID_PURCHASE,
+                    message=f"Order ID mismatch: expected '{norm_expected}', but token belongs to '{norm_actual}'.",
+                    order_id=api_order_id,
+                    purchase_state=purchase_state,
+                    sanitized_details=sanitized_details,
+                )
+
+        # Evaluate Purchase State
+        if purchase_state == 0:
+            logger.info("Purchase VERIFIED successfully: orderId=%s, state=%s", api_order_id, purchase_state)
+            return VerificationResult(
+                status=VerificationStatus.VERIFIED,
+                message="Purchase successfully verified by Google Play Developer API.",
+                order_id=api_order_id,
+                purchase_time_millis=purchase_time,
+                purchase_state=purchase_state,
+                consumption_state=consumption_state,
+                acknowledgement_state=ack_state,
+                sanitized_details=sanitized_details,
+            )
+        elif purchase_state == 1:
+            logger.warning("Purchase CANCELED on Google Play: orderId=%s", api_order_id)
+            return VerificationResult(
+                status=VerificationStatus.PURCHASE_CANCELED,
+                message="Google Play reported this purchase as canceled.",
+                order_id=api_order_id,
+                purchase_state=purchase_state,
+                sanitized_details=sanitized_details,
+            )
+        elif purchase_state == 2:
+            logger.info("Purchase PENDING on Google Play: orderId=%s", api_order_id)
+            return VerificationResult(
+                status=VerificationStatus.PURCHASE_PENDING,
+                message="Purchase is currently pending in Google Play (payment not finalized).",
+                order_id=api_order_id,
+                purchase_state=purchase_state,
+                sanitized_details=sanitized_details,
+            )
+        else:
+            logger.warning("Unknown purchase state '%s' from Google Play", purchase_state)
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message=f"Unknown purchase state '{purchase_state}' reported by Google Play.",
+                order_id=api_order_id,
+                purchase_state=purchase_state,
+                sanitized_details=sanitized_details,
+            )
+
+    def acknowledge_purchase(
+        self,
+        package_name: str,
+        product_id: str,
+        purchase_token: str,
+        developer_payload: Optional[str] = None,
+    ) -> bool:
+        """
+        Explicit acknowledgement for non-consumable in-app products.
+        Kept separate from auto-verification to avoid interfering with client app fulfillment.
+        """
+        if not self.is_owned_package(package_name):
+            return False
+
+        try:
+            client = self._get_client()
+            body: Dict[str, Any] = {}
+            if developer_payload:
+                body["developerPayload"] = developer_payload
+            client.purchases().products().acknowledge(
+                packageName=package_name.strip(),
+                productId=product_id.strip(),
+                token=purchase_token.strip(),
+                body=body,
+            ).execute()
+            logger.info("Successfully acknowledged purchase for package=%s, sku=%s", package_name, product_id)
+            return True
+        except Exception as exc:
+            logger.error("Failed to acknowledge purchase for package=%s, sku=%s: %s", package_name, product_id, exc)
+            return False
+
+    def consume_purchase(
+        self,
+        package_name: str,
+        product_id: str,
+        purchase_token: str,
+    ) -> bool:
+        """
+        Explicit consumption for consumable in-app products.
+        Kept separate from auto-verification to avoid premature consumption.
+        """
+        if not self.is_owned_package(package_name):
+            return False
+
+        try:
+            client = self._get_client()
+            client.purchases().products().consume(
+                packageName=package_name.strip(),
+                productId=product_id.strip(),
+                token=purchase_token.strip(),
+            ).execute()
+            logger.info("Successfully consumed purchase for package=%s, sku=%s", package_name, product_id)
+            return True
+        except Exception as exc:
+            logger.error("Failed to consume purchase for package=%s, sku=%s: %s", package_name, product_id, exc)
+            return False
+
+    def verify_order_by_id(
+        self,
+        order_id: str,
+        package_name: Optional[str] = None,
+    ) -> VerificationResult:
+        """
+        Authoritatively looks up and verifies an order using Google Play Developer API orders.get.
+        Iterates through configured owned packages if package_name is not explicitly provided.
+        Validates order existence, state (settled PROCESSED vs CANCELED/PENDING/REFUNDED),
+        package ownership, SKU allowlist (if configured), and verifies purchase token when present.
+        """
+        if not order_id:
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message="Google Play Order ID is missing or empty.",
+            )
+
+        norm_id = order_id.strip().upper()
+        if not norm_id.startswith("GPA.") and re.match(r"^\d{4}-\d{4}-\d{4}-\d{5}(?:\.\.\d+)?$", norm_id):
+            norm_id = f"GPA.{norm_id}"
+
+        # 1. Determine candidate packages to query
+        if package_name:
+            pkg = package_name.strip()
+            if not self.is_owned_package(pkg):
+                logger.info("Package '%s' is not in owned allowlist.", pkg)
+                return VerificationResult(
+                    status=VerificationStatus.UNSUPPORTED_PRODUCT,
+                    message=f"Package '{pkg}' is not registered in the owner's Google Play Console allowlist.",
+                    order_id=norm_id,
+                )
+            candidates = [pkg]
+        else:
+            candidates = list(self.owned_packages)
+            if not candidates:
+                logger.error("No owned packages configured in GOOGLE_PLAY_OWNED_PACKAGES.")
+                return VerificationResult(
+                    status=VerificationStatus.CONFIGURATION_ERROR,
+                    message="Server configuration error: No owned Google Play packages configured.",
+                    order_id=norm_id,
+                )
+
+        # 2. Initialize Google Play API client
+        if not self.has_credentials():
+            logger.info("Google Play service account credentials not configured (source: %s). Auto-verification unavailable.", self.credential_source)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+                order_id=norm_id,
+            )
+
+        try:
+            client = self._get_client()
+        except (FileNotFoundError, ValueError) as exc:
+            logger.error("Configuration Error: Service account credentials missing or invalid: %s", exc)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Google Play service account credentials not configured on server.",
+                order_id=norm_id,
+            )
+        except Exception as exc:
+            logger.error("Configuration Error: Failed to initialize Google Play API client: %s", exc)
+            return VerificationResult(
+                status=VerificationStatus.CONFIGURATION_ERROR,
+                message="Failed to initialize Google Play client.",
+                order_id=norm_id,
+            )
+
+        # 3. Query orders.get across candidate packages
+        response = None
+        matched_pkg = None
+        last_error_code = None
+
+        for candidate_pkg in candidates:
+            logger.info("Calling Google Play orders.get for package=%s, orderId=%s", candidate_pkg, norm_id)
+            try:
+                res = client.orders().get(
+                    packageName=candidate_pkg,
+                    orderId=norm_id,
+                ).execute()
+                response = res
+                matched_pkg = candidate_pkg
+                break
+            except HttpError as err:
+                status_code = err.resp.status
+                last_error_code = status_code
+                logger.warning(
+                    "Google Play orders.get HttpError [%s] for package=%s, orderId=%s: %s",
+                    status_code, candidate_pkg, norm_id, err._get_reason(),
+                )
+                if status_code in (400, 404):
+                    # Order not found in this candidate package; try next package
+                    continue
+                elif status_code in (401, 403):
+                    # Service account permission denied (e.g. requires 'View financial data' permission in Play Console)
+                    return VerificationResult(
+                        status=VerificationStatus.CONFIGURATION_ERROR,
+                        message="Service account lacks Google Play Console permissions to query orders. Financial permission ('View financial data') is required.",
+                        order_id=norm_id,
+                        package_name=candidate_pkg,
+                    )
+                elif status_code == 429 or status_code >= 500:
+                    return VerificationResult(
+                        status=VerificationStatus.RETRYABLE_ERROR,
+                        message=f"Temporary Google API issue (HTTP {status_code}). Please retry or await manual review.",
+                        order_id=norm_id,
+                        package_name=candidate_pkg,
+                    )
+                else:
+                    return VerificationResult(
+                        status=VerificationStatus.RETRYABLE_ERROR,
+                        message=f"Unexpected Google API response (HTTP {status_code}).",
+                        order_id=norm_id,
+                        package_name=candidate_pkg,
+                    )
+            except (socket.timeout, TimeoutError) as err:
+                logger.warning("Google Play orders.get timeout for package=%s, orderId=%s: %s", candidate_pkg, norm_id, err)
+                return VerificationResult(
+                    status=VerificationStatus.RETRYABLE_ERROR,
+                    message="Google Play API timed out while querying order.",
+                    order_id=norm_id,
+                    package_name=candidate_pkg,
+                )
+            except Exception as err:
+                logger.error("Unexpected error during Google Play orders.get: %s", err, exc_info=True)
+                return VerificationResult(
+                    status=VerificationStatus.RETRYABLE_ERROR,
+                    message=f"Network or connection error connecting to Google Play: {type(err).__name__}",
+                    order_id=norm_id,
+                    package_name=candidate_pkg,
+                )
+
+        if response is None:
+            logger.info("Order %s was not found in any owned package (last HTTP status: %s)", norm_id, last_error_code)
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message="Order ID was not found in any owned Google Play application.",
+                order_id=norm_id,
+            )
+
+        # 4. Authoritative Response Evaluation
+        api_order_id = response.get("orderId")
+        order_state = response.get("state")  # 'PROCESSED', 'CANCELED', 'PENDING', 'REFUNDED', etc.
+        purchase_token = response.get("purchaseToken")
+        purchase_time = response.get("purchaseTimeMillis")
+        refund_details = response.get("refundDetails")
+        line_items = response.get("lineItems") or []
+
+        product_id = None
+        if line_items and isinstance(line_items, list):
+            product_id = line_items[0].get("productId")
+
+        from app.services.gpc_coupon_service import GpcCouponService
+        list_price, total_price = GpcCouponService().extract_order_prices(response) if response else (None, None)
+
+        sanitized_details = {
+            "order_id": api_order_id,
+            "package_name": matched_pkg,
+            "state": order_state,
+            "product_id": product_id,
+            "has_refund_details": bool(refund_details),
+            "purchase_time_millis": purchase_time,
+            "line_items_count": len(line_items),
+            "list_price": str(list_price) if list_price is not None else None,
+            "total_price": str(total_price) if total_price is not None else None,
+        }
+
+        # Check Order ID match
+        if api_order_id:
+            api_norm = api_order_id.strip().upper()
+            if api_norm != norm_id:
+                logger.warning("Order ID mismatch: requested=%s, authoritative=%s", norm_id, api_norm)
+                return VerificationResult(
+                    status=VerificationStatus.INVALID_PURCHASE,
+                    message=f"Order ID mismatch: requested '{norm_id}', authoritative '{api_norm}'.",
+                    order_id=api_order_id,
+                    package_name=matched_pkg,
+                    product_id=product_id,
+                    purchase_token=purchase_token,
+                    order_state=order_state,
+                    sanitized_details=sanitized_details,
+                )
+
+        # Check SKU allowlist if configured
+        if product_id and not self.is_allowed_sku(product_id):
+            logger.info("Product SKU '%s' is not in the allowed SKU allowlist.", product_id)
+            return VerificationResult(
+                status=VerificationStatus.UNSUPPORTED_PRODUCT,
+                message=f"Product SKU '{product_id}' is not authorized for rewards.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+
+        # Check refund details
+        if refund_details:
+            logger.warning("Order %s has refund details recorded on Google Play.", norm_id)
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message="Google Play reported this order as refunded.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+
+        # Evaluate Order State
+        if order_state == "PROCESSED":
+            # If purchase_token and product_id are returned, cross-verify with verify_product_purchase
+            if purchase_token and product_id:
+                product_res = self.verify_product_purchase(
+                    package_name=matched_pkg,
+                    product_id=product_id,
+                    purchase_token=purchase_token,
+                    expected_order_id=norm_id,
+                )
+                if product_res.status in (VerificationStatus.PURCHASE_CANCELED, VerificationStatus.PURCHASE_PENDING, VerificationStatus.INVALID_PURCHASE):
+                    logger.warning("orders.get was PROCESSED but purchases.products.get returned %s", product_res.status)
+                    return VerificationResult(
+                        status=product_res.status,
+                        message=product_res.message,
+                        order_id=api_order_id or norm_id,
+                        package_name=matched_pkg,
+                        product_id=product_id,
+                        purchase_token=purchase_token,
+                        order_state=order_state,
+                        purchase_time_millis=product_res.purchase_time_millis or purchase_time,
+                        purchase_state=product_res.purchase_state,
+                        consumption_state=product_res.consumption_state,
+                        acknowledgement_state=product_res.acknowledgement_state,
+                        sanitized_details=sanitized_details,
+                    )
+                return VerificationResult(
+                    status=VerificationStatus.VERIFIED,
+                    message="Order successfully verified by Google Play Developer API.",
+                    order_id=api_order_id or norm_id,
+                    package_name=matched_pkg,
+                    product_id=product_id,
+                    purchase_token=purchase_token,
+                    order_state=order_state,
+                    purchase_time_millis=product_res.purchase_time_millis or purchase_time,
+                    purchase_state=product_res.purchase_state,
+                    consumption_state=product_res.consumption_state,
+                    acknowledgement_state=product_res.acknowledgement_state,
+                    sanitized_details=sanitized_details,
+                    list_price=list_price,
+                    total_price=total_price,
+                )
+
+            # If no purchase_token returned, orders.get state PROCESSED confirms the order authoritatively
+            logger.info("Order %s verified as PROCESSED via Google Play orders.get.", norm_id)
+            return VerificationResult(
+                status=VerificationStatus.VERIFIED,
+                message="Order successfully verified by Google Play Developer API.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                purchase_time_millis=purchase_time,
+                sanitized_details=sanitized_details,
+                list_price=list_price,
+                total_price=total_price,
+            )
+
+        elif order_state == "CANCELED":
+            logger.warning("Order %s reported as CANCELED by Google Play.", norm_id)
+            return VerificationResult(
+                status=VerificationStatus.PURCHASE_CANCELED,
+                message="Google Play reported this order as canceled.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+
+        elif order_state == "PENDING":
+            logger.info("Order %s reported as PENDING by Google Play.", norm_id)
+            return VerificationResult(
+                status=VerificationStatus.PURCHASE_PENDING,
+                message="Google Play reported this order as pending payment.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+
+        elif order_state in ("REFUNDED", "PARTIALLY_REFUNDED", "PENDING_REFUND"):
+            logger.warning("Order %s reported as %s by Google Play.", norm_id, order_state)
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message=f"Google Play reported this order as {order_state.lower().replace('_', ' ')}.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+
+        else:
+            logger.warning("Order %s returned unrecognized state '%s'", norm_id, order_state)
+            return VerificationResult(
+                status=VerificationStatus.INVALID_PURCHASE,
+                message=f"Unrecognized order state '{order_state}' reported by Google Play.",
+                order_id=api_order_id or norm_id,
+                package_name=matched_pkg,
+                product_id=product_id,
+                purchase_token=purchase_token,
+                order_state=order_state,
+                sanitized_details=sanitized_details,
+            )
+

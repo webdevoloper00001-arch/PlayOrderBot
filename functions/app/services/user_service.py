@@ -1,0 +1,814 @@
+"""
+User management service for PlayOrderBot.
+Handles user registration, profile lookups, preferences, and account statuses.
+"""
+
+from datetime import datetime
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+from app.database.connection import Database
+
+logger = logging.getLogger("PlayOrderBot.Services.User")
+
+
+class UserService:
+    # In-memory runtime persistence for development without database dependency
+    _runtime_users: Dict[int, Dict[str, Any]] = {}
+    _runtime_users_by_id: Dict[int, Dict[str, Any]] = {}
+    _runtime_payment_methods: Dict[int, Dict[str, str]] = {}
+    _runtime_display_names: Dict[int, str] = {}
+
+    def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
+        self.db = db
+        self.firestore_repo = firestore_repo
+
+    def get_or_create_user(
+        self,
+        telegram_id: int,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        referrer_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Registers a user automatically or returns the existing profile."""
+        tid = int(telegram_id)
+        uname = str(username).strip() if (username is not None and isinstance(username, str)) else None
+        fname = self._runtime_display_names.get(tid) or (str(first_name).strip() if (first_name is not None and isinstance(first_name, str)) else None)
+
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.get_or_create_user(
+                    telegram_id=tid,
+                    username=uname,
+                    first_name=fname,
+                    referrer_id=referrer_id,
+                )
+            except Exception as exc:
+                logger.warning("Firestore get_or_create_user failed, falling back: %s", exc)
+
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        "SELECT * FROM users WHERE telegram_id = ?;",
+                        (tid,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET username = COALESCE(?, username), first_name = COALESCE(?, first_name), updated_at = CURRENT_TIMESTAMP
+                            WHERE telegram_id = ?;
+                            """,
+                            (uname, fname, tid),
+                        )
+                        res = dict(row)
+                        if fname:
+                            res["first_name"] = fname
+                        if uname:
+                            res["username"] = uname
+                        res["is_new"] = False
+                        self._runtime_users[tid] = res
+                        self._runtime_users_by_id[res["id"]] = res
+                        return res
+
+                    valid_ref = int(referrer_id) if (referrer_id and isinstance(referrer_id, int) and referrer_id != tid) else None
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO users (telegram_id, username, first_name, referred_by, language_selected)
+                        VALUES (?, ?, ?, ?, 0);
+                        """,
+                        (tid, uname, fname, valid_ref),
+                    )
+                    new_id = cursor.lastrowid
+                    cursor = conn.execute("SELECT * FROM users WHERE id = ?;", (new_id,))
+                    res = dict(cursor.fetchone())
+                    res["is_new"] = True
+                    self._runtime_users[tid] = res
+                    self._runtime_users_by_id[new_id] = res
+                    return res
+            except Exception as exc:
+                logger.warning("DB get_or_create_user fallback to in-memory: %s", exc)
+
+        # In-Memory execution
+        if tid in self._runtime_users:
+            user = self._runtime_users[tid]
+            if uname:
+                user["username"] = uname
+            if fname:
+                user["first_name"] = fname
+            user["is_new"] = False
+            return dict(user)
+
+        new_id = len(self._runtime_users_by_id) + 1
+        valid_ref = int(referrer_id) if (referrer_id and isinstance(referrer_id, int) and referrer_id != tid) else None
+        new_user = {
+            "id": new_id,
+            "telegram_id": tid,
+            "username": uname,
+            "first_name": fname or f"User_{tid}",
+            "language": "en",
+            "language_selected": 0,
+            "account_status": "ACTIVE",
+            "referred_by": valid_ref,
+            "default_payment_method": None,
+            "default_wallet_number": None,
+            "binance_uid": None,
+            "binance_username": None,
+            "gpc_balance": 0,
+            "coupon_balance": 0,
+            "refunded_gpc": 0,
+            "refunded_coupon": 0,
+            "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            "is_new": True,
+        }
+        self._runtime_users[tid] = new_user
+        self._runtime_users_by_id[new_id] = new_user
+        return dict(new_user)
+
+    def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                u = self.firestore_repo.get_user_by_id(user_id)
+                if u:
+                    return u
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute("SELECT * FROM users WHERE id = ?;", (user_id,))
+                    row = cursor.fetchone()
+                    if row:
+                        u = dict(row)
+                        if u["telegram_id"] in self._runtime_display_names:
+                            u["first_name"] = self._runtime_display_names[u["telegram_id"]]
+                        return u
+            except Exception:
+                pass
+        return self._runtime_users_by_id.get(user_id)
+
+    def get_user_by_telegram_id(self, telegram_id: int) -> Optional[Dict[str, Any]]:
+        tid = int(telegram_id)
+        if self.firestore_repo is not None:
+            try:
+                u = self.firestore_repo.get_user_by_telegram_id(tid)
+                if u:
+                    return u
+            except Exception:
+                pass
+        user = None
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT * FROM users WHERE telegram_id = ?;",
+                        (tid,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        user = dict(row)
+            except Exception as exc:
+                logger.warning("DB get_user_by_telegram_id failed: %s", exc)
+        if not user:
+            user = self._runtime_users.get(tid)
+        if user and tid in self._runtime_display_names:
+            user = dict(user)
+            user["first_name"] = self._runtime_display_names[tid]
+        return dict(user) if user else None
+
+    def update_language(self, telegram_id: int, language: str) -> None:
+        tid = int(telegram_id)
+        supported = ("bn", "en", "hi", "ar", "ur", "es", "fr", "pt", "ru", "zh")
+        valid_lang = "bn" if language not in supported else language
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.update_user(tid, language=valid_lang, language_selected=1)
+            except Exception:
+                pass
+        if tid in self._runtime_users:
+            self._runtime_users[tid]["language"] = valid_lang
+            self._runtime_users[tid]["language_selected"] = 1
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET language = ?, language_selected = 1, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
+                        """,
+                        (valid_lang, tid),
+                    )
+            except Exception:
+                pass
+
+    def has_saved_language(self, telegram_id: int) -> bool:
+        u = self.get_user_by_telegram_id(telegram_id)
+        if not u:
+            return False
+        return bool(u.get("language_selected"))
+
+    def update_payment_method(
+        self, telegram_id: int, method: str, wallet_number: str
+    ) -> None:
+        tid = int(telegram_id)
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.update_user(
+                    tid, default_payment_method=method, default_wallet_number=wallet_number
+                )
+            except Exception:
+                pass
+        if tid in self._runtime_users:
+            self._runtime_users[tid]["default_payment_method"] = method
+            self._runtime_users[tid]["default_wallet_number"] = wallet_number
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET default_payment_method = ?, default_wallet_number = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
+                        """,
+                        (method, wallet_number, tid),
+                    )
+            except Exception:
+                pass
+
+    def update_name(self, telegram_id: int, new_name: str) -> Tuple[bool, str]:
+        """Updates the user's custom display first_name with persistence confirmation."""
+        clean_name = new_name.strip()
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.set_user_display_name(telegram_id, clean_name)
+                self._runtime_display_names[telegram_id] = clean_name
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("Firestore update_name failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+        if self.db:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET first_name = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
+                        """,
+                        (clean_name, telegram_id),
+                    )
+                self._runtime_display_names[telegram_id] = clean_name
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("DB update_name failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        self._runtime_display_names[telegram_id] = clean_name
+        return True, "SUCCESS"
+
+    def get_user_display_name(self, telegram_id: int) -> Optional[str]:
+        """Returns the user's display first_name."""
+        if self.firestore_repo is not None:
+            try:
+                name = self.firestore_repo.get_user_display_name(telegram_id)
+                if name:
+                    return name
+            except Exception:
+                pass
+        u = self.get_user_by_telegram_id(telegram_id)
+        return u.get("first_name") if u else None
+
+    def get_user_payment_methods(self, telegram_id: int) -> Dict[str, str]:
+        """Retrieves all saved payment methods for this user (Binance, bKash, Nagad, CellFin, Bank)."""
+        methods: Dict[str, str] = {
+            "binance_uid": "",
+            "binance_username": "",
+            "bkash": "",
+            "nagad": "",
+            "cellfin": "",
+            "bank": "",
+        }
+
+        # 1. Retrieve from Firestore first if available (authoritative persistence)
+        if self.firestore_repo is not None:
+            try:
+                stored = self.firestore_repo.get_user_payment_methods(telegram_id)
+                if stored and any(stored.values()):
+                    for k, v in stored.items():
+                        if v:
+                            methods[k] = str(v)
+                    self._runtime_payment_methods[telegram_id] = dict(methods)
+                    return dict(methods)
+            except Exception:
+                pass
+
+        # 2. Retrieve from in-memory runtime store fallback
+        if telegram_id in self._runtime_payment_methods:
+            methods.update(self._runtime_payment_methods[telegram_id])
+            return dict(methods)
+
+        # 2. Fall back to DB if available
+        if self.db:
+            try:
+                user = self.get_user_by_telegram_id(telegram_id)
+                if user:
+                    if user.get("binance_uid"):
+                        methods["binance_uid"] = str(user["binance_uid"])
+                    if user.get("binance_username"):
+                        methods["binance_username"] = str(user["binance_username"])
+                    if user.get("default_payment_method"):
+                        meth = str(user["default_payment_method"]).lower()
+                        wallet = str(user.get("default_wallet_number") or "")
+                        if "bkash" in meth:
+                            methods["bkash"] = wallet
+                        elif "nagad" in meth:
+                            methods["nagad"] = wallet
+                        elif "cellfin" in meth:
+                            methods["cellfin"] = wallet
+                        elif "bank" in meth:
+                            methods["bank"] = wallet
+
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT value FROM settings WHERE key = ?;",
+                        (f"user_methods_{telegram_id}",),
+                    )
+                    row = cursor.fetchone()
+                    if row and row["value"]:
+                        import json
+                        saved = json.loads(row["value"])
+                        if isinstance(saved, dict):
+                            for k, v in saved.items():
+                                if v:
+                                    methods[k] = str(v)
+            except Exception as exc:
+                logger.warning("DB read in get_user_payment_methods skipped: %s", exc)
+
+        # Cache in runtime store
+        self._runtime_payment_methods[telegram_id] = dict(methods)
+        return dict(methods)
+
+    def set_user_payment_method(self, telegram_id: int, method_type: str, account_value: str) -> Tuple[bool, str]:
+        """Saves or updates a specific payment method with persistence confirmation."""
+        import json
+        current = self.get_user_payment_methods(telegram_id)
+        mtype = method_type.strip().lower()
+        clean_val = account_value.strip()
+        current[mtype] = clean_val
+        if mtype in ("binance", "binance_uid"):
+            raw_uid = clean_val.replace("UID:", "").strip()
+            current["binance_uid"] = raw_uid
+
+        if self.firestore_repo is not None:
+            try:
+                val_to_store = current.get("binance_uid", clean_val) if mtype in ("binance", "binance_uid") else clean_val
+                self.firestore_repo.set_user_payment_method(telegram_id, mtype, val_to_store)
+                self._runtime_payment_methods[telegram_id] = dict(current)
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("Firestore set_user_payment_method failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        if self.db:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (key, value, updated_by, updated_at)
+                        VALUES (?, ?, 'USER', CURRENT_TIMESTAMP)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (f"user_methods_{telegram_id}", json.dumps(current)),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET default_payment_method = ?, default_wallet_number = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
+                        """,
+                        (method_type.capitalize(), clean_val, telegram_id),
+                    )
+                    if mtype in ("binance", "binance_uid"):
+                        conn.execute(
+                            """
+                            UPDATE users
+                            SET binance_uid = ?, updated_at = CURRENT_TIMESTAMP
+                            WHERE telegram_id = ?;
+                            """,
+                            (clean_val, telegram_id),
+                        )
+                self._runtime_payment_methods[telegram_id] = dict(current)
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("DB set_user_payment_method failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        # In-memory execution (testing/dev without DB)
+        self._runtime_payment_methods[telegram_id] = dict(current)
+        return True, "SUCCESS"
+
+    def update_binance_details(
+        self,
+        telegram_id: int,
+        binance_uid: Optional[str] = None,
+        binance_username: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Saves or updates the user's authentic Binance payment details."""
+        tid = int(telegram_id)
+        if self.firestore_repo is not None:
+            try:
+                updates: Dict[str, Any] = {}
+                if binance_uid is not None:
+                    updates["binance_uid"] = binance_uid.strip() if binance_uid else None
+                if binance_username is not None:
+                    updates["binance_username"] = binance_username.strip().lstrip("@") if binance_username else None
+                if updates:
+                    self.firestore_repo.update_user(tid, **updates)
+                    if binance_uid:
+                        self.firestore_repo.set_user_payment_method(tid, "binance_uid", binance_uid.strip())
+                    if binance_username:
+                        self.firestore_repo.set_user_payment_method(tid, "binance_username", binance_username.strip().lstrip("@"))
+                if tid in self._runtime_users:
+                    if binance_uid is not None:
+                        self._runtime_users[tid]["binance_uid"] = binance_uid.strip() if binance_uid else None
+                    if binance_username is not None:
+                        self._runtime_users[tid]["binance_username"] = binance_username.strip().lstrip("@") if binance_username else None
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("Firestore update_binance_details failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        if tid in self._runtime_users:
+            if binance_uid is not None:
+                self._runtime_users[tid]["binance_uid"] = binance_uid.strip() if binance_uid else None
+            if binance_username is not None:
+                self._runtime_users[tid]["binance_username"] = binance_username.strip().lstrip("@") if binance_username else None
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    updates = []
+                    params = []
+                    if binance_uid is not None:
+                        updates.append("binance_uid = ?")
+                        params.append(binance_uid.strip() if binance_uid else None)
+                    if binance_username is not None:
+                        updates.append("binance_username = ?")
+                        params.append(binance_username.strip().lstrip("@") if binance_username else None)
+                    if not updates:
+                        return True, "SUCCESS"
+                    updates.append("updated_at = CURRENT_TIMESTAMP")
+                    params.append(tid)
+                    sql = f"UPDATE users SET {', '.join(updates)} WHERE telegram_id = ?;"
+                    conn.execute(sql, tuple(params))
+                return True, "SUCCESS"
+            except Exception as exc:
+                logger.error("DB update_binance_details failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+        return True, "SUCCESS"
+
+    def update_product_balances(
+        self,
+        telegram_id: int,
+        gpc_balance: Optional[int] = None,
+        coupon_balance: Optional[int] = None,
+        refunded_gpc: Optional[int] = None,
+        refunded_coupon: Optional[int] = None,
+    ) -> None:
+        """Updates user-specific GPC and Coupon product balances."""
+        tid = int(telegram_id)
+        if self.firestore_repo is not None:
+            try:
+                fields: Dict[str, Any] = {}
+                if gpc_balance is not None:
+                    fields["available_gpc"] = max(0, int(gpc_balance))
+                if coupon_balance is not None:
+                    fields["available_coupon"] = max(0, int(coupon_balance))
+                if refunded_gpc is not None:
+                    fields["refunded_gpc"] = max(0, int(refunded_gpc))
+                if refunded_coupon is not None:
+                    fields["refunded_coupon"] = max(0, int(refunded_coupon))
+                if fields:
+                    self.firestore_repo.update_balances(tid, **fields)
+            except Exception as exc:
+                logger.warning("Firestore update_product_balances failed: %s", exc)
+
+        if tid in self._runtime_users:
+            u = self._runtime_users[tid]
+            if gpc_balance is not None:
+                u["gpc_balance"] = max(0, int(gpc_balance))
+            if coupon_balance is not None:
+                u["coupon_balance"] = max(0, int(coupon_balance))
+            if refunded_gpc is not None:
+                u["refunded_gpc"] = max(0, int(refunded_gpc))
+            if refunded_coupon is not None:
+                u["refunded_coupon"] = max(0, int(refunded_coupon))
+
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    updates = []
+                    params = []
+                    if gpc_balance is not None:
+                        updates.append("gpc_balance = ?")
+                        params.append(max(0, int(gpc_balance)))
+                    if coupon_balance is not None:
+                        updates.append("coupon_balance = ?")
+                        params.append(max(0, int(coupon_balance)))
+                    if refunded_gpc is not None:
+                        updates.append("refunded_gpc = ?")
+                        params.append(max(0, int(refunded_gpc)))
+                    if refunded_coupon is not None:
+                        updates.append("refunded_coupon = ?")
+                        params.append(max(0, int(refunded_coupon)))
+                    if not updates:
+                        return
+                    updates.append("updated_at = CURRENT_TIMESTAMP")
+                    params.append(tid)
+                    sql = f"UPDATE users SET {', '.join(updates)} WHERE telegram_id = ?;"
+                    conn.execute(sql, tuple(params))
+            except Exception:
+                pass
+
+    def get_user_product_balances(self, user_id: int) -> Dict[str, Any]:
+        """
+        Calculates user-specific available and refunded product quantities (GPC and Coupon).
+        Combines direct balance records and verified order counts.
+        """
+        if self.firestore_repo is not None:
+            try:
+                b = self.firestore_repo.get_user_product_balances(user_id)
+                if b:
+                    return b
+            except Exception:
+                pass
+
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT gpc_balance, coupon_balance, refunded_gpc, refunded_coupon
+                        FROM users WHERE id = ?;
+                        """,
+                        (user_id,),
+                    )
+                    row = cursor.fetchone()
+                    gpc_base = row["gpc_balance"] if (row and "gpc_balance" in row.keys() and row["gpc_balance"] is not None) else 0
+                    coupon_base = row["coupon_balance"] if (row and "coupon_balance" in row.keys() and row["coupon_balance"] is not None) else 0
+                    ref_gpc_base = row["refunded_gpc"] if (row and "refunded_gpc" in row.keys() and row["refunded_gpc"] is not None) else 0
+                    ref_coupon_base = row["refunded_coupon"] if (row and "refunded_coupon" in row.keys() and row["refunded_coupon"] is not None) else 0
+
+                    cursor = conn.execute(
+                        """
+                        SELECT * FROM orders WHERE user_id = ?;
+                        """,
+                        (user_id,),
+                    )
+                    order_rows = cursor.fetchall()
+
+                    has_order_floats = False
+                    order_gpc = 0.0
+                    order_coupon = 0.0
+                    order_ref_gpc = 0.0
+                    order_ref_coupon = 0.0
+
+                    for r in order_rows:
+                        itype = (r["item_type"] or "").strip().upper() if "item_type" in r.keys() and r["item_type"] else ""
+                        pid = (r["product_id"] or "").strip().lower() if "product_id" in r.keys() and r["product_id"] else ""
+                        if "rounded_amount" in r.keys() and r["rounded_amount"] is not None:
+                            qty = float(r["rounded_amount"])
+                            has_order_floats = True
+                        else:
+                            qty = float(r["quantity"] if ("quantity" in r.keys() and r["quantity"] is not None) else 1)
+
+                        f_status = (r["financial_status"] or "").strip().upper() if "financial_status" in r.keys() and r["financial_status"] else ""
+                        s_status = (r["submission_status"] or "").strip().upper() if "submission_status" in r.keys() and r["submission_status"] else ""
+
+                        is_coupon = (itype == "COUPON") or ("coupon" in pid)
+                        is_gpc = (itype == "GPC") or ("gpc" in pid)
+
+                        if f_status == "CREDITED" and s_status == "APPROVED":
+                            if is_coupon:
+                                order_coupon += qty
+                            elif is_gpc:
+                                order_gpc += qty
+                        elif f_status == "REVERSED" or s_status in ("REFUNDED", "REJECTED"):
+                            if is_coupon:
+                                order_ref_coupon += qty
+                            elif is_gpc:
+                                order_ref_gpc += qty
+
+                    total_gpc = gpc_base + order_gpc
+                    total_coupon = coupon_base + order_coupon
+                    total_ref_gpc = ref_gpc_base + order_ref_gpc
+                    total_ref_coupon = ref_coupon_base + order_ref_coupon
+
+                    g_val = total_gpc if (has_order_floats and total_gpc % 1 != 0) else (int(total_gpc) if not has_order_floats else total_gpc)
+                    c_val = total_coupon if (has_order_floats and total_coupon % 1 != 0) else (int(total_coupon) if not has_order_floats else total_coupon)
+                    rg_val = total_ref_gpc if (has_order_floats and total_ref_gpc % 1 != 0) else (int(total_ref_gpc) if not has_order_floats else total_ref_gpc)
+                    rc_val = total_ref_coupon if (has_order_floats and total_ref_coupon % 1 != 0) else (int(total_ref_coupon) if not has_order_floats else total_ref_coupon)
+
+                    return {
+                        "gpc_balance": g_val,
+                        "coupon_balance": c_val,
+                        "available_gpc": g_val,
+                        "available_coupon": c_val,
+                        "refunded_gpc": rg_val,
+                        "refunded_coupon": rc_val,
+                    }
+            except Exception:
+                pass
+
+        # In-Memory fallback
+        u = self.get_user_by_id(user_id) or {}
+        gpc_base = u.get("gpc_balance", 0)
+        coupon_base = u.get("coupon_balance", 0)
+        ref_gpc_base = u.get("refunded_gpc", 0)
+        ref_coupon_base = u.get("refunded_coupon", 0)
+
+        from app.services.order_service import OrderService
+        order_gpc = 0.0
+        order_coupon = 0.0
+        order_ref_gpc = 0.0
+        order_ref_coupon = 0.0
+        has_order_floats = False
+
+        for o in OrderService._runtime_orders.values():
+            if o.get("user_id") == user_id:
+                itype = (o.get("item_type") or "").strip().upper()
+                pid = (o.get("product_id") or "").strip().lower()
+                qty = float(o.get("rounded_amount") or o.get("quantity") or 1.0)
+                has_order_floats = True
+                f_status = (o.get("financial_status") or "").strip().upper()
+                s_status = (o.get("submission_status") or "").strip().upper()
+
+                is_coupon = (itype == "COUPON") or ("coupon" in pid)
+                is_gpc = (itype == "GPC") or ("gpc" in pid)
+
+                if f_status == "CREDITED" and s_status == "APPROVED":
+                    if is_coupon:
+                        order_coupon += qty
+                    elif is_gpc:
+                        order_gpc += qty
+                elif f_status == "REVERSED" or s_status in ("REFUNDED", "REJECTED"):
+                    if is_coupon:
+                        order_ref_coupon += qty
+                    elif is_gpc:
+                        order_ref_gpc += qty
+
+        tot_gpc = float(gpc_base) + order_gpc
+        tot_coupon = float(coupon_base) + order_coupon
+        tot_ref_gpc = float(ref_gpc_base) + order_ref_gpc
+        tot_ref_coupon = float(ref_coupon_base) + order_ref_coupon
+
+        if not has_order_floats and isinstance(gpc_base, int) and isinstance(coupon_base, int):
+            return {
+                "gpc_balance": max(0, int(tot_gpc)),
+                "coupon_balance": max(0, int(tot_coupon)),
+                "available_gpc": max(0, int(tot_gpc)),
+                "available_coupon": max(0, int(tot_coupon)),
+                "refunded_gpc": max(0, int(tot_ref_gpc)),
+                "refunded_coupon": max(0, int(tot_ref_coupon)),
+            }
+
+        g_val = max(0.0, tot_gpc if tot_gpc % 1 != 0 else int(tot_gpc))
+        c_val = max(0.0, tot_coupon if tot_coupon % 1 != 0 else int(tot_coupon))
+        rg_val = max(0.0, tot_ref_gpc if tot_ref_gpc % 1 != 0 else int(tot_ref_gpc))
+        rc_val = max(0.0, tot_ref_coupon if tot_ref_coupon % 1 != 0 else int(tot_ref_coupon))
+
+        return {
+            "gpc_balance": g_val,
+            "coupon_balance": c_val,
+            "available_gpc": g_val,
+            "available_coupon": c_val,
+            "refunded_gpc": rg_val,
+            "refunded_coupon": rc_val,
+        }
+
+    def toggle_notifications(self, telegram_id: int) -> bool:
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "SELECT notifications_enabled FROM users WHERE telegram_id = ?;",
+                (telegram_id,),
+            )
+            row = cursor.fetchone()
+            new_state = 0 if (row and row["notifications_enabled"] == 1) else 1
+            conn.execute(
+                "UPDATE users SET notifications_enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?;",
+                (new_state, telegram_id),
+            )
+            return bool(new_state)
+
+    def set_account_status(self, telegram_id: int, status: str) -> bool:
+        if status not in ("ACTIVE", "SUSPENDED", "TRUSTED"):
+            return False
+        tid = int(telegram_id)
+        updated = False
+        if self.firestore_repo is not None:
+            self.firestore_repo.update_user(tid, account_status=status)
+            updated = True
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        "UPDATE users SET account_status = ?, updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?;",
+                        (status, tid),
+                    )
+                    updated = updated or (cursor.rowcount > 0)
+            except Exception as exc:
+                logger.warning("DB set_account_status fallback to in-memory: %s", exc)
+        if tid in self._runtime_users:
+            self._runtime_users[tid]["account_status"] = status
+            updated = True
+        for u in self._runtime_users_by_id.values():
+            if u.get("telegram_id") == tid:
+                u["account_status"] = status
+                updated = True
+        return updated
+
+    @staticmethod
+    def is_account_suspended(profile: Optional[Dict[str, Any]]) -> bool:
+        """Returns True strictly when an account profile carries account_status == 'SUSPENDED'."""
+        if not profile or not isinstance(profile, dict):
+            return False
+        return str(profile.get("account_status") or "").strip().upper() == "SUSPENDED"
+
+    def list_users(self, limit: int = 50) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                users = self.firestore_repo.list_users(limit=limit)
+                if users:
+                    return users
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT * FROM users ORDER BY created_at DESC LIMIT ?;",
+                        (limit,),
+                    )
+                    return [dict(r) for r in cursor.fetchall()]
+            except Exception:
+                pass
+        return list(self._runtime_users.values())[:limit]
+
+    def count_referrals(self, telegram_id: int) -> int:
+        tid = int(telegram_id)
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.count_referrals(tid)
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT COUNT(*) as cnt FROM users WHERE referred_by = ?;",
+                        (tid,),
+                    )
+                    row = cursor.fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                pass
+        return sum(1 for u in self._runtime_users.values() if u.get("referred_by") == tid)
+
+
+def is_user_suspended(
+    user_id: int,
+    db: Optional[Any] = None,
+    firestore_repo: Optional[Any] = None,
+) -> bool:
+    """Shared safe check determining whether `user_id` is currently SUSPENDED."""
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+
+    if firestore_repo is not None:
+        try:
+            u = firestore_repo.get_user_by_id(uid)
+            if UserService.is_account_suspended(u):
+                return True
+            if u is not None:
+                return False
+        except Exception as exc:
+            logger.warning("Firestore suspension check error for user %s: %s", uid, type(exc).__name__)
+
+    if db is not None:
+        try:
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT account_status FROM users WHERE id = ? LIMIT 1;",
+                    (uid,),
+                ).fetchone()
+                if row is not None:
+                    return str(row["account_status"] or "").strip().upper() == "SUSPENDED"
+        except Exception:
+            pass
+
+    rt = UserService._runtime_users_by_id.get(uid) or UserService._runtime_users.get(uid)
+    return UserService.is_account_suspended(rt)
+

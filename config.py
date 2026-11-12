@@ -111,7 +111,12 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     if not bot_token:
         raise ValueError("Configuration Error: TELEGRAM_BOT_TOKEN is missing or empty in environment.")
 
-    raw_admins = os.getenv("TELEGRAM_ADMIN_IDS", "")
+    raw_admins = (os.getenv("TELEGRAM_ADMIN_IDS") or "").strip()
+    if not raw_admins:
+        legacy_admins = (os.getenv("ADMIN_IDS") or "").strip()
+        if legacy_admins:
+            raw_admins = legacy_admins
+            logger.info("Using legacy ADMIN_IDS fallback; prefer canonical TELEGRAM_ADMIN_IDS.")
     admin_ids = parse_admin_ids(raw_admins)
 
     try:
@@ -152,6 +157,31 @@ def load_config(env_path: Path | None = None) -> AppConfig:
 
     base_dir = Path(__file__).resolve().parent
     raw_g_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    raw_g_file = (
+        os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
+        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+        or ""
+    ).strip()
+
+    # Safe backward-compatible support for legacy GOOGLE_PLAY_SERVICE_ACCOUNT alias
+    legacy_gp_sa = os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT", "").strip()
+    if not raw_g_json and not raw_g_file and legacy_gp_sa:
+        cleaned_legacy = legacy_gp_sa.strip("'\"")
+        looks_like_json = cleaned_legacy.startswith("{")
+        if not looks_like_json and len(cleaned_legacy) > 40 and "/" not in cleaned_legacy and "\\" not in cleaned_legacy:
+            try:
+                import base64
+                if base64.b64decode(cleaned_legacy).decode("utf-8", errors="ignore").strip().startswith("{"):
+                    looks_like_json = True
+            except Exception:
+                pass
+        if looks_like_json:
+            raw_g_json = legacy_gp_sa
+            logger.info("Using legacy GOOGLE_PLAY_SERVICE_ACCOUNT JSON alias; prefer canonical GOOGLE_SERVICE_ACCOUNT_JSON.")
+        else:
+            raw_g_file = legacy_gp_sa
+            logger.info("Using legacy GOOGLE_PLAY_SERVICE_ACCOUNT file alias; prefer canonical GOOGLE_SERVICE_ACCOUNT_FILE.")
+
     g_account_info: Optional[Dict[str, Any]] = None
     g_account_path: Optional[Path] = None
     g_source = "missing"
@@ -192,11 +222,6 @@ def load_config(env_path: Path | None = None) -> AppConfig:
             logger.error("Configuration Error: Failed to parse GOOGLE_SERVICE_ACCOUNT_JSON: %s", exc.msg)
 
     # Resolve file sources
-    raw_g_file = (
-        os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
-        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-        or ""
-    ).strip()
     render_default_secret = Path("/etc/secrets/google-service-account.json")
     local_default_secret = (base_dir / "secrets/google-service-account.json").resolve()
 

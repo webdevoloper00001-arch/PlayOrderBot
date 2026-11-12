@@ -26,10 +26,18 @@ logger = logging.getLogger("PlayOrderBot.Handlers.Admin")
 
 
 def verify_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Verifies that the caller's numeric Telegram ID is in config.admin_ids."""
+    """Verifies that the caller's numeric Telegram ID is authorized via config.is_admin."""
     user = update.effective_user
     config: AppConfig = context.bot_data.get("config")
-    if not user or not config or not config.is_admin(user.id):
+    is_allowed = False
+    if user is not None and config is not None:
+        is_admin_fn = getattr(config, "is_admin", None)
+        if callable(is_admin_fn):
+            res = is_admin_fn(user.id)
+            is_allowed = bool(isinstance(res, bool) and res)
+        elif isinstance(getattr(config, "admin_ids", None), (set, frozenset, list, tuple)):
+            is_allowed = int(user.id) in config.admin_ids
+    if not is_allowed:
         logger.warning(
             "Security Alert: Unauthorized admin access attempt by User ID %s",
             user.id if user else "Unknown",
@@ -189,6 +197,15 @@ async def admin_order_decision(update: Update, context: ContextTypes.DEFAULT_TYP
         details={"result": res},
     )
 
+    if not success:
+        error_msg = f"❌ **অর্ডার প্রসেস ব্যর্থ হয়েছে (Action Failed):**\n\nঅর্ডার `{order_code}` এর জন্য `{decision}` সম্পন্ন করা যায়নি। কারণ: `{res}`"
+        await query.edit_message_text(
+            error_msg,
+            reply_markup=get_admin_back_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
     if decision == "APPROVE":
         status_icon = "✅ Approved"
     elif decision == "REFUND":
@@ -272,6 +289,15 @@ async def admin_payout_decision(update: Update, context: ContextTypes.DEFAULT_TY
         entity_id=payout_code,
         details={"result": res, "tx_ref": tx_ref if decision == "PAID" else None},
     )
+
+    if not success:
+        error_msg = f"❌ **পে-আউট প্রসেস ব্যর্থ হয়েছে (Payout Failed):**\n\nপে-আউট `{payout_code}` সম্পন্ন করা যায়নি। কারণ: `{res}`"
+        await query.edit_message_text(
+            error_msg,
+            reply_markup=get_admin_back_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
 
     status_str = f"✅ Marked as PAID (Ref: `{tx_ref}`)" if decision == "PAID" else "❌ Rejected & Balance Released"
     await query.edit_message_text(

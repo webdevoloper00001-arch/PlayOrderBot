@@ -1,0 +1,582 @@
+"""
+Payout and withdrawal management service for bKash and Nagad.
+Enforces transactional balance reservation, double-spend prevention, and auditable releases.
+"""
+
+from datetime import datetime
+import hashlib
+import logging
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from app.database.connection import Database
+from app.services.ledger_service import LedgerService
+from app.services.user_service import is_user_suspended
+
+logger = logging.getLogger("PlayOrderBot.Services.Payout")
+
+
+class PayoutService:
+    _runtime_payouts: List[Dict[str, Any]] = []
+
+    def __init__(
+        self,
+        db: Optional[Database] = None,
+        ledger_service: Optional[LedgerService] = None,
+        firestore_repo: Optional[Any] = None,
+    ) -> None:
+        self.db = db
+        self.ledger_service = ledger_service
+        self.firestore_repo = firestore_repo
+
+    @staticmethod
+    def validate_wallet_number(wallet: str) -> bool:
+        """Validates standard 11-digit Bangladeshi mobile wallet numbers (e.g. 017xxxxxxxx)."""
+        cleaned = re.sub(r"[\s\-]", "", wallet.strip())
+        return bool(re.match(r"^01[3-9]\d{8}$", cleaned))
+
+    def request_payout(
+        self,
+        user_id: int,
+        amount_paisa: int,
+        payment_method: str,
+        recipient_wallet: str,
+        min_payout_paisa: int = 30000,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Creates a payout request and reserves the amount transactionally in the ledger.
+        Supports idempotent retries via `idempotency_key` without reserving funds twice.
+        """
+        if is_user_suspended(user_id, db=self.db, firestore_repo=self.firestore_repo):
+            logger.warning("Blocked payout request for suspended user_id=%s", user_id)
+            return (
+                False,
+                "ACCOUNT_SUSPENDED: Account is suspended and cannot request withdrawals.",
+                None,
+            )
+
+        if amount_paisa < min_payout_paisa:
+            return (
+                False,
+                f"MIN_PAYOUT_ERROR: Minimum payout is {min_payout_paisa / 100:.2f} BDT.",
+                None,
+            )
+
+        if payment_method in ("bKash", "Nagad"):
+            if not self.validate_wallet_number(recipient_wallet):
+                return (
+                    False,
+                    "INVALID_WALLET: Please provide a valid 11-digit Bangladeshi mobile number.",
+                    None,
+                )
+        elif not recipient_wallet or not str(recipient_wallet).strip():
+            return (
+                False,
+                "INVALID_WALLET: Please provide a valid recipient account or UID.",
+                None,
+            )
+
+        clean_idem = str(idempotency_key).strip() if idempotency_key else None
+        if clean_idem:
+            digest = hashlib.sha256(f"{int(user_id)}:{clean_idem}".encode("utf-8")).hexdigest()[:10].upper()
+            payout_code = f"PAY-{digest}"
+        else:
+            payout_code = f"PAY-{uuid.uuid4().hex[:8].upper()}"
+
+        if self.firestore_repo is not None:
+            try:
+                ok, reason = self.firestore_repo.atomic_reserve_payout(
+                    user_id=user_id,
+                    payout_code=payout_code,
+                    amount_minor=amount_paisa,
+                    payment_method=payment_method,
+                    recipient_wallet=recipient_wallet.strip(),
+                    idempotency_key=clean_idem,
+                )
+                if ok:
+                    target_code = (
+                        reason.split(":", 1)[1]
+                        if isinstance(reason, str) and reason.startswith("IDEMPOTENT_EXISTING:")
+                        else payout_code
+                    )
+                    p = self.firestore_repo.get_payout_by_code(target_code)
+                    return True, "SUCCESS", p
+                elif reason == "INSUFFICIENT_FUNDS":
+                    b = self.firestore_repo.get_user_balance(user_id)
+                    return (
+                        False,
+                        f"INSUFFICIENT_BALANCE: Available balance is {b.get('available_paisa', 0) / 100:.2f} BDT.",
+                        None,
+                    )
+                else:
+                    return False, reason, None
+            except Exception as exc:
+                logger.error("Firestore atomic_reserve_payout failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}", None
+
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    # Check available balance under active transaction lock
+                    balance = self.ledger_service.get_user_balance(user_id) if self.ledger_service else {"available_paisa": 0}
+                    if balance["available_paisa"] < amount_paisa:
+                        return (
+                            False,
+                            f"INSUFFICIENT_BALANCE: Available balance is {balance['available_paisa'] / 100:.2f} BDT.",
+                            None,
+                        )
+
+                    # Insert payout request
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO payout_requests (
+                            payout_code, user_id, amount_minor, payment_method,
+                            recipient_wallet, status
+                        ) VALUES (?, ?, ?, ?, ?, 'REQUESTED');
+                        """,
+                        (payout_code, user_id, amount_paisa, payment_method, recipient_wallet.strip()),
+                    )
+                    payout_id = cursor.lastrowid
+
+                    # Immediately reserve balance in ledger (negative amount locks funds)
+                    idempotency_key = f"payout_reservation_{payout_id}"
+                    if self.ledger_service:
+                        self.ledger_service.append_entry(
+                            user_id=user_id,
+                            entry_type="PAYOUT_RESERVATION",
+                            amount_minor=-amount_paisa,
+                            created_by="SYSTEM",
+                            related_payout_id=payout_id,
+                            reason=f"Reservation for withdrawal {payout_code}",
+                            idempotency_key=idempotency_key,
+                            conn=conn,
+                        )
+
+                    row = conn.execute("SELECT * FROM payout_requests WHERE id = ?;", (payout_id,)).fetchone()
+                    res = dict(row)
+                    self._runtime_payouts.append(res)
+                    return True, "SUCCESS", res
+            except Exception as exc:
+                logger.warning("DB request_payout fallback to in-memory: %s", exc)
+
+        # In-Memory execution
+        balance = self.ledger_service.get_user_balance(user_id) if self.ledger_service else {"available_paisa": 0}
+        if balance["available_paisa"] < amount_paisa:
+            return (
+                False,
+                f"INSUFFICIENT_BALANCE: Available balance is {balance['available_paisa'] / 100:.2f} BDT.",
+                None,
+            )
+
+        payout_dict = {
+            "id": len(self._runtime_payouts) + 1,
+            "payout_code": payout_code,
+            "user_id": user_id,
+            "amount_minor": amount_paisa,
+            "payment_method": payment_method,
+            "recipient_wallet": recipient_wallet.strip(),
+            "status": "REQUESTED",
+            "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            "payment_reference": None,
+            "reviewed_by": None,
+            "reviewed_at": None,
+            "review_note": None,
+        }
+        self._runtime_payouts.append(payout_dict)
+
+        if self.ledger_service:
+            self.ledger_service.append_entry(
+                user_id=user_id,
+                entry_type="PAYOUT_RESERVATION",
+                amount_minor=-amount_paisa,
+                created_by="SYSTEM",
+                related_payout_id=payout_dict["id"],
+                reason=f"Reservation for withdrawal {payout_code}",
+                idempotency_key=f"payout_reservation_{payout_dict['id']}",
+            )
+        return True, "SUCCESS", payout_dict
+
+    def list_user_payouts(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                payouts = self.firestore_repo.list_payouts_for_user(user_id, limit=limit)
+                if payouts:
+                    return payouts
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT * FROM payout_requests
+                        WHERE user_id = ?
+                        ORDER BY created_at DESC
+                        LIMIT ?;
+                        """,
+                        (user_id, limit),
+                    )
+                    return [dict(r) for r in cursor.fetchall()]
+            except Exception:
+                pass
+        payouts = [p for p in self._runtime_payouts if p["user_id"] == user_id]
+        return list(reversed(payouts[-limit:]))
+
+    def get_user_active_payout(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Checks if the user currently has an active withdrawal request in the queue."""
+        if self.firestore_repo is not None:
+            try:
+                active = self.firestore_repo.get_user_active_payout(user_id)
+                if active:
+                    return active
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT * FROM payout_requests
+                        WHERE user_id = ? AND status IN ('REQUESTED', 'UNDER_REVIEW')
+                        ORDER BY created_at ASC
+                        LIMIT 1;
+                        """,
+                        (user_id,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        return dict(row)
+            except Exception:
+                pass
+        for p in self._runtime_payouts:
+            if p["user_id"] == user_id and p["status"] in ('REQUESTED', 'UNDER_REVIEW'):
+                return dict(p)
+        return None
+
+    def get_queue_position(self, payout_id: Any) -> int:
+        """Calculates the 1-based sequential FIFO position of an active payout among all pending requests."""
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.get_payout_queue_position(payout_id)
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT created_at FROM payout_requests WHERE id = ?;",
+                        (payout_id,),
+                    )
+                    target = cursor.fetchone()
+                    if target:
+                        target_time = target["created_at"]
+                        cursor = conn.execute(
+                            """
+                            SELECT COUNT(*) as pos FROM payout_requests
+                            WHERE status IN ('REQUESTED', 'UNDER_REVIEW')
+                              AND (created_at < ? OR (created_at = ? AND id <= ?));
+                            """,
+                            (target_time, target_time, payout_id),
+                        )
+                        row = cursor.fetchone()
+                        return int(row["pos"]) if row else 1
+            except Exception:
+                pass
+
+        # In-Memory position calculation
+        target = None
+        for p in self._runtime_payouts:
+            if p["id"] == payout_id:
+                target = p
+                break
+        if not target:
+            return 1
+
+        t_time = target["created_at"]
+        pos = 0
+        for p in self._runtime_payouts:
+            if p["status"] in ('REQUESTED', 'UNDER_REVIEW'):
+                if p["created_at"] < t_time or (p["created_at"] == t_time and p["id"] <= payout_id):
+                    pos += 1
+        return max(1, pos)
+
+    def list_completed_payouts(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists all completed payouts for the user (status = 'PAID')."""
+        if self.firestore_repo is not None:
+            try:
+                payouts = self.firestore_repo.list_payouts_for_user(user_id, limit=limit)
+                return [p for p in payouts if p.get("status") == "PAID"]
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT * FROM payout_requests
+                        WHERE user_id = ? AND status = 'PAID'
+                        ORDER BY created_at DESC
+                        LIMIT ?;
+                        """,
+                        (user_id, limit),
+                    )
+                    return [dict(r) for r in cursor.fetchall()]
+            except Exception:
+                pass
+        completed = [p for p in self._runtime_payouts if p["user_id"] == user_id and p["status"] == 'PAID']
+        return list(reversed(completed[-limit:]))
+
+    def get_latest_completed_payouts(self, user_id: int, count: int = 5) -> List[Dict[str, Any]]:
+        """Returns the latest N completed payouts for quick display."""
+        return self.list_completed_payouts(user_id=user_id, limit=count)
+
+    def get_payout_by_code(self, payout_code: str) -> Optional[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                p = self.firestore_repo.get_payout_by_code(payout_code)
+                if p:
+                    return p
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT p.*, u.telegram_id, u.username, u.first_name
+                        FROM payout_requests p
+                        JOIN users u ON p.user_id = u.id
+                        WHERE p.payout_code = ?;
+                        """,
+                        (payout_code,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        return dict(row)
+            except Exception:
+                pass
+        for p in self._runtime_payouts:
+            if p["payout_code"] == payout_code:
+                return dict(p)
+        return None
+
+    def get_pending_payouts(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                queue = self.firestore_repo.list_payout_queue(status="REQUESTED")
+                return queue[:limit]
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT p.*, u.telegram_id, u.username
+                        FROM payout_requests p
+                        JOIN users u ON p.user_id = u.id
+                        WHERE p.status IN ('REQUESTED', 'UNDER_REVIEW')
+                        ORDER BY p.created_at ASC
+                        LIMIT ?;
+                        """,
+                        (limit,),
+                    )
+                    return [dict(r) for r in cursor.fetchall()]
+            except Exception:
+                pass
+        pending = [p for p in self._runtime_payouts if p["status"] in ('REQUESTED', 'UNDER_REVIEW')]
+        return pending[:limit]
+
+    def count_pending_payouts(self) -> int:
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.count_pending_payouts()
+            except Exception:
+                pass
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT COUNT(*) as cnt FROM payout_requests WHERE status IN ('REQUESTED', 'UNDER_REVIEW');"
+                    )
+                    row = cursor.fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                pass
+        return sum(1 for p in self._runtime_payouts if p["status"] in ('REQUESTED', 'UNDER_REVIEW'))
+
+    def admin_process_payout(
+        self,
+        payout_code: str,
+        admin_telegram_id: int,
+        decision: str,
+        payment_reference: str = "",
+        review_note: str = "",
+    ) -> Tuple[bool, str]:
+        """
+        Processes administrative payout decision.
+        If PAID: records completion reference.
+        If REJECTED: releases reserved funds back to user ledger via PAYOUT_RELEASE.
+        """
+        # In-Memory sync
+        mem_target = None
+        for p in self._runtime_payouts:
+            if p["payout_code"] == payout_code:
+                mem_target = p
+                break
+
+        if self.firestore_repo is not None:
+            try:
+                if decision == "PAID":
+                    if not payment_reference or not payment_reference.strip():
+                        return False, "TRANSACTION_REFERENCE_REQUIRED"
+                    ok, reason = self.firestore_repo.atomic_complete_payout(
+                        payout_code=payout_code,
+                        admin_telegram_id=admin_telegram_id,
+                        payment_reference=payment_reference.strip(),
+                        review_note=review_note,
+                    )
+                    return ok, "PAID" if ok else reason
+                elif decision in ("REJECT", "REJECTED"):
+                    ok, reason = self.firestore_repo.atomic_reject_payout(
+                        payout_code=payout_code,
+                        admin_telegram_id=admin_telegram_id,
+                        review_note=review_note,
+                    )
+                    return ok, "REJECTED" if ok else reason
+                else:
+                    return False, f"INVALID_DECISION: {decision}"
+            except Exception as exc:
+                logger.error("Firestore admin_process_payout failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        "SELECT * FROM payout_requests WHERE payout_code = ?;",
+                        (payout_code,),
+                    )
+                    payout = cursor.fetchone()
+                    if not payout:
+                        return False, "PAYOUT_NOT_FOUND"
+
+                    if payout["status"] not in ("REQUESTED", "UNDER_REVIEW"):
+                        return False, f"ALREADY_PROCESSED: Current status is {payout['status']}"
+
+                    payout_id = int(payout["id"])
+                    user_id = int(payout["user_id"])
+                    amount_paisa = int(payout["amount_minor"])
+
+                    if decision == "PAID":
+                        if not payment_reference or not payment_reference.strip():
+                            return False, "TRANSACTION_REFERENCE_REQUIRED"
+
+                        conn.execute(
+                            """
+                            UPDATE payout_requests
+                            SET status = 'PAID',
+                                payment_reference = ?,
+                                reviewed_by = ?,
+                                reviewed_at = CURRENT_TIMESTAMP,
+                                review_note = ?,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = ?;
+                            """,
+                            (payment_reference.strip(), admin_telegram_id, review_note, payout_id),
+                        )
+
+                        if self.ledger_service:
+                            self.ledger_service.append_entry(
+                                user_id=user_id,
+                                entry_type="PAYOUT_COMPLETED",
+                                amount_minor=0,
+                                created_by=str(admin_telegram_id),
+                                related_payout_id=payout_id,
+                                reason=f"Disbursed via {payout['payment_method']} TrxID: {payment_reference.strip()}",
+                                idempotency_key=f"payout_completed_{payout_id}",
+                                conn=conn,
+                            )
+                        if mem_target:
+                            mem_target["status"] = "PAID"
+                            mem_target["payment_reference"] = payment_reference.strip()
+                        return True, "PAID"
+
+                    elif decision == "REJECT":
+                        conn.execute(
+                            """
+                            UPDATE payout_requests
+                            SET status = 'REJECTED',
+                                reviewed_by = ?,
+                                reviewed_at = CURRENT_TIMESTAMP,
+                                review_note = ?,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = ?;
+                            """,
+                            (admin_telegram_id, review_note, payout_id),
+                        )
+
+                        if self.ledger_service:
+                            self.ledger_service.append_entry(
+                                user_id=user_id,
+                                entry_type="PAYOUT_RELEASE",
+                                amount_minor=amount_paisa,
+                                created_by=str(admin_telegram_id),
+                                related_payout_id=payout_id,
+                                reason=f"Rejected payout released: {review_note}",
+                                idempotency_key=f"payout_release_{payout_id}",
+                                conn=conn,
+                            )
+                        if mem_target:
+                            mem_target["status"] = "REJECTED"
+                        return True, "REJECTED"
+            except Exception as exc:
+                logger.warning("DB admin_process_payout fallback to in-memory: %s", exc)
+
+        # In-Memory fallback execution
+        if not mem_target:
+            return False, "PAYOUT_NOT_FOUND"
+        if mem_target["status"] not in ("REQUESTED", "UNDER_REVIEW"):
+            return False, f"ALREADY_PROCESSED: Current status is {mem_target['status']}"
+
+        user_id = mem_target["user_id"]
+        amount_paisa = mem_target["amount_minor"]
+
+        if decision == "PAID":
+            if not payment_reference or not payment_reference.strip():
+                return False, "TRANSACTION_REFERENCE_REQUIRED"
+            mem_target["status"] = "PAID"
+            mem_target["payment_reference"] = payment_reference.strip()
+            mem_target["reviewed_by"] = admin_telegram_id
+            mem_target["reviewed_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            mem_target["review_note"] = review_note
+            if self.ledger_service:
+                self.ledger_service.append_entry(
+                    user_id=user_id,
+                    entry_type="PAYOUT_COMPLETED",
+                    amount_minor=0,
+                    created_by=str(admin_telegram_id),
+                    related_payout_id=mem_target["id"],
+                    reason=f"Disbursed via {mem_target['payment_method']} TrxID: {payment_reference.strip()}",
+                    idempotency_key=f"payout_completed_{mem_target['id']}",
+                )
+            return True, "PAID"
+        elif decision == "REJECT":
+            mem_target["status"] = "REJECTED"
+            mem_target["reviewed_by"] = admin_telegram_id
+            mem_target["reviewed_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            mem_target["review_note"] = review_note
+            if self.ledger_service:
+                self.ledger_service.append_entry(
+                    user_id=user_id,
+                    entry_type="PAYOUT_RELEASE",
+                    amount_minor=amount_paisa,
+                    created_by=str(admin_telegram_id),
+                    related_payout_id=mem_target["id"],
+                    reason=f"Rejected payout released: {review_note}",
+                    idempotency_key=f"payout_release_{mem_target['id']}",
+                )
+            return True, "REJECTED"
+        return False, "INVALID_DECISION"
+

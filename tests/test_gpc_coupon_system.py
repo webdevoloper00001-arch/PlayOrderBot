@@ -36,6 +36,7 @@ Safe Failures:
 from decimal import Decimal
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -293,7 +294,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.1111-2222-3333-00001",
             "state": "PROCESSED",
-            "purchaseTimeMillis": "1729000000000",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_item_1", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         ok_gpc, _, ord_gpc = self.order_service.submit_order_by_id(
@@ -309,7 +310,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.1111-2222-3333-00002",
             "state": "PROCESSED",
-            "purchaseTimeMillis": "1729000000000",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "coupon_item_1", "listPrice": {"priceMicros": "2490000"}, "totalPrice": {"priceMicros": "990000"}}],
         }
         ok_cpn, _, ord_cpn = self.order_service.submit_order_by_id(
@@ -334,6 +335,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.5555-5555-5555-00001",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.5555-5555-5555-00001")
@@ -341,6 +343,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.5555-5555-5555-00002",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "cpn_p", "listPrice": {"priceMicros": "2490000"}, "totalPrice": {"priceMicros": "990000"}}],
         }
         self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.5555-5555-5555-00002")
@@ -375,6 +378,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.7777-1111-2222-00001",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.7777-1111-2222-00001")
@@ -382,6 +386,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.7777-1111-2222-00002",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "cpn_p", "listPrice": {"priceMicros": "2490000"}, "totalPrice": {"priceMicros": "990000"}}],
         }
         self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.7777-1111-2222-00002")
@@ -415,6 +420,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.9999-1111-2222-00001",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         _, _, ord_gpc = self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.9999-1111-2222-00001")
@@ -447,6 +453,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.9999-1111-2222-00002",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "cpn_p", "listPrice": {"priceMicros": "2490000"}, "totalPrice": {"priceMicros": "990000"}}],
         }
         _, _, ord_cpn = self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.9999-1111-2222-00002")
@@ -487,7 +494,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.0000-0000-0000-00001",
             "state": "PROCESSED",
-            "purchaseTimeMillis": "1729000000000",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "unknown_price_item"}], # No price information!
         }
 
@@ -538,7 +545,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         mock_context = MagicMock()
         mock_context.bot_data = {
             "order_service": self.order_service,
-            "config": MagicMock(admin_telegram_ids=[999999]),
+            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
         }
 
         run_async(admin_review_orders(mock_update, mock_context))
@@ -562,6 +569,7 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.8888-2222-1111-00001",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         _, _, ord_row = self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.8888-2222-1111-00001")
@@ -575,7 +583,7 @@ class TestGpcCouponSystem(unittest.TestCase):
             "order_service": self.order_service,
             "settings_service": self.settings_service,
             "audit_service": self.audit_service,
-            "config": MagicMock(admin_telegram_ids=[999999]),
+            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
         }
 
         run_async(admin_order_decision(mock_update, mock_context))

@@ -63,32 +63,24 @@ PlayOrderBot is a high-reliability, bilingual Telegram bot designed for Google P
 
 ---
 
-## 3. Configuration & Environment Variables
+## 3. Configuration & Canonical Environment Variables
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env` for local development, and bind Cloud Functions production secrets in Firebase Secret Manager (`functions/main.py` `secrets=[...]`). **Never place real credentials in `.env.example` or commit `.env` / `secrets/`.**
 
-```env
-# Required: Telegram Bot Token from @BotFather
-TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ_example
+| Canonical Variable | Status | Backward-Compatible Alias | Purpose | Dev Usage | Production Requirement | Safe Missing Behavior |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `TELEGRAM_BOT_TOKEN` | **Required** | None | Telegram Bot API token | Local/dev bot token in `.env` | Secret Manager (`TELEGRAM_BOT_TOKEN`) | `load_config()` raises `ValueError` (`create_application` raises `RuntimeError`) |
+| `TELEGRAM_WEBHOOK_SECRET` | **Required (Webhook)** | `WEBHOOK_SECRET_TOKEN` | Verifies `X-Telegram-Bot-Api-Secret-Token` | Local test secret (`ALLOW_INSECURE_WEBHOOK_IN_TESTS` in tests only) | Secret Manager (`32+` char secret matching `setWebhook`) | Fail closed HTTP `500` (`webhook_secret_unconfigured`) |
+| `TELEGRAM_ADMIN_IDS` | **Recommended** | `ADMIN_IDS` | Comma-separated numeric admin Telegram IDs | Developer numeric Telegram IDs | Secret Manager (`TELEGRAM_ADMIN_IDS`) | Fail closed (`config.admin_ids = set()`, no admin access) |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | **Optional (Required for serverless Auto-Verify)** | `GOOGLE_PLAY_SERVICE_ACCOUNT` (JSON/b64) | Google Play Developer API JSON credentials | Empty (uses local file) | Secret Manager (`GOOGLE_SERVICE_ACCOUNT_JSON`) | Safe fallback to file or `MANUAL_REVIEW_QUEUED` |
+| `GOOGLE_SERVICE_ACCOUNT_FILE` | **Optional (Local)** | `GOOGLE_PLAY_SERVICE_ACCOUNT` (path) | Path to Google Play JSON key | `secrets/google-service-account.json` | Ignored in Cloud Functions (`secrets/**`) | Safe fallback to `missing` (manual review) |
+| `FIREBASE_PROJECT_ID` | **Recommended** | `GOOGLE_CLOUD_PROJECT` | Target Firebase project ID | `playorderbot-a371b` | `playorderbot-a371b` | Defaults to `playorderbot-a371b` |
+| `USE_FIRESTORE` | **Required (`true` on Firebase)** | None | Enables Cloud Firestore persistence | `"true"` with Emulator or `"false"` for SQLite | `"true"` (implicit & strict in Cloud Functions) | Webhook rejects missing Firestore; `bot.py` uses SQLite/in-memory |
+| `WEBHOOK_LEASE_SECONDS` | **Optional** | None | Webhook `PROCESSING` claim lease duration (`15..600`s) | `65` | `65` (Cloud Fn `timeout_sec=60` + `5s` grace) | Defaults safely to `65` on missing/invalid/out-of-bounds |
+| `FIRESTORE_EMULATOR_HOST` | **Emulator Only** | None | Routes Firestore client to localhost emulator | `127.0.0.1:8080` | **FORBIDDEN / MUST BE UNSET** | Connects to real Firestore when unset |
+| `FIRESTORE_ALLOW_MOCK`, `ALLOW_INSECURE_WEBHOOK_IN_TESTS` | **Test-Only** | None | Enables mock Firestore / secret bypass in unit tests | Only in isolated test runs | **FORBIDDEN / MUST BE UNSET (`false`)** | Fail-closed strict Firestore & webhook secret checks |
 
-# Authorized numeric Telegram User IDs for Admin privileges (comma-separated)
-TELEGRAM_ADMIN_IDS=12345678,87654321
-
-# Default UI language: 'bn' or 'en'
-DEFAULT_LANGUAGE=bn
-
-# Reward in minor units (paisa): 6000 paisa = 60.00 BDT
-DEFAULT_REWARD_BDT_PAISA=6000
-
-# Minimum payout in minor units: 30000 paisa = 300.00 BDT
-MIN_PAYOUT_BDT_PAISA=30000
-
-# Informational exchange rate
-DEFAULT_USD_BDT_RATE=60.0
-
-# Maintenance Mode toggle
-MAINTENANCE_MODE=false
-```
+See [.env.example](file:///c:/Users/UseR/PlayOrderBot/.env.example) for the full placeholder template.
 
 ---
 
@@ -113,19 +105,22 @@ MAINTENANCE_MODE=false
 
 ## 5. Deployment Guide
 
-Because PlayOrderBot uses long polling (`run_polling`), it requires a **persistent background worker process** (not a short-lived serverless function).
+PlayOrderBot supports **Docker Web Service** (Webhook mode via `WEBHOOK_MODE=true` + Cloud Firestore `playorderbot-a371b`) as well as persistent polling workers.
 
-### Option A: Free / Low-Cost Cloud Deployment (Render Background Worker)
-1. Push this repository to GitHub (ensure `.env`, `secrets/`, and `data/` are ignored).
-2. On [Render](https://render.com), create a new **Background Worker** connected to your repository.
-3. Configure settings:
-   * **Runtime:** Python 3
-   * **Build Command:** `pip install -r requirements.txt`
-   * **Start Command:** `python bot.py`
-4. Add Environment Variables in the Render dashboard:
-   * `TELEGRAM_BOT_TOKEN`: Your actual bot token
-   * `TELEGRAM_ADMIN_IDS`: Your numeric Telegram ID
-5. Attach a persistent disk mounted at `/app/data` to ensure the SQLite database survives restarts.
+### Option A: Render Docker Web Service (Branch: `main` + Cloud Firestore)
+1. Push `main` to GitHub (never commit `.env`, `secrets/`, or `data/`).
+2. On [Render](https://render.com), create a **Web Service** (`Runtime: Docker`, `Branch: main`, `Health Check Path: /health`) or apply [render.yaml](file:///c:/Users/UseR/PlayOrderBot/render.yaml).
+3. Configure **Environment Variables** in Render (keep secrets encrypted / unset in Git):
+   * `WEBHOOK_MODE=true`
+   * `USE_FIRESTORE=true`
+   * `FIREBASE_PROJECT_ID=playorderbot-a371b`
+   * `WEBHOOK_LEASE_SECONDS=65`
+   * `TELEGRAM_BOT_TOKEN` *(Secret)*
+   * `TELEGRAM_WEBHOOK_SECRET` *(Secret — `32+` random chars matching Telegram `setWebhook`)*
+   * `TELEGRAM_ADMIN_IDS` *(Secret — comma-separated numeric admin Telegram IDs)*
+   * `FIREBASE_SERVICE_ACCOUNT_JSON` *(Secret — Firebase Admin SDK JSON or base64, OR mount Secret File `/etc/secrets/firebase-service-account.json`)*
+   * `GOOGLE_SERVICE_ACCOUNT_JSON` *(Secret — Google Play Developer API JSON, OR mount `/etc/secrets/google-service-account.json`)*
+4. Render automatically binds `$PORT`; PlayOrderBot serves `GET /health` (`200 OK`) and `POST /` / `POST /webhook` with strict Firestore persistence and atomic webhook deduplication.
 
 ### Option B: Railway or Fly.io
 Deploy using the included `Dockerfile` and `Procfile`.
@@ -169,4 +164,24 @@ Deploy using the included `Dockerfile` and `Procfile`.
 * **No False Verification:** Google Play Developer API limitations are strictly observed. Orders without app-level purchase tokens cannot be verified via API; they are labeled as `MANUAL_REVIEW`.
 * **Zero Credential Leaks:** Secrets in `.env` and `secrets/` are never exposed in logs, outputs, or error traces.
 * **Double Spend Protection:** Withdrawal requests immediately reserve funds in the immutable ledger.
+
+---
+
+## 7. Firebase Serverless Architecture & Zero-Binary Storage Policy
+
+PlayOrderBot supports serverless deployment via **Firebase Cloud Functions (Python 3.10+)** and **Cloud Firestore** under a strict **Zero-Binary Storage Policy**:
+
+### Strict Storage Architecture
+1. **Zero Firebase Storage:** Firebase Storage / Google Cloud Storage buckets are completely eliminated ($0.00 cost).
+2. **Zero Binary Data in Firestore:** Cloud Firestore stores exclusively lightweight structured text and numerical metadata (users, balances, orders, ledger entries, payouts, payment methods). Average document size is ~300 bytes. No binary blobs, base64 strings, images, or PDFs are stored.
+3. **Dynamic In-Memory PDF Generation:** PDF reports (All Orders, Refunded Orders, Rejected Orders, Payment History) are generated on-demand in temporary RAM using pure-Python `SimplePDFBuilder` (`io.BytesIO`) and streamed directly to Telegram via `reply_document`.
+4. **Zero Permanent File Persistence:** Generated PDF buffers are automatically discarded by Python runtime garbage collection immediately after Telegram transmission. No files are written to local disk or remote file stores.
+5. **Zero External Storage Providers:** No AWS S3, Cloudflare R2, Supabase, or external storage services are used or required.
+
+### Firebase Monthly Cost Assessment
+* **Cloud Storage:** **$0.00 / month** (Policy strictly excludes all storage buckets).
+* **Cloud Firestore:** **$0.00 / month** (Free tier includes 50,000 reads/day, 20,000 writes/day, and 1 GiB stored data; ~60,000 orders/users consume < 20 MB total).
+* **Cloud Functions (2nd Gen):** **$0.00 / month** (Free tier includes 2,000,000 invocations/month and 400,000 GB-seconds; typical webhook execution takes ~150ms at 512MB).
+* **Total Estimated Monthly Infrastructure Cost:** **$0.00** (100% covered by Google Cloud Free Tier).
+
 

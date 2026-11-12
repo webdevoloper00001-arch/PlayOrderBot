@@ -27,6 +27,7 @@ from decimal import Decimal
 import io
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -126,7 +127,11 @@ class TestReferenceUIClone(unittest.TestCase):
         self.user_service.update_language(1002, "en")
         self.user_service.update_language(9999, "en")
 
-        self.config = MagicMock(admin_telegram_ids=[9999], default_reward_bdt=60.0)
+        self.config = MagicMock(
+            admin_ids={9999},
+            is_admin=lambda uid: uid == 9999,
+            default_reward_bdt=60.0,
+        )
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -207,6 +212,7 @@ class TestReferenceUIClone(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.1111-2222-3333-44444",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_item", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
 
@@ -235,6 +241,7 @@ class TestReferenceUIClone(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.5555-6666-7777-88888",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "item_1", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         self.order_service.submit_order_by_id(self.user1["id"], "GPA.5555-6666-7777-88888")
@@ -393,6 +400,7 @@ class TestReferenceUIClone(unittest.TestCase):
         self.mock_client.orders().get.return_value.execute.return_value = {
             "orderId": "GPA.7777-8888-9999-00001",
             "state": "PROCESSED",
+            "purchaseTimeMillis": str(int(time.time() * 1000)),
             "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
         }
         _, _, ord_row = self.order_service.submit_order_by_id(self.user1["id"], "GPA.7777-8888-9999-00001")

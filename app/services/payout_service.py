@@ -4,12 +4,14 @@ Enforces transactional balance reservation, double-spend prevention, and auditab
 """
 
 from datetime import datetime
+import hashlib
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 from app.database.connection import Database
 from app.services.ledger_service import LedgerService
+from app.services.user_service import is_user_suspended
 
 logger = logging.getLogger("PlayOrderBot.Services.Payout")
 
@@ -17,9 +19,15 @@ logger = logging.getLogger("PlayOrderBot.Services.Payout")
 class PayoutService:
     _runtime_payouts: List[Dict[str, Any]] = []
 
-    def __init__(self, db: Optional[Database] = None, ledger_service: Optional[LedgerService] = None) -> None:
+    def __init__(
+        self,
+        db: Optional[Database] = None,
+        ledger_service: Optional[LedgerService] = None,
+        firestore_repo: Optional[Any] = None,
+    ) -> None:
         self.db = db
         self.ledger_service = ledger_service
+        self.firestore_repo = firestore_repo
 
     @staticmethod
     def validate_wallet_number(wallet: str) -> bool:
@@ -34,10 +42,20 @@ class PayoutService:
         payment_method: str,
         recipient_wallet: str,
         min_payout_paisa: int = 30000,
+        idempotency_key: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Creates a payout request and reserves the amount transactionally in the ledger.
+        Supports idempotent retries via `idempotency_key` without reserving funds twice.
         """
+        if is_user_suspended(user_id, db=self.db, firestore_repo=self.firestore_repo):
+            logger.warning("Blocked payout request for suspended user_id=%s", user_id)
+            return (
+                False,
+                "ACCOUNT_SUSPENDED: Account is suspended and cannot request withdrawals.",
+                None,
+            )
+
         if amount_paisa < min_payout_paisa:
             return (
                 False,
@@ -59,7 +77,43 @@ class PayoutService:
                 None,
             )
 
-        payout_code = f"PAY-{uuid.uuid4().hex[:8].upper()}"
+        clean_idem = str(idempotency_key).strip() if idempotency_key else None
+        if clean_idem:
+            digest = hashlib.sha256(f"{int(user_id)}:{clean_idem}".encode("utf-8")).hexdigest()[:10].upper()
+            payout_code = f"PAY-{digest}"
+        else:
+            payout_code = f"PAY-{uuid.uuid4().hex[:8].upper()}"
+
+        if self.firestore_repo is not None:
+            try:
+                ok, reason = self.firestore_repo.atomic_reserve_payout(
+                    user_id=user_id,
+                    payout_code=payout_code,
+                    amount_minor=amount_paisa,
+                    payment_method=payment_method,
+                    recipient_wallet=recipient_wallet.strip(),
+                    idempotency_key=clean_idem,
+                )
+                if ok:
+                    target_code = (
+                        reason.split(":", 1)[1]
+                        if isinstance(reason, str) and reason.startswith("IDEMPOTENT_EXISTING:")
+                        else payout_code
+                    )
+                    p = self.firestore_repo.get_payout_by_code(target_code)
+                    return True, "SUCCESS", p
+                elif reason == "INSUFFICIENT_FUNDS":
+                    b = self.firestore_repo.get_user_balance(user_id)
+                    return (
+                        False,
+                        f"INSUFFICIENT_BALANCE: Available balance is {b.get('available_paisa', 0) / 100:.2f} BDT.",
+                        None,
+                    )
+                else:
+                    return False, reason, None
+            except Exception as exc:
+                logger.error("Firestore atomic_reserve_payout failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}", None
 
         if self.db is not None:
             try:
@@ -144,6 +198,13 @@ class PayoutService:
         return True, "SUCCESS", payout_dict
 
     def list_user_payouts(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                payouts = self.firestore_repo.list_payouts_for_user(user_id, limit=limit)
+                if payouts:
+                    return payouts
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -164,6 +225,13 @@ class PayoutService:
 
     def get_user_active_payout(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Checks if the user currently has an active withdrawal request in the queue."""
+        if self.firestore_repo is not None:
+            try:
+                active = self.firestore_repo.get_user_active_payout(user_id)
+                if active:
+                    return active
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -186,8 +254,13 @@ class PayoutService:
                 return dict(p)
         return None
 
-    def get_queue_position(self, payout_id: int) -> int:
+    def get_queue_position(self, payout_id: Any) -> int:
         """Calculates the 1-based sequential FIFO position of an active payout among all pending requests."""
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.get_payout_queue_position(payout_id)
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -230,6 +303,12 @@ class PayoutService:
 
     def list_completed_payouts(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
         """Lists all completed payouts for the user (status = 'PAID')."""
+        if self.firestore_repo is not None:
+            try:
+                payouts = self.firestore_repo.list_payouts_for_user(user_id, limit=limit)
+                return [p for p in payouts if p.get("status") == "PAID"]
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -253,6 +332,13 @@ class PayoutService:
         return self.list_completed_payouts(user_id=user_id, limit=count)
 
     def get_payout_by_code(self, payout_code: str) -> Optional[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                p = self.firestore_repo.get_payout_by_code(payout_code)
+                if p:
+                    return p
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -276,6 +362,12 @@ class PayoutService:
         return None
 
     def get_pending_payouts(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                queue = self.firestore_repo.list_payout_queue(status="REQUESTED")
+                return queue[:limit]
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -297,6 +389,11 @@ class PayoutService:
         return pending[:limit]
 
     def count_pending_payouts(self) -> int:
+        if self.firestore_repo is not None:
+            try:
+                return self.firestore_repo.count_pending_payouts()
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.get_connection() as conn:
@@ -328,6 +425,31 @@ class PayoutService:
             if p["payout_code"] == payout_code:
                 mem_target = p
                 break
+
+        if self.firestore_repo is not None:
+            try:
+                if decision == "PAID":
+                    if not payment_reference or not payment_reference.strip():
+                        return False, "TRANSACTION_REFERENCE_REQUIRED"
+                    ok, reason = self.firestore_repo.atomic_complete_payout(
+                        payout_code=payout_code,
+                        admin_telegram_id=admin_telegram_id,
+                        payment_reference=payment_reference.strip(),
+                        review_note=review_note,
+                    )
+                    return ok, "PAID" if ok else reason
+                elif decision in ("REJECT", "REJECTED"):
+                    ok, reason = self.firestore_repo.atomic_reject_payout(
+                        payout_code=payout_code,
+                        admin_telegram_id=admin_telegram_id,
+                        review_note=review_note,
+                    )
+                    return ok, "REJECTED" if ok else reason
+                else:
+                    return False, f"INVALID_DECISION: {decision}"
+            except Exception as exc:
+                logger.error("Firestore admin_process_payout failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
 
         if self.db is not None:
             try:

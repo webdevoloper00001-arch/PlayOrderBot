@@ -305,6 +305,79 @@ class TestConfig(unittest.TestCase):
         finally:
             p.unlink(missing_ok=True)
 
+    def test_canonical_telegram_admin_ids_and_admin_ids_fallback(self):
+        """Canonical TELEGRAM_ADMIN_IDS takes precedence; legacy ADMIN_IDS works as fallback."""
+        os.environ.pop("TELEGRAM_ADMIN_IDS", None)
+        os.environ.pop("ADMIN_IDS", None)
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write("ADMIN_IDS=101,202\n")
+            p1 = Path(tf.name)
+        try:
+            cfg1 = load_config(env_path=p1)
+            self.assertEqual(cfg1.admin_ids, {101, 202})
+        finally:
+            p1.unlink(missing_ok=True)
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write("TELEGRAM_ADMIN_IDS=303\n")
+            tf.write("ADMIN_IDS=101,202\n")
+            p2 = Path(tf.name)
+        try:
+            cfg2 = load_config(env_path=p2)
+            self.assertEqual(cfg2.admin_ids, {303})
+        finally:
+            p2.unlink(missing_ok=True)
+
+    def test_canonical_google_service_account_and_legacy_alias_fallback(self):
+        """Canonical GOOGLE_SERVICE_ACCOUNT_JSON/_FILE takes precedence over GOOGLE_PLAY_SERVICE_ACCOUNT."""
+        for k in ("GOOGLE_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_PLAY_SERVICE_ACCOUNT"):
+            os.environ.pop(k, None)
+
+        raw_inner = '{"type": "service_account", "client_email": "legacy-sa@example.com"}'
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_PLAY_SERVICE_ACCOUNT='{raw_inner}'\n")
+            p1 = Path(tf.name)
+        try:
+            cfg1 = load_config(env_path=p1)
+            self.assertEqual(cfg1.google_service_account_info.get("client_email"), "legacy-sa@example.com")
+            self.assertEqual(cfg1.credential_source, "JSON environment variable")
+        finally:
+            p1.unlink(missing_ok=True)
+
+        canon_inner = '{"type": "service_account", "client_email": "canon-sa@example.com"}'
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("TELEGRAM_BOT_TOKEN=test_token\n")
+            tf.write(f"GOOGLE_SERVICE_ACCOUNT_JSON='{canon_inner}'\n")
+            tf.write(f"GOOGLE_PLAY_SERVICE_ACCOUNT='{raw_inner}'\n")
+            p2 = Path(tf.name)
+        try:
+            cfg2 = load_config(env_path=p2)
+            self.assertEqual(cfg2.google_service_account_info.get("client_email"), "canon-sa@example.com")
+        finally:
+            p2.unlink(missing_ok=True)
+
+    def test_webhook_lease_seconds_canonical_and_bounds(self):
+        """Both functions.main and app.webhook read validated WEBHOOK_LEASE_SECONDS with 65s default."""
+        from app.webhook import get_webhook_lease_seconds as wh_lease
+        from functions.main import get_webhook_lease_seconds as fn_lease
+
+        os.environ.pop("WEBHOOK_LEASE_SECONDS", None)
+        self.assertEqual(wh_lease(), 65)
+        self.assertEqual(fn_lease(), 65)
+
+        os.environ["WEBHOOK_LEASE_SECONDS"] = "90"
+        self.assertEqual(wh_lease(), 90)
+        self.assertEqual(fn_lease(), 90)
+
+        for bad in ("5", "9999", "not_int"):
+            os.environ["WEBHOOK_LEASE_SECONDS"] = bad
+            self.assertEqual(wh_lease(), 65)
+            self.assertEqual(fn_lease(), 65)
+
 
 if __name__ == "__main__":
     unittest.main()

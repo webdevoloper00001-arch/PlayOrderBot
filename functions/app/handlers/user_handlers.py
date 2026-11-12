@@ -1,0 +1,1808 @@
+"""
+User feature handlers for all 16 user buttons and interactive workflows.
+Includes Order Submission, Balance Inquiries, Withdrawals, Profiles, and Settings.
+"""
+
+from decimal import Decimal, InvalidOperation
+import io
+import logging
+import re
+from typing import Any, Optional
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    ContextTypes,
+    ConversationHandler,
+)
+from app.database.connection import Database
+from app.localization.messages import get_message
+from app.handlers.keyboards import (
+    get_main_menu_keyboard,
+    get_back_to_menu_keyboard,
+    get_history_keyboard,
+    get_history_back_keyboard,
+    get_help_rules_keyboard,
+    get_help_rules_back_keyboard,
+    get_reference_reply_keyboard,
+    get_orders_report_keyboard,
+    get_payment_method_keyboard,
+    get_payment_history_keyboard,
+    get_help_tutorial_keyboard,
+)
+from app.services.user_service import UserService
+from app.services.order_service import OrderService
+from app.services.ledger_service import LedgerService
+from app.services.payout_service import PayoutService
+from app.services.settings_service import SettingsService
+from app.services.pdf_service import PdfService, get_bd_time_str
+
+logger = logging.getLogger("PlayOrderBot.Handlers.User")
+
+# Conversation States for Order Submission
+ORDER_PACKAGE, ORDER_SKU, ORDER_TOKEN, ORDER_ID, ORDER_DESC, ORDER_CONFIRM = range(1, 7)
+
+# Conversation States for Withdrawal Request
+WITHDRAW_METHOD, WITHDRAW_WALLET, WITHDRAW_AMOUNT, WITHDRAW_CONFIRM = range(10, 14)
+
+# State for Payment Method Configuration
+WALLET_METHOD, WALLET_INPUT = range(20, 22)
+
+
+def get_user_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    user = update.effective_user
+    if user and "user_service" in context.bot_data:
+        us: UserService = context.bot_data["user_service"]
+        u = us.get_user_by_telegram_id(user.id)
+        if u and u.get("language"):
+            return str(u["language"])
+    if context.user_data and "lang" in context.user_data:
+        return str(context.user_data["lang"])
+    return "bn"
+
+
+def parse_withdrawal_bdt_to_paisa(raw_text: str) -> Optional[int]:
+    """
+    Strictly parses a user-supplied BDT withdrawal amount into integer paisa using Decimal.
+    Rejects invalid strings, NaN/Infinity, zero/negative values, and >2 decimal places.
+    """
+    if not isinstance(raw_text, str):
+        return None
+    cleaned = raw_text.strip()
+    if not cleaned or not re.fullmatch(r"\d+(?:\.\d{1,2})?", cleaned):
+        return None
+    try:
+        dec = Decimal(cleaned)
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= Decimal("0"):
+        return None
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int) or exp < -2:
+        return None
+    return int((dec * Decimal("100")).to_integral_exact())
+
+
+def _is_config_admin(config: Any, telegram_id: int) -> bool:
+    """Checks central AppConfig.is_admin(telegram_id) safely without accepting mock side-effects."""
+    if config is None:
+        return False
+    is_admin_fn = getattr(config, "is_admin", None)
+    if callable(is_admin_fn):
+        res = is_admin_fn(telegram_id)
+        if isinstance(res, bool):
+            return res
+    admin_ids = getattr(config, "admin_ids", None)
+    if isinstance(admin_ids, (set, frozenset, list, tuple)):
+        return int(telegram_id) in admin_ids
+    return False
+
+
+def _get_suspended_notice(lang: str) -> str:
+    """Returns localized suspended-account notice matching PlayOrderBot style."""
+    if lang == "bn":
+        return (
+            "🚫 **একাউন্ট স্থগিত (Account Suspended)**\n\n"
+            "আপনার একাউন্ট বর্তমানে স্থগিত করা হয়েছে। আপনি নতুন অর্ডার জমা দিতে বা টাকা উত্তোলন করতে পারবেন না।"
+        )
+    return (
+        "🚫 **Account Suspended**\n\n"
+        "Your account is currently SUSPENDED. You cannot submit new orders or request withdrawals."
+    )
+
+
+async def _reject_if_suspended(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    lang: str,
+    reply_markup: Any = None,
+    edit_query: bool = False,
+) -> bool:
+    """Checks whether the effective user is SUSPENDED and sends a clean rejection if so."""
+    user = update.effective_user
+    us: Optional[UserService] = context.bot_data.get("user_service") if hasattr(context, "bot_data") else None
+    if not user or not us:
+        return False
+    profile = us.get_user_by_telegram_id(user.id)
+    if not UserService.is_account_suspended(profile):
+        return False
+
+    notice = _get_suspended_notice(lang)
+    markup = reply_markup if reply_markup is not None else get_back_to_menu_keyboard(lang)
+    query = getattr(update, "callback_query", None)
+    if edit_query and query is not None:
+        await query.edit_message_text(notice, reply_markup=markup, parse_mode="Markdown")
+    elif getattr(update, "effective_message", None) is not None:
+        await update.effective_message.reply_text(notice, reply_markup=markup, parse_mode="Markdown")
+    return True
+
+
+# ==============================================================================
+# Read-Only Screens (Profile, Balance, History, Rates, Support)
+# ==============================================================================
+
+async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ss: Optional[SettingsService] = context.bot_data.get("settings_service")
+
+    user_id_val = user.id if (user and isinstance(getattr(user, "id", None), int)) else 0
+    username_val = user.username if (user and isinstance(getattr(user, "username", None), str)) else None
+    first_name_val = user.first_name if (user and isinstance(getattr(user, "first_name", None), str)) else None
+
+    profile = us.get_or_create_user(
+        user_id_val,
+        username_val,
+        first_name_val,
+    )
+    user_id = profile["id"]
+
+    # 1. User Information (Actual Telegram account details)
+    fn = getattr(user, "full_name", None) if user else None
+    if isinstance(fn, str) and fn.strip():
+        user_full_name = fn.strip()
+    elif user and isinstance(getattr(user, "first_name", None), str) and user.first_name.strip():
+        last = user.last_name if isinstance(getattr(user, "last_name", None), str) else ""
+        user_full_name = f"{user.first_name} {last}".strip()
+    else:
+        user_full_name = profile.get("first_name") or "User"
+
+    telegram_id = profile["telegram_id"]
+
+    raw_uname = getattr(user, "username", None) if user else profile.get("username")
+    username = raw_uname if (isinstance(raw_uname, str) and raw_uname.strip()) else profile.get("username")
+    if username and isinstance(username, str) and username.strip():
+        clean_uname = username.strip().lstrip("@")
+        username_display = f"`@{clean_uname}`"
+    else:
+        username_display = "None" if lang == "en" else "সেট নেই (None)"
+
+    # 2. Configurable Display Rates
+    gpc_rate = ss.get_int("profile_rate_gpc_bdt", 85) if ss else 85
+    coupon_rate = ss.get_int("profile_rate_coupon_bdt", 75) if ss else 75
+    binance_rate = ss.get_int("binance_usdt_bdt_rate", 129) if ss else 129
+
+    # 3. Available and Refunded Product Balances
+    product_balances = us.get_user_product_balances(user_id)
+    available_gpc_val = product_balances.get("available_gpc", 0)
+    available_coupon_val = product_balances.get("available_coupon", 0)
+    refunded_gpc_val = product_balances.get("refunded_gpc", 0)
+    refunded_coupon_val = product_balances.get("refunded_coupon", 0)
+
+    total_calc = (float(available_gpc_val) * gpc_rate) + (float(available_coupon_val) * coupon_rate)
+    if isinstance(available_gpc_val, int) and isinstance(available_coupon_val, int) and float(total_calc).is_integer():
+        total_available_bdt_val = int(total_calc)
+    else:
+        total_available_bdt_val = total_calc
+
+    def _fmt_amount(val):
+        if isinstance(val, int):
+            return f"{val}"
+        elif isinstance(val, (float, Decimal)):
+            return f"{float(val):.2f}"
+        return str(val)
+
+    available_gpc = _fmt_amount(available_gpc_val)
+    available_coupon = _fmt_amount(available_coupon_val)
+    total_available_bdt = _fmt_amount(total_available_bdt_val)
+    refunded_gpc = _fmt_amount(refunded_gpc_val)
+    refunded_coupon = _fmt_amount(refunded_coupon_val)
+
+    # 4. Actual Saved Binance Payment Details
+    binance_uid = profile.get("binance_uid")
+    if not binance_uid and profile.get("default_payment_method") == "Binance":
+        binance_uid = profile.get("default_wallet_number")
+    binance_username = profile.get("binance_username")
+
+    not_added_text = "Not Added" if lang == "en" else "যুক্ত করা হয়নি (Not Added)"
+    binance_uid_display = f"`{binance_uid}`" if binance_uid else not_added_text
+    binance_username_display = f"`{binance_username}`" if binance_username else not_added_text
+
+    text = get_message(
+        "profile_card",
+        lang,
+        user_full_name=user_full_name,
+        telegram_id=telegram_id,
+        username_display=username_display,
+        gpc_rate=gpc_rate,
+        coupon_rate=coupon_rate,
+        binance_rate=binance_rate,
+        available_gpc=available_gpc,
+        available_coupon=available_coupon,
+        total_available_bdt=total_available_bdt,
+        refunded_gpc=refunded_gpc,
+        refunded_coupon=refunded_coupon,
+        binance_uid_display=binance_uid_display,
+        binance_username_display=binance_username_display,
+    )
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ls: LedgerService = context.bot_data["ledger_service"]
+    ss: SettingsService = context.bot_data["settings_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    bal = ls.get_user_balance(profile["id"])
+    min_payout_bdt = ss.get_int("min_payout_bdt_paisa", 30000) / 100.0
+
+    text = get_message(
+        "balance_card",
+        lang,
+        available_bdt=f"{bal['available_paisa'] / 100.0:.2f}",
+        reserved_bdt=f"{bal['reserved_paisa'] / 100.0:.2f}",
+        lifetime_credited_bdt=f"{bal['lifetime_credited_paisa'] / 100.0:.2f}",
+        lifetime_paid_bdt=f"{bal['lifetime_paid_paisa'] / 100.0:.2f}",
+        min_payout_bdt=f"{min_payout_bdt:.2f}",
+    )
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"),
+            InlineKeyboardButton(get_message("btn_transaction_history", lang), callback_data="menu:transaction_history"),
+        ],
+        [
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
+        ],
+    ])
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    os_: OrderService = context.bot_data["order_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    orders = os_.list_user_orders(profile["id"], limit=8)
+
+    if not orders:
+        msg = f"📋 **{get_message('btn_my_orders', lang)}**\n\n{get_message('empty_list', lang)}"
+    else:
+        status_icons = {
+            "PENDING_REVIEW": "⏳",
+            "APPROVED": "✅",
+            "REJECTED": "❌",
+            "NEEDS_INFORMATION": "⚠️",
+            "DUPLICATE": "⛔",
+        }
+        lines = [f"📋 **{get_message('btn_my_orders', lang)} ({len(orders)})**\n"]
+        for o in orders:
+            icon = status_icons.get(o["submission_status"], "•")
+            lines.append(
+                f"{icon} `{o['order_code']}` | **{o['submission_status']}**\n"
+                f"   📦 {o['application_package']} | ID: `{o['order_id_normalized'] or 'N/A'}`\n"
+                f"   🗓️ {str(o['created_at'])[:10]}\n"
+            )
+        msg = "\n".join(lines)
+
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_transaction_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ls: LedgerService = context.bot_data["ledger_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    txs = ls.list_user_transactions(profile["id"], limit=8)
+
+    if not txs:
+        msg = f"📜 **{get_message('btn_transaction_history', lang)}**\n\n{get_message('empty_list', lang)}"
+    else:
+        lines = [f"📜 **{get_message('btn_transaction_history', lang)}**\n"]
+        for t in txs:
+            amt = t["amount_minor"] / 100.0
+            sign = "+" if amt > 0 else ""
+            lines.append(
+                f"• `{t['entry_code']}` | **{sign}{amt:.2f} BDT**\n"
+                f"  Type: `{t['entry_type']}` | 🗓️ {str(t['created_at'])[:16]}\n"
+            )
+        msg = "\n".join(lines)
+
+    reply_markup = get_history_back_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_payment_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ps: PayoutService = context.bot_data["payout_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    all_payouts = ps.list_user_payouts(profile["id"], limit=10)
+    paid = [p for p in all_payouts if p["status"] == "PAID"]
+
+    if not paid:
+        msg = f"💳 **{get_message('btn_payment_history', lang)}**\n\n{get_message('empty_list', lang)}"
+    else:
+        lines = [f"💳 **{get_message('btn_payment_history', lang)} ({len(paid)})**\n"]
+        for p in paid:
+            amt = p["amount_minor"] / 100.0
+            lines.append(
+                f"✅ `{p['payout_code']}` | **{amt:.2f} BDT** ({p['payment_method']})\n"
+                f"   TrxID: `{p['payment_reference']}`\n"
+                f"   🗓️ {str(p['updated_at'])[:10]}\n"
+            )
+        msg = "\n".join(lines)
+
+    reply_markup = get_history_back_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_withdrawal_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ps: PayoutService = context.bot_data["payout_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    payouts = ps.list_user_payouts(profile["id"], limit=10)
+
+    if not payouts:
+        msg = f"📑 **{get_message('btn_withdrawal_history', lang)}**\n\n{get_message('empty_list', lang)}"
+    else:
+        status_icons = {
+            "REQUESTED": "⏳",
+            "UNDER_REVIEW": "🔎",
+            "PAID": "✅",
+            "REJECTED": "❌",
+            "CANCELLED": "🚫",
+        }
+        lines = [f"📑 **{get_message('btn_withdrawal_history', lang)}**\n"]
+        for p in payouts:
+            icon = status_icons.get(p["status"], "•")
+            amt = p["amount_minor"] / 100.0
+            lines.append(
+                f"{icon} `{p['payout_code']}` | **{amt:.2f} BDT** ({p['status']})\n"
+                f"   Method: {p['payment_method']} | Wallet: `{p['recipient_wallet']}`\n"
+                f"   Date: {str(p['created_at'])[:10]}\n"
+            )
+        msg = "\n".join(lines)
+
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_rewards_rates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    ss: SettingsService = context.bot_data["settings_service"]
+
+    reward_bdt = ss.get_int("default_reward_bdt_paisa", 6000) / 100.0
+    min_payout_bdt = ss.get_int("min_payout_bdt_paisa", 30000) / 100.0
+    usd_rate = ss.get_float("default_usd_bdt_rate", 60.0)
+    comm = ss.get("commission_rate_percent", "0")
+
+    text = get_message(
+        "rewards_rates_card",
+        lang,
+        reward_bdt=f"{reward_bdt:.2f}",
+        min_payout_bdt=f"{min_payout_bdt:.2f}",
+        usd_rate=f"{usd_rate:.1f}",
+        commission=comm,
+    )
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_refer_earn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+
+    bot_username = context.bot.username or "PlayOrderBot"
+    ref_link = f"https://t.me/{bot_username}?start=ref_{user.id}"
+    ref_count = us.count_referrals(user.id)
+
+    text = get_message(
+        "refer_earn_card",
+        lang,
+        referral_link=ref_link,
+        referrals_count=ref_count,
+    )
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def toggle_notifications_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+
+    new_state = us.toggle_notifications(user.id)
+    status_str = "সক্রিয় (Active ✅)" if new_state else "নিষ্ক্রিয় (Disabled ❌)"
+
+    text = get_message("notification_settings_card", lang, status=status_str)
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 " + ("বন্ধ করুন" if new_state else "চালু করুন"), callback_data="action:toggle_notif"),
+        ],
+        [
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
+        ],
+    ])
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_history_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the History Submenu (Payment History, Transaction History, Back to Main Menu)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("history_menu_text", lang)
+    reply_markup = get_history_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_help_rules_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the Help & Rules Submenu (Help & FAQ, Terms & Rules, Back to Main Menu)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("help_rules_menu_text", lang)
+    reply_markup = get_help_rules_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_contact_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Direct communication with admin (@PlayOrderSupport), zero ticket system."""
+    await show_contact_support(update, context)
+
+
+async def show_help_faq(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("help_faq_text", lang)
+    reply_markup = get_help_rules_back_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_terms_rules(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("terms_rules_text", lang)
+    reply_markup = get_help_rules_back_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_contact_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("support_text", lang)
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    method = profile.get("default_payment_method") or "N/A"
+    wallet = profile.get("default_wallet_number") or ("নির্ধারণ করা নেই" if lang == "bn" else "Not set")
+
+    text = get_message(
+        "payment_method_card",
+        lang,
+        method=method,
+        wallet_number=wallet,
+    )
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("bKash 📱", callback_data="w_method:bKash"),
+            InlineKeyboardButton("Nagad 📱", callback_data="w_method:Nagad"),
+        ],
+        [
+            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
+        ],
+    ])
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def show_withdraw_methods(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Displays the dedicated informational screen for supported withdrawal methods (bKash, Nagad, Binance UID, USDT BEP20)."""
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    text = get_message("withdraw_methods_info", lang)
+    reply_markup = get_back_to_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+# ==============================================================================
+# Order Submission Conversation Flow (4 Steps)
+# ==============================================================================
+
+async def start_order_submission(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    lang = get_user_lang(update, context)
+    ss: SettingsService = context.bot_data["settings_service"]
+
+    if ss.is_maintenance_mode():
+        msg = get_message("maintenance_notice", lang)
+        if query:
+            await query.edit_message_text(msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    if await _reject_if_suspended(update, context, lang, edit_query=bool(query)):
+        return ConversationHandler.END
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+
+    if query:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_package_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    package_name = update.effective_message.text.strip()
+    if not package_name or len(package_name) < 3:
+        await update.effective_message.reply_text("❌ Please enter a valid package name or app title.")
+        return ORDER_PACKAGE
+
+    context.user_data["order_package"] = package_name
+    gps = context.bot_data.get("google_play_service")
+
+    # If package belongs to our owned Google Play Console apps, offer SKU & Token automated verification
+    if gps and gps.is_owned_package(package_name):
+        context.user_data["is_owned_package"] = True
+        text = get_message("submit_order_prompt_sku", lang)
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(get_message("btn_skip", lang), callback_data="skip_sku")],
+            [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+        ])
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        return ORDER_SKU
+    else:
+        context.user_data["is_owned_package"] = False
+        context.user_data["order_sku"] = None
+        context.user_data["order_purchase_token"] = None
+        text = get_message("submit_order_prompt_id", lang)
+        reply_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+        ])
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        return ORDER_ID
+
+
+async def order_sku_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    sku = update.effective_message.text.strip()
+    context.user_data["order_sku"] = sku
+
+    text = get_message("submit_order_prompt_token", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_skip", lang), callback_data="skip_token")],
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_TOKEN
+
+
+async def order_sku_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(update, context)
+    context.user_data["order_sku"] = None
+    context.user_data["order_purchase_token"] = None
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_token_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    token = update.effective_message.text.strip()
+    if token.lower() in ("skip", "none"):
+        context.user_data["order_purchase_token"] = None
+    else:
+        context.user_data["order_purchase_token"] = token
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_token_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(update, context)
+    context.user_data["order_purchase_token"] = None
+
+    text = get_message("submit_order_prompt_id", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_ID
+
+
+async def order_id_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    if await _reject_if_suspended(update, context, lang):
+        return ConversationHandler.END
+    os_: OrderService = context.bot_data["order_service"]
+    raw_id = update.effective_message.text.strip()
+    norm_id = os_.normalize_order_id(raw_id)
+    if not norm_id.startswith("GPA.") and re.match(r"^\d{4}-\d{4}-\d{4}-\d{5}(?:\.\.\d+)?$", norm_id):
+        norm_id = f"GPA.{norm_id}"
+
+    # Format validation: e.g. GPA.1234-5678-9012-34567
+    if not re.match(r"^GPA\.\d{4}-\d{4}-\d{4}-\d{5}(?:\.\.\d+)?$", norm_id):
+        await update.effective_message.reply_text(
+            get_message("submit_order_invalid_id", lang),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+            ]),
+            parse_mode="Markdown",
+        )
+        return ORDER_ID
+
+    # Check duplicate early
+    dup = os_.check_duplicate(norm_id)
+    if dup:
+        msg = get_message("order_duplicate_error", lang, order_id=norm_id)
+        await update.effective_message.reply_text(msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    context.user_data["order_id_norm"] = norm_id
+    summary_text = get_message("submit_order_confirm_prompt", lang, order_id=norm_id)
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(get_message("btn_confirm", lang), callback_data="confirm_submit_order"),
+            InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv"),
+        ],
+    ])
+    await update.effective_message.reply_text(summary_text, reply_markup=reply_markup, parse_mode="Markdown")
+    return ORDER_CONFIRM
+
+
+async def order_desc_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    desc = update.effective_message.text.strip()
+    context.user_data["order_desc"] = desc
+    return ORDER_CONFIRM
+
+
+async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+
+    us: UserService = context.bot_data["user_service"]
+    os_: OrderService = context.bot_data["order_service"]
+    ss: SettingsService = context.bot_data["settings_service"]
+    app_config = context.bot_data.get("config")
+    if await _reject_if_suspended(update, context, lang, edit_query=True):
+        return ConversationHandler.END
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+
+    order_id = context.user_data.get("order_id_norm", "")
+    reward_paisa = ss.get_int("default_reward_bdt_paisa", 6000)
+    auto_verify = bool(app_config.google_play_auto_verify) if app_config else True
+
+    success, msg, order_row = os_.submit_order_by_id(
+        user_id=profile["id"],
+        raw_order_id=order_id,
+        reward_amount_paisa=reward_paisa,
+        auto_verify=auto_verify,
+    )
+
+    if not success:
+        if "ORDER_EXPIRED" in msg:
+            p_date = order_row.get("purchase_date") if (order_row and isinstance(order_row, dict)) else "N/A"
+            e_date = (order_row.get("expiration_date") or order_row.get("expire_at")) if (order_row and isinstance(order_row, dict)) else "N/A"
+            err_text = get_message("order_expired", lang, purchase_date=p_date, expiration_date=e_date)
+        elif "DUPLICATE_TOKEN" in msg:
+            err_text = get_message("order_duplicate_token_error", lang)
+        else:
+            err_text = get_message("order_duplicate_error", lang, order_id=order_id)
+        await query.edit_message_text(err_text, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    if msg == "VERIFIED":
+        final_paisa = order_row.get("reward_amount_minor", reward_paisa) if order_row else reward_paisa
+        reward_bdt = f"{final_paisa / 100.0:.2f}"
+        ack_text = get_message("order_verified_success", lang, order_code=order_row["order_code"], reward_bdt=reward_bdt)
+    elif msg == "REJECTED_BY_API":
+        ack_text = get_message("order_rejected_api", lang)
+    elif msg == "PURCHASE_PENDING":
+        ack_text = get_message("order_pending_api", lang)
+    else:
+        ack_text = get_message("order_submitted_success", lang, order_code=order_row["order_code"])
+
+    await query.edit_message_text(ack_text, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    text = get_message("action_cancelled", lang)
+    reply_markup = get_back_to_menu_keyboard(lang)
+
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(text, reply_markup=reply_markup)
+    elif update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup)
+    return ConversationHandler.END
+
+
+# ==============================================================================
+# Withdrawal Request Conversation Flow (bKash & Nagad)
+# ==============================================================================
+
+async def start_withdrawal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    ss: SettingsService = context.bot_data["settings_service"]
+    us: UserService = context.bot_data["user_service"]
+    ls: LedgerService = context.bot_data["ledger_service"]
+
+    if ss.is_maintenance_mode():
+        msg = get_message("maintenance_notice", lang)
+        if query:
+            await query.edit_message_text(msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    if await _reject_if_suspended(update, context, lang, edit_query=bool(query)):
+        return ConversationHandler.END
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    bal = ls.get_user_balance(profile["id"])
+    min_payout_bdt = ss.get_int("min_payout_bdt_paisa", 30000) / 100.0
+
+    if bal["available_paisa"] < ss.get_int("min_payout_bdt_paisa", 30000):
+        err_msg = (
+            f"❌ **{get_message('withdraw_error_amount', lang)}**\n\n"
+            f"• বর্তমান ব্যালান্স: {bal['available_paisa'] / 100.0:.2f} BDT\n"
+            f"• ন্যূনতম উত্তোলন সীমা: {min_payout_bdt:.2f} BDT"
+        )
+        if query:
+            await query.edit_message_text(err_msg, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    intro_text = get_message(
+        "withdraw_intro",
+        lang,
+        available_bdt=f"{bal['available_paisa'] / 100.0:.2f}",
+        min_payout_bdt=f"{min_payout_bdt:.2f}",
+    )
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("bKash 📱", callback_data="w_method:bKash"),
+            InlineKeyboardButton("Nagad 📱", callback_data="w_method:Nagad"),
+        ],
+        [
+            InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv"),
+        ],
+    ])
+    if query:
+        await query.edit_message_text(intro_text, reply_markup=reply_markup, parse_mode="Markdown")
+    return WITHDRAW_METHOD
+
+
+async def withdraw_method_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(update, context)
+    method = query.data.split(":")[-1]
+    context.user_data["withdraw_method"] = method
+
+    prompt = get_message("withdraw_prompt_wallet", lang, method=method)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await query.edit_message_text(prompt, reply_markup=reply_markup, parse_mode="Markdown")
+    return WITHDRAW_WALLET
+
+
+async def withdraw_wallet_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    ps: PayoutService = context.bot_data["payout_service"]
+    wallet = update.effective_message.text.strip()
+
+    if not ps.validate_wallet_number(wallet):
+        await update.effective_message.reply_text(get_message("withdraw_error_wallet", lang))
+        return WITHDRAW_WALLET
+
+    context.user_data["withdraw_wallet"] = wallet
+    prompt = get_message("withdraw_prompt_amount", lang)
+    reply_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv")],
+    ])
+    await update.effective_message.reply_text(prompt, reply_markup=reply_markup, parse_mode="Markdown")
+    return WITHDRAW_AMOUNT
+
+
+async def withdraw_amount_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    lang = get_user_lang(update, context)
+    user = update.effective_user
+    us: UserService = context.bot_data["user_service"]
+    ls: LedgerService = context.bot_data["ledger_service"]
+    ss: SettingsService = context.bot_data["settings_service"]
+
+    if await _reject_if_suspended(update, context, lang):
+        return ConversationHandler.END
+
+    raw_amount = update.effective_message.text if update.effective_message else ""
+    amount_paisa = parse_withdrawal_bdt_to_paisa(raw_amount)
+    if amount_paisa is None:
+        await update.effective_message.reply_text(get_message("withdraw_error_amount", lang))
+        return WITHDRAW_AMOUNT
+
+    profile = us.get_or_create_user(user.id)
+    if UserService.is_account_suspended(profile):
+        await update.effective_message.reply_text(
+            _get_suspended_notice(lang),
+            reply_markup=get_back_to_menu_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
+
+    bal = ls.get_user_balance(profile["id"])
+    min_paisa = ss.get_int("min_payout_bdt_paisa", 30000)
+
+    if amount_paisa < min_paisa or amount_paisa > bal["available_paisa"]:
+        await update.effective_message.reply_text(get_message("withdraw_error_amount", lang))
+        return WITHDRAW_AMOUNT
+
+    context.user_data["withdraw_amount_paisa"] = amount_paisa
+
+    amount_bdt_dec = Decimal(amount_paisa) / Decimal("100")
+    summary = (
+        f"💸 **নিশ্চিতকরণ (Confirmation)**\n\n"
+        f"• পরিমাণ: **{amount_bdt_dec:.2f} BDT**\n"
+        f"• মাধ্যম: {context.user_data.get('withdraw_method')}\n"
+        f"• ওয়ালেট নম্বর: `{context.user_data.get('withdraw_wallet')}`\n\n"
+        f"উত্তোলন নিশ্চিত করতে নিচের বোতাম চাপুন:"
+    )
+    reply_markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(get_message("btn_confirm", lang), callback_data="confirm_withdraw"),
+            InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="cancel_conv"),
+        ],
+    ])
+    await update.effective_message.reply_text(summary, reply_markup=reply_markup, parse_mode="Markdown")
+    return WITHDRAW_CONFIRM
+
+
+async def withdraw_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+
+    us: UserService = context.bot_data["user_service"]
+    ps: PayoutService = context.bot_data["payout_service"]
+    ss: SettingsService = context.bot_data["settings_service"]
+
+    if await _reject_if_suspended(update, context, lang, edit_query=True):
+        return ConversationHandler.END
+
+    profile = us.get_or_create_user(user.id)
+    method = context.user_data.get("withdraw_method", "bKash")
+    wallet = context.user_data.get("withdraw_wallet", "")
+    amt_paisa = context.user_data.get("withdraw_amount_paisa", 0)
+    min_paisa = ss.get_int("min_payout_bdt_paisa", 30000)
+
+    raw_uid = getattr(update, "update_id", None)
+    idem_key: Optional[str] = None
+    if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+        idem_key = f"upd_{raw_uid}"
+    elif query is not None and getattr(query, "id", None):
+        idem_key = f"cbq_{query.id}"
+
+    success, msg, payout_row = ps.request_payout(
+        user_id=profile["id"],
+        amount_paisa=amt_paisa,
+        payment_method=method,
+        recipient_wallet=wallet,
+        min_payout_paisa=min_paisa,
+        idempotency_key=idem_key,
+    )
+
+    if not success:
+        await query.edit_message_text(f"❌ {msg}", reply_markup=get_back_to_menu_keyboard(lang))
+        return ConversationHandler.END
+
+    ack_text = get_message(
+        "withdraw_submitted_success",
+        lang,
+        payout_code=payout_row["payout_code"],
+        amount_bdt=f"{amt_paisa / 100.0:.2f}",
+        method=method,
+        wallet=wallet,
+    )
+    await query.edit_message_text(ack_text, reply_markup=get_back_to_menu_keyboard(lang), parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+# ==============================================================================
+# REFERENCE UI CLONE HANDLERS (Noman006Bot)
+# ==============================================================================
+
+async def ref_handle_submit_order(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """1. Submit Order ID entrypoint: prompts user for Google Play Order ID."""
+    lang = get_user_lang(update, context)
+    if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
+        context.user_data["awaiting_order_id"] = False
+        return
+    context.user_data["awaiting_order_id"] = True
+    context.user_data["awaiting_search_order_id"] = False
+    context.user_data["awaiting_payment_method"] = None
+    context.user_data["awaiting_name_change"] = False
+
+    text = get_message("ref_submit_order_prompt", lang)
+    reply_markup = get_reference_reply_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup)
+
+
+async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Processes submitted Google Play Order ID with format check, Google API verification, duplicate check, and GPC/Coupon credit."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    raw_text = (update.effective_message.text or "").strip()
+    us: UserService = context.bot_data["user_service"]
+    os: OrderService = context.bot_data["order_service"]
+    if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
+        context.user_data["awaiting_order_id"] = False
+        return
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+
+    # Check basic order ID structure
+    if not raw_text or not (raw_text.upper().startswith("GPA.") or "GPA" in raw_text.upper()):
+        await update.effective_message.reply_text(
+            get_message("ref_submit_order_invalid", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    context.user_data["awaiting_order_id"] = False
+
+    # Authoritative submission and verification
+    ok, status_tag, order_data = os.submit_order_by_id(
+        user_id=profile["id"],
+        raw_order_id=raw_text,
+    )
+
+    if not ok:
+        if "ORDER_EXPIRED" in status_tag:
+            p_date = order_data.get("purchase_date") if (order_data and isinstance(order_data, dict)) else "N/A"
+            e_date = (order_data.get("expiration_date") or order_data.get("expire_at")) if (order_data and isinstance(order_data, dict)) else "N/A"
+            expired_msg = get_message("order_expired", lang, purchase_date=p_date, expiration_date=e_date)
+            await update.effective_message.reply_text(expired_msg, reply_markup=get_reference_reply_keyboard(lang))
+            return
+
+        if "DUPLICATE_FOUND" in status_tag or "DUPLICATE_TOKEN_FOUND" in status_tag:
+            claimant = "@username"
+            if order_data and isinstance(order_data, dict) and order_data.get("username"):
+                claimant = f"@{order_data['username']}"
+            elif order_data and isinstance(order_data, dict) and order_data.get("telegram_id"):
+                claimant = f"user (ID: {order_data['telegram_id']})"
+            elif "by " in status_tag:
+                claimant = status_tag.split("by ")[1].split(".")[0].strip() if "." in status_tag else status_tag.split("by ")[1].strip()
+
+            msg = get_message("ref_submit_order_duplicate", lang, claimant=claimant)
+            await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
+            return
+
+        await update.effective_message.reply_text(f"❌ {status_tag}", reply_markup=get_reference_reply_keyboard(lang))
+        return
+
+    # Handle successful verification outcomes
+    if status_tag == "VERIFIED" and order_data:
+        cat = order_data.get("item_type") or "GPC"
+        rounded_amt = order_data.get("rounded_amount") or 0.0
+        reward_minor = order_data.get("reward_amount_minor") or 0
+        reward_bdt = f"{reward_minor / 100:.2f}"
+        oid = order_data.get("order_id_normalized") or raw_text
+
+        success_msg = get_message(
+            "ref_submit_order_success",
+            lang,
+            order_id=oid,
+            category=cat,
+            rounded_amount=f"{rounded_amt:.2f}",
+            reward_bdt=reward_bdt,
+        )
+        await update.effective_message.reply_text(
+            success_msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+    elif status_tag == "MANUAL_REVIEW_QUEUED" and order_data:
+        oid = order_data.get("order_id_normalized") or raw_text
+        reason = order_data.get("review_note") or "Google Play order queued for manual verification."
+        pending_msg = get_message("ref_submit_order_pending", lang, order_id=oid, reason=reason)
+        await update.effective_message.reply_text(
+            pending_msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+    elif status_tag == "REJECTED_BY_API":
+        reason = order_data.get("review_note") if order_data else "Order reported canceled or refunded on Google Play."
+        rej_msg = get_message("ref_submit_order_rejected", lang, reason=reason)
+        await update.effective_message.reply_text(
+            rej_msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"Order status: {status_tag}",
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+
+
+async def ref_handle_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """2. Withdraw Balance entrypoint: manages real FIFO withdrawal queue."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ps: PayoutService = context.bot_data["payout_service"]
+    ls: LedgerService = context.bot_data["ledger_service"]
+    if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
+        return
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    uid = profile["id"]
+
+    # A. Check if user already has an active request in the queue
+    active = ps.get_user_active_payout(uid)
+    if active:
+        pos = ps.get_queue_position(active["id"])
+        msg = get_message("ref_withdraw_in_queue", lang, position=pos)
+        await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
+        return
+
+    # B. Check available balance and minimum threshold (300 BDT)
+    bal = ls.get_user_balance(uid)
+    avail_paisa = bal.get("available_paisa", 0)
+    ss: Optional[SettingsService] = context.bot_data.get("settings_service")
+    min_payout_paisa = ss.get_int("min_payout_bdt_paisa", 30000) if ss else 30000
+    min_payout_bdt = min_payout_paisa / 100.0
+
+    if avail_paisa <= 0:
+        msg = get_message("ref_withdraw_no_balance", lang)
+        await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
+        return
+
+    if avail_paisa < min_payout_paisa:
+        needed_bdt = (min_payout_paisa - avail_paisa) / 100.0
+        msg = get_message(
+            "ref_withdraw_min_error",
+            lang,
+            min_payout_bdt=f"{min_payout_bdt:.2f}",
+            available_bdt=f"{avail_paisa / 100.0:.2f}",
+            needed_bdt=f"{needed_bdt:.2f}",
+        )
+        await update.effective_message.reply_text(
+            msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    # C. Check saved payment method
+    methods = us.get_user_payment_methods(user.id)
+    meth = ""
+    wallet = ""
+    if methods.get("binance_uid"):
+        meth = "Binance"
+        wallet = f"UID: {methods['binance_uid']}"
+    elif methods.get("bkash"):
+        meth = "bKash"
+        wallet = methods["bkash"]
+    elif methods.get("nagad"):
+        meth = "Nagad"
+        wallet = methods["nagad"]
+    elif methods.get("cellfin"):
+        meth = "CellFin"
+        wallet = methods["cellfin"]
+    elif methods.get("bank"):
+        meth = "Bank"
+        wallet = methods["bank"]
+    elif profile.get("default_wallet_number"):
+        meth = profile.get("default_payment_method") or "bKash"
+        wallet = profile.get("default_wallet_number")
+
+    if not meth or not wallet:
+        msg = get_message("ref_withdraw_need_method", lang)
+        await update.effective_message.reply_text(
+            msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    # Create genuine withdrawal request for full available balance (FIFO queue)
+    ok, resp_tag, payout = ps.request_payout(
+        user_id=uid,
+        amount_paisa=avail_paisa,
+        payment_method=meth,
+        recipient_wallet=wallet,
+        min_payout_paisa=min_payout_paisa,
+    )
+
+    if not ok:
+        await update.effective_message.reply_text(f"❌ {resp_tag}", reply_markup=get_reference_reply_keyboard(lang))
+        return
+
+    pos = ps.get_queue_position(payout["id"])
+    amt_bdt = f"{avail_paisa / 100:.2f}"
+    success_msg = get_message(
+        "ref_withdraw_success",
+        lang,
+        position=pos,
+        amount=amt_bdt,
+        method=meth,
+        wallet=wallet,
+    )
+    await update.effective_message.reply_text(
+        success_msg,
+        reply_markup=get_reference_reply_keyboard(lang),
+        parse_mode="Markdown",
+    )
+
+
+async def ref_handle_my_all_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """3. My All Orders entrypoint: presents PDF report options."""
+    lang = get_user_lang(update, context)
+    text = get_message("ref_my_all_orders_menu", lang)
+    reply_markup = get_orders_report_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def ref_orders_pdf_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles PDF report generation requests from My All Orders."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    os: OrderService = context.bot_data["order_service"]
+    if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
+        context.user_data["awaiting_order_id"] = False
+        return
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    uid = profile["id"]
+    user_name = profile.get("first_name") or user.first_name or "User"
+
+    data = query.data
+
+    if data == "orders_pdf:all":
+        orders = os.get_all_submitted_orders(uid)
+        if not orders:
+            await query.edit_message_text(get_message("ref_orders_none_submitted", lang))
+            return
+        pdf_bytes = PdfService.generate_all_orders_pdf(user_name, user.id, orders)
+        doc_io = io.BytesIO(pdf_bytes)
+        doc_io.name = f"All_Orders_{user.id}.pdf"
+        if update.effective_message:
+            await update.effective_message.reply_document(
+                document=doc_io,
+                filename=f"All_Orders_{user.id}.pdf",
+                caption=f"📄 All Submitted Orders ({len(orders)} total)",
+            )
+
+    elif data == "orders_pdf:refunded":
+        orders = os.get_refunded_orders(uid)
+        if not orders:
+            await query.edit_message_text(get_message("ref_orders_none_refunded", lang))
+            return
+        pdf_bytes = PdfService.generate_refunded_orders_pdf(user_name, user.id, orders)
+        doc_io = io.BytesIO(pdf_bytes)
+        doc_io.name = f"Refunded_Orders_{user.id}.pdf"
+        if update.effective_message:
+            await update.effective_message.reply_document(
+                document=doc_io,
+                filename=f"Refunded_Orders_{user.id}.pdf",
+                caption=f"↩️ Refunded Orders ({len(orders)} total)",
+            )
+
+    elif data == "orders_pdf:rejected":
+        orders = os.get_rejected_orders(uid)
+        if not orders:
+            await query.edit_message_text(get_message("ref_orders_none_rejected", lang))
+            return
+        pdf_bytes = PdfService.generate_rejected_orders_pdf(user_name, user.id, orders)
+        doc_io = io.BytesIO(pdf_bytes)
+        doc_io.name = f"Rejected_Orders_{user.id}.pdf"
+        if update.effective_message:
+            await update.effective_message.reply_document(
+                document=doc_io,
+                filename=f"Rejected_Orders_{user.id}.pdf",
+                caption=f"❌ Rejected Orders ({len(orders)} total)",
+            )
+
+
+async def ref_handle_search_order(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """4. Search Order ID entrypoint: prompts user to send an order ID."""
+    lang = get_user_lang(update, context)
+    context.user_data["awaiting_search_order_id"] = True
+    context.user_data["awaiting_order_id"] = False
+    context.user_data["awaiting_payment_method"] = None
+    context.user_data["awaiting_name_change"] = False
+
+    text = get_message("ref_search_order_prompt", lang)
+    reply_markup = get_reference_reply_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup)
+
+
+async def ref_handle_search_order_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Processes Order ID lookup with strict privacy rules."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    query_text = (update.effective_message.text or "").strip()
+    us: UserService = context.bot_data["user_service"]
+    os: OrderService = context.bot_data["order_service"]
+    config = context.bot_data.get("config")
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    context.user_data["awaiting_search_order_id"] = False
+
+    order = os.search_order(query_text)
+
+    # Privacy Enforcement: ordinary users can only see their own orders
+    is_admin = _is_config_admin(config, user.id)
+    if order and (order["user_id"] == profile["id"] or is_admin):
+        oid = order.get("order_id_normalized") or order.get("order_code")
+        uname = order.get("username") or "N/A"
+        tid = order.get("telegram_id") or "N/A"
+        status = order.get("submission_status") or "PENDING"
+        amt = f"{float(order.get('rounded_amount') or order.get('list_price') or 0.0):.2f}"
+        cat = order.get("item_type") or "GPC"
+        dt_str = get_bd_time_str(order.get("created_at"))
+
+        res_text = get_message(
+            "ref_search_order_result",
+            lang,
+            order_id=oid,
+            username=uname,
+            telegram_id=tid,
+            status=status,
+            amount=amt,
+            category=cat,
+            date_time=dt_str,
+        )
+        await update.effective_message.reply_text(
+            res_text,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+    else:
+        # Not found or unauthorized access: do not disclose other users' orders
+        await update.effective_message.reply_text(
+            get_message("ref_search_order_not_found", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+
+
+async def ref_handle_my_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """5. My Profile entrypoint."""
+    await show_profile(update, context)
+
+
+async def ref_handle_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """6. Payment Method management screen."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ss: Optional[SettingsService] = context.bot_data.get("settings_service")
+    binance_rate = ss.get_int("binance_usdt_bdt_rate", 129) if ss else 129
+
+    methods = us.get_user_payment_methods(user.id)
+    b_uid = methods.get("binance_uid") or "Not set"
+    b_uname = methods.get("binance_username") or "Not set"
+
+    extra_lines = []
+    if methods.get("bkash"):
+        extra_lines.append(f"bKash: `{methods['bkash']}`")
+    if methods.get("nagad"):
+        extra_lines.append(f"Nagad: `{methods['nagad']}`")
+    if methods.get("cellfin"):
+        extra_lines.append(f"CellFin: `{methods['cellfin']}`")
+    if methods.get("bank"):
+        extra_lines.append(f"Bank: `{methods['bank']}`")
+
+    extra_str = "\n".join(extra_lines) if extra_lines else ""
+
+    text = get_message(
+        "ref_payment_method_menu",
+        lang,
+        binance_rate=binance_rate,
+        binance_uid=b_uid,
+        binance_username=b_uname,
+        extra_methods=extra_str,
+    )
+
+    reply_markup = get_payment_method_keyboard(
+        has_bkash=bool(methods.get("bkash")),
+        has_nagad=bool(methods.get("nagad")),
+        has_cellfin=bool(methods.get("cellfin")),
+        has_bank=bool(methods.get("bank")),
+        lang=lang,
+    )
+
+    await update.effective_message.reply_text(
+        text,
+        reply_markup=reply_markup,
+        parse_mode="Markdown",
+    )
+
+
+async def ref_payment_method_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles button clicks on Payment Method screen."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    target = query.data.split(":")[-1]  # bkash, nagad, cellfin, bank, binance
+    context.user_data["awaiting_payment_method"] = target
+    context.user_data["awaiting_order_id"] = False
+    context.user_data["awaiting_search_order_id"] = False
+    context.user_data["awaiting_name_change"] = False
+
+    prompts = {
+        "bkash": "Please enter your personal 11-digit bKash mobile number (e.g. `01712345678`).\n\n*Note:* Merchant or Agent accounts are strictly not accepted.",
+        "nagad": "Please enter your personal 11-digit Nagad mobile number (e.g. `01812345678`).",
+        "cellfin": "Please enter your CellFin account number or linked mobile number:",
+        "bank": "Please enter your Bank details in this format:\n`Bank Name, Account Holder Name, Account Number`",
+        "binance": "Please enter your Binance details in this format:\n`Binance UID, Binance Username`",
+    }
+
+    p_text = prompts.get(target, f"Please enter your {target} account information:")
+    await query.edit_message_text(p_text, parse_mode="Markdown")
+
+
+async def ref_handle_payment_method_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Validates and saves user payment method input."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    raw_text = (update.effective_message.text or "").strip()
+    target = context.user_data.get("awaiting_payment_method")
+    us: UserService = context.bot_data["user_service"]
+
+    ok = True
+    err_str = ""
+    if target in ("bkash", "nagad"):
+        cleaned = re.sub(r"[\s\-]", "", raw_text)
+        if not re.match(r"^01[3-9]\d{8}$", cleaned):
+            await update.effective_message.reply_text(
+                f"❌ Invalid {target} number. Please enter a valid 11-digit personal Bangladeshi mobile number (e.g. `01712345678`):",
+                parse_mode="Markdown",
+            )
+            return
+        ok, err_str = us.set_user_payment_method(user.id, target, cleaned)
+
+    elif target == "binance":
+        parts = [p.strip() for p in raw_text.split(",")] if "," in raw_text else [raw_text]
+        uid = parts[0]
+        uname = parts[1] if len(parts) > 1 else ""
+        if not uid.isdigit():
+            await update.effective_message.reply_text(
+                "❌ Invalid Binance UID. UID must be numeric digits. Please try again:\nExample: `12345678, my_binance_name`",
+                parse_mode="Markdown",
+            )
+            return
+        ok_b, err_b = us.update_binance_details(user.id, binance_uid=uid, binance_username=uname or None)
+        if not ok_b:
+            await update.effective_message.reply_text(
+                f"❌ পেমেন্ট মেথড সংরক্ষণ করা সম্ভব হয়নি (Failed to save Binance details): {err_b}",
+                reply_markup=get_reference_reply_keyboard(lang),
+            )
+            return
+        ok, err_str = us.set_user_payment_method(user.id, "binance", f"UID: {uid}")
+
+    elif target == "bank":
+        if len(raw_text) < 5:
+            await update.effective_message.reply_text(
+                "❌ Invalid bank details. Please enter Bank Name, Account Name, and Account Number."
+            )
+            return
+        ok, err_str = us.set_user_payment_method(user.id, "bank", raw_text)
+
+    elif target == "cellfin":
+        if len(raw_text) < 4:
+            await update.effective_message.reply_text(
+                "❌ Invalid CellFin account info. Please try again."
+            )
+            return
+        ok, err_str = us.set_user_payment_method(user.id, "cellfin", raw_text)
+
+    if not ok:
+        await update.effective_message.reply_text(
+            f"❌ পেমেন্ট মেথড সংরক্ষণ করা সম্ভব হয়নি (Failed to save payment method): {err_str}",
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    context.user_data["awaiting_payment_method"] = None
+    await update.effective_message.reply_text(
+        "✅ **Payment method updated successfully!**",
+        reply_markup=get_reference_reply_keyboard(lang),
+        parse_mode="Markdown",
+    )
+
+
+async def ref_handle_payment_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """7. Payment History screen: offers PDF report or Last 5 payouts."""
+    lang = get_user_lang(update, context)
+    text = get_message("ref_payment_history_menu", lang)
+    reply_markup = get_payment_history_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def ref_payment_history_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles Payment History sub-actions (PDF report or Last 5 completed)."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    user = update.effective_user
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    ps: PayoutService = context.bot_data["payout_service"]
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    uid = profile["id"]
+    user_name = profile.get("first_name") or user.first_name or "User"
+
+    data = query.data
+
+    if data == "pay_history:pdf":
+        payouts = ps.list_completed_payouts(uid)
+        if not payouts:
+            await query.edit_message_text(get_message("ref_payment_history_empty", lang))
+            return
+        pdf_bytes = PdfService.generate_all_payments_pdf(user_name, user.id, payouts)
+        doc_io = io.BytesIO(pdf_bytes)
+        doc_io.name = f"Payment_History_{user.id}.pdf"
+        if update.effective_message:
+            await update.effective_message.reply_document(
+                document=doc_io,
+                filename=f"Payment_History_{user.id}.pdf",
+                caption=f"💸 Payment History Report ({len(payouts)} payments)",
+            )
+
+    elif data == "pay_history:last5":
+        payouts = ps.get_latest_completed_payouts(uid, count=5)
+        if not payouts:
+            await query.edit_message_text(get_message("ref_payment_history_empty", lang))
+            return
+
+        lines = ["🕒 **Last Completed Payments:**\n"]
+        for idx, p in enumerate(payouts, 1):
+            pdate = get_bd_time_str(p.get("reviewed_at") or p.get("updated_at") or p.get("created_at"))
+            amt = f"{p.get('amount_minor', 0) / 100:.2f}"
+            meth = p.get("payment_method") or "bKash"
+            trx = p.get("payment_reference") or "N/A"
+            lines.append(
+                f"{idx}. **{amt} BDT** via {meth}\n"
+                f"   • TrxID: `{trx}`\n"
+                f"   • Date: {pdate}\n"
+                f"   • Status: ✅ Paid\n"
+            )
+
+        await query.edit_message_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def ref_handle_change_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """8. Change Name entrypoint."""
+    lang = get_user_lang(update, context)
+    context.user_data["awaiting_name_change"] = True
+    context.user_data["awaiting_order_id"] = False
+    context.user_data["awaiting_search_order_id"] = False
+    context.user_data["awaiting_payment_method"] = None
+
+    text = get_message("ref_change_name_prompt", lang)
+    reply_markup = get_reference_reply_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup)
+
+
+async def ref_handle_name_change_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Validates and updates user display name (<= 30 chars, no numbers)."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    raw_text = (update.effective_message.text or "").strip()
+    us: UserService = context.bot_data["user_service"]
+
+    # Validation: max 30 chars, no numbers, reject empty
+    if not raw_text or len(raw_text) > 30 or any(c.isdigit() for c in raw_text):
+        await update.effective_message.reply_text(
+            get_message("ref_change_name_invalid", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    clean_name = raw_text.strip()
+    ok, err_msg = us.update_name(user.id, clean_name)
+    if not ok:
+        await update.effective_message.reply_text(
+            f"❌ নাম পরিবর্তন সম্পন্ন করা যায়নি (Failed to change name): {err_msg}",
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    context.user_data["awaiting_name_change"] = False
+
+    confirm_msg = get_message("ref_change_name_success", lang, new_name=clean_name)
+    await update.effective_message.reply_text(
+        confirm_msg,
+        reply_markup=get_reference_reply_keyboard(lang),
+        parse_mode="Markdown",
+    )
+
+
+async def ref_handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """9. Help screen entrypoint."""
+    lang = get_user_lang(update, context)
+    text = get_message("ref_help_text", lang)
+    reply_markup = get_help_tutorial_keyboard(lang)
+    if update.effective_message:
+        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def ref_help_tutorial_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles tutorial button clicks under Help."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    lang = get_user_lang(update, context)
+    data = query.data
+
+    back_markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("⬅️ Back to Help", callback_data="help:main"),
+    ]])
+
+    if data == "help:tut1":
+        await query.edit_message_text(
+            get_message("ref_tutorial_1_text", lang),
+            reply_markup=back_markup,
+            parse_mode="Markdown",
+        )
+    elif data == "help:tut11":
+        await query.edit_message_text(
+            get_message("ref_tutorial_11_text", lang),
+            reply_markup=back_markup,
+            parse_mode="Markdown",
+        )
+    elif data == "help:main":
+        await query.edit_message_text(
+            get_message("ref_help_text", lang),
+            reply_markup=get_help_tutorial_keyboard(lang),
+            parse_mode="Markdown",
+        )
+
+
+async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Central text message router for the 9-button reference Reply Keyboard and active text inputs."""
+    if not update.effective_message or not update.effective_message.text:
+        return
+
+    text = update.effective_message.text.strip()
+    t_lower = text.lower()
+
+    # Priority 1: Check if text is one of the 9 Main Menu Reply Buttons
+    # Any menu button tap cancels any active input state and immediately routes to the tapped screen!
+    if text.startswith("🧾") or "submit order" in t_lower or "অর্ডার আইডি" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_submit_order(update, context)
+        return
+
+    if text.startswith("💰") or "withdraw balance" in t_lower or "ব্যালেন্স উত্তোলন" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_withdraw(update, context)
+        return
+
+    if text.startswith("📄") or "my all orders" in t_lower or "আমার সমস্ত অর্ডার" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_my_all_orders(update, context)
+        return
+
+    if text.startswith("🔎") or "search order" in t_lower or "অর্ডার অনুসন্ধান" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_search_order(update, context)
+        return
+
+    if text.startswith("👤") or "my profile" in t_lower or "আমার প্রোফাইল" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_my_profile(update, context)
+        return
+
+    if text.startswith("💳") or "payment method" in t_lower or "পেমেন্ট মাধ্যম" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_payment_method(update, context)
+        return
+
+    if text.startswith("💸") or "payment history" in t_lower or "পেমেন্ট ইতিহাস" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_payment_history(update, context)
+        return
+
+    if text.startswith("✏️") or "change name" in t_lower or "নাম পরিবর্তন" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_change_name(update, context)
+        return
+
+    if text.startswith("ℹ️") or "help" in t_lower or "সাহায্য" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_help(update, context)
+        return
+
+    # Priority 2: Check active input state
+    if context.user_data.get("awaiting_order_id"):
+        await ref_handle_order_id_input(update, context)
+        return
+
+    if context.user_data.get("awaiting_search_order_id"):
+        await ref_handle_search_order_input(update, context)
+        return
+
+    if context.user_data.get("awaiting_payment_method"):
+        await ref_handle_payment_method_input(update, context)
+        return
+
+    if context.user_data.get("awaiting_name_change"):
+        await ref_handle_name_change_input(update, context)
+        return
+
+    # Default fallback: return reference main menu
+    lang = get_user_lang(update, context)
+    await update.effective_message.reply_text(
+        get_message("menu_header", lang),
+        reply_markup=get_reference_reply_keyboard(lang),
+    )
+
+

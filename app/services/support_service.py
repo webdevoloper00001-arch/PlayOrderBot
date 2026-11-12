@@ -15,8 +15,9 @@ class SupportService:
     _runtime_tickets: List[Dict[str, Any]] = []
     _runtime_disputes: List[Dict[str, Any]] = []
 
-    def __init__(self, db: Optional[Database] = None) -> None:
+    def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
         self.db = db
+        self.firestore_repo = firestore_repo
 
     def create_ticket(
         self, user_id: int, subject: str, message: str
@@ -33,6 +34,17 @@ class SupportService:
             "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._runtime_tickets.append(ticket_dict)
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.create_support_ticket(
+                    ticket_code=ticket_code,
+                    user_id=user_id,
+                    telegram_id=user_id,
+                    message=message.strip(),
+                    subject=subject.strip(),
+                )
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
@@ -51,6 +63,13 @@ class SupportService:
         return ticket_dict
 
     def list_user_tickets(self, user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                tix = self.firestore_repo.list_user_support_tickets(user_id, limit=limit)
+                if tix:
+                    return tix
+            except Exception:
+                pass
         if self.db is None:
             user_tix = [t for t in self._runtime_tickets if t["user_id"] == user_id]
             return list(reversed(user_tix[-limit:]))
@@ -66,6 +85,13 @@ class SupportService:
             return list(reversed(user_tix[-limit:]))
 
     def list_open_tickets(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                tix = self.firestore_repo.list_open_support_tickets()
+                if tix:
+                    return tix[:limit]
+            except Exception:
+                pass
         if self.db is None:
             return [t for t in self._runtime_tickets if t["status"] == "OPEN"][:limit]
         try:
@@ -92,6 +118,11 @@ class SupportService:
             if t["ticket_code"] == ticket_code:
                 t["admin_reply"] = reply.strip()
                 t["status"] = "RESOLVED"
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.resolve_support_ticket(ticket_code, admin_telegram_id, reply)
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
@@ -122,6 +153,11 @@ class SupportService:
             "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._runtime_disputes.append(dispute_dict)
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.create_dispute(dispute_dict)
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
@@ -140,6 +176,13 @@ class SupportService:
         return True, "SUCCESS", dispute_dict
 
     def list_open_disputes(self, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.firestore_repo is not None:
+            try:
+                disputes = self.firestore_repo.list_open_disputes(limit=limit)
+                if disputes:
+                    return disputes
+            except Exception:
+                pass
         if self.db is None:
             return [d for d in self._runtime_disputes if d["status"] == "OPEN"][:limit]
         try:
@@ -168,6 +211,11 @@ class SupportService:
             if d["dispute_code"] == dispute_code:
                 d["status"] = status
                 d["admin_notes"] = notes.strip()
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.resolve_dispute(dispute_code, admin_telegram_id, decision, notes)
+            except Exception:
+                pass
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:

@@ -1,0 +1,481 @@
+"""
+Shared HTTP Webhook Runtime for PlayOrderBot.
+
+Designed for HTTPS webhook runners and containerized execution using Cloud Firestore
+as the persistent state store:
+- Dedicated persistent background asyncio loop thread to avoid EventLoopClosed errors
+- Strict Cloud Firestore initialization (never silently degrades to in-memory unless opted in)
+- Constant-time X-Telegram-Bot-Api-Secret-Token verification
+- Atomic Firestore update_id deduplication for idempotent webhook delivery
+- Immediate persistence synchronization before returning HTTP 200 OK
+"""
+
+import asyncio
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
+import json
+import logging
+import os
+import signal
+import threading
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+from telegram import Update
+
+logger = logging.getLogger("PlayOrderBot.Webhook")
+
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
+
+
+def get_webhook_lease_seconds(default: int = 65) -> int:
+    """Reads validated WEBHOOK_LEASE_SECONDS (15..600s) with safe fallback to 65s."""
+    raw = os.getenv("WEBHOOK_LEASE_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if 15 <= val <= 600:
+            return val
+        logger.warning("WEBHOOK_LEASE_SECONDS '%s' outside safe bounds (15..600); using %ss.", raw, default)
+    except ValueError:
+        logger.warning("Invalid WEBHOOK_LEASE_SECONDS '%s'; using %ss.", raw, default)
+    return default
+
+
+WEBHOOK_LEASE_SECONDS = get_webhook_lease_seconds()
+
+_state_lock = threading.RLock()
+_request_lock = threading.RLock()
+_loop_lock = threading.Lock()
+_bg_loop: Optional[asyncio.AbstractEventLoop] = None
+_bg_thread: Optional[threading.Thread] = None
+_firestore_repo: Optional[Any] = None
+_bot_app: Optional[Any] = None
+
+HEALTH_JSON = json.dumps({"status": "ok", "service": "PlayOrderBot"}).encode("utf-8")
+
+
+def _stop_and_close_loop(
+    loop: Optional[asyncio.AbstractEventLoop],
+    thread: Optional[threading.Thread],
+) -> None:
+    """Safely stops and closes an event loop and joins its thread on failure or reset."""
+    if loop is None:
+        return
+    try:
+        if not loop.is_closed():
+            if loop.is_running():
+                loop.call_soon_threadsafe(loop.stop)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+            if not loop.is_running():
+                loop.close()
+    except Exception:
+        pass
+
+
+def _get_or_start_loop() -> asyncio.AbstractEventLoop:
+    """Returns a long-lived background asyncio event loop running on a daemon thread."""
+    global _bg_loop, _bg_thread
+    with _loop_lock:
+        if (
+            _bg_loop is not None
+            and not _bg_loop.is_closed()
+            and _bg_loop.is_running()
+            and _bg_thread is not None
+            and _bg_thread.is_alive()
+        ):
+            return _bg_loop
+
+        loop: Optional[asyncio.AbstractEventLoop] = None
+        thread: Optional[threading.Thread] = None
+        try:
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+            startup_errors: list[BaseException] = []
+
+            def _runner() -> None:
+                try:
+                    asyncio.set_event_loop(loop)
+                    loop.call_soon(ready.set)
+                    loop.run_forever()
+                except BaseException as exc:
+                    startup_errors.append(exc)
+                    ready.set()
+
+            thread = threading.Thread(target=_runner, name="playorderbot-webhook-loop", daemon=True)
+            thread.start()
+            started = ready.wait(timeout=5.0)
+            if not started or startup_errors or not loop.is_running():
+                detail = (
+                    startup_errors[0]
+                    if startup_errors
+                    else TimeoutError("Background event loop failed to start within 5.0s")
+                )
+                raise RuntimeError(f"Failed to start background webhook loop: {detail}")
+
+            _bg_loop = loop
+            _bg_thread = thread
+            return loop
+        except Exception:
+            _stop_and_close_loop(loop, thread)
+            _bg_loop = None
+            _bg_thread = None
+            raise
+
+
+def _run_coro(coro: Any, timeout: float = 55.0) -> Any:
+    """Executes an async coroutine safely on the persistent webhook event loop."""
+    try:
+        loop = _get_or_start_loop()
+    except Exception:
+        if hasattr(coro, "close"):
+            coro.close()
+        raise
+
+    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
+        return future.result(timeout=timeout)
+    except Exception:
+        if not future.done():
+            future.cancel()
+        raise
+
+
+def reset_webhook_runtime() -> None:
+    """Resets cached webhook application/repository instances (primarily for tests)."""
+    global _firestore_repo, _bot_app, _bg_loop, _bg_thread
+    with _state_lock:
+        _bot_app = None
+        _firestore_repo = None
+    with _loop_lock:
+        _stop_and_close_loop(_bg_loop, _bg_thread)
+        _bg_loop = None
+        _bg_thread = None
+
+
+def _shutdown_webhook_runtime() -> None:
+    """Gracefully shuts down initialized Application instance and resets background loop."""
+    global _bot_app
+    with _state_lock:
+        app = _bot_app
+        if app is not None and getattr(app, "_initialized", False) and hasattr(app, "shutdown"):
+            try:
+                shut_res = app.shutdown()
+                if inspect.isawaitable(shut_res):
+                    _run_coro(shut_res, timeout=5.0)
+            except Exception as exc:
+                logger.warning("Graceful bot application shutdown error: %s", type(exc).__name__)
+    reset_webhook_runtime()
+
+
+def get_webhook_repository() -> Optional[Any]:
+    """Returns the authoritative FirestoreRepository for webhook handling (never silently falls back)."""
+    global _firestore_repo
+    with _state_lock:
+        if _firestore_repo is not None:
+            return _firestore_repo
+
+        allow_mock = os.getenv("FIRESTORE_ALLOW_MOCK", "").lower() in ("true", "1", "yes")
+        disable_db = os.getenv("DISABLE_DATABASE", "").lower() in ("true", "1", "yes")
+        use_fs_raw = os.getenv("USE_FIRESTORE", "true").strip().lower()
+        if not allow_mock and (disable_db or use_fs_raw in ("false", "0", "no")):
+            raise RuntimeError(
+                "Webhook runtime requires Cloud Firestore persistence (USE_FIRESTORE=true, DISABLE_DATABASE=false)."
+            )
+
+        from app.database.firestore_repo import FirestoreRepository
+
+        repo = FirestoreRepository(
+            project_id=os.getenv("FIREBASE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT"),
+            emulator_host=os.getenv("FIRESTORE_EMULATOR_HOST"),
+            use_mock=allow_mock,
+            strict=not allow_mock,
+        )
+        if not allow_mock and getattr(repo, "use_mock", True):
+            raise RuntimeError("Webhook runtime requires Cloud Firestore when USE_FIRESTORE is enabled.")
+        _firestore_repo = repo
+        return _firestore_repo
+
+
+def get_webhook_application() -> Any:
+    """Builds and initializes the shared webhook-mode Telegram Application."""
+    global _bot_app
+    with _state_lock:
+        if _bot_app is None:
+            from bot import create_application
+
+            repo = get_webhook_repository()
+            app = create_application(firestore_repo=repo, is_webhook=True)
+            _run_coro(app.initialize())
+            _bot_app = app
+            logger.info("Initialized PlayOrderBot webhook Application (firestore=%s).", repo is not None)
+        elif not getattr(_bot_app, "_initialized", False):
+            _run_coro(_bot_app.initialize())
+        return _bot_app
+
+
+def _lookup_header(headers: Mapping[str, str], target: str) -> str:
+    target_lower = target.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target_lower:
+            return str(v)
+    return ""
+
+
+async def _sync_conversations_from_persistence(app: Any) -> None:
+    """Reloads active persistent ConversationHandler maps without triggering TrackingDict false writes."""
+    persistence = getattr(app, "persistence", None)
+    if persistence is None or not hasattr(persistence, "get_conversations"):
+        return
+    from telegram.ext import ConversationHandler
+    from telegram.ext._utils.trackingdict import TrackingDict
+
+    handlers_dict = getattr(app, "handlers", None)
+    if not isinstance(handlers_dict, dict):
+        return
+
+    for group_handlers in handlers_dict.values():
+        if not isinstance(group_handlers, (list, tuple)):
+            continue
+        for handler in group_handlers:
+            if (
+                isinstance(handler, ConversationHandler)
+                and getattr(handler, "persistent", False)
+                and getattr(handler, "name", None)
+            ):
+                res = persistence.get_conversations(handler.name)
+                loaded = await res if inspect.isawaitable(res) else res
+                if not isinstance(loaded, dict) or not hasattr(handler, "_conversations"):
+                    continue
+                conv_dict = handler._conversations
+                if isinstance(conv_dict, TrackingDict):
+                    for stale_key in [k for k in list(conv_dict.data.keys()) if k not in loaded]:
+                        conv_dict.data.pop(stale_key, None)
+                    conv_dict.update_no_track(loaded)
+                else:
+                    conv_dict.clear()
+                    conv_dict.update(loaded)
+
+
+async def _process_update_with_persistence(app: Any, update: Update) -> None:
+    await _sync_conversations_from_persistence(app)
+    proc_res = app.process_update(update)
+    if inspect.isawaitable(proc_res):
+        await proc_res
+    persistence = getattr(app, "persistence", None)
+    if persistence is not None:
+        if hasattr(app, "update_persistence"):
+            up_res = app.update_persistence()
+            if inspect.isawaitable(up_res):
+                await up_res
+        if hasattr(persistence, "flush"):
+            fl_res = persistence.flush()
+            if inspect.isawaitable(fl_res):
+                await fl_res
+
+
+def handle_webhook_request(
+    method: str,
+    path: str,
+    headers: Mapping[str, str],
+    body_bytes: bytes,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """
+    Processes an incoming HTTP request cleanly without tying business logic
+    to a specific serverless or ASGI web framework.
+    Returns `(status_code, response_headers, response_body_bytes)`.
+    """
+    norm_method = (method or "GET").upper()
+    norm_path = (path or "/").split("?", 1)[0].rstrip("/") or "/"
+    base_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+    }
+
+    if norm_method in ("GET", "HEAD"):
+        if norm_path in ("/", "/health", "/webhook", "/api/webhook"):
+            return 200, base_headers, b"" if norm_method == "HEAD" else HEALTH_JSON
+        return (
+            404,
+            base_headers,
+            b"" if norm_method == "HEAD" else json.dumps({"error": "not_found"}).encode("utf-8"),
+        )
+
+    if norm_method != "POST":
+        return 405, base_headers, json.dumps({"error": "method_not_allowed"}).encode("utf-8")
+
+    expected_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or os.getenv("WEBHOOK_SECRET_TOKEN") or "").strip()
+    allow_insecure = os.getenv("ALLOW_INSECURE_WEBHOOK_IN_TESTS", "").strip().lower() in ("true", "1", "yes")
+    if not expected_secret:
+        if not allow_insecure:
+            logger.error("Rejected webhook POST: TELEGRAM_WEBHOOK_SECRET is not configured.")
+            return (
+                500,
+                base_headers,
+                json.dumps({"ok": False, "error": "webhook_secret_unconfigured"}).encode("utf-8"),
+            )
+    else:
+        provided_secret = _lookup_header(headers, "X-Telegram-Bot-Api-Secret-Token").strip()
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            logger.warning("Rejected webhook POST due to invalid or missing secret token.")
+            return 403, base_headers, json.dumps({"error": "forbidden"}).encode("utf-8")
+
+    if len(body_bytes) > MAX_WEBHOOK_BODY_BYTES:
+        return 413, base_headers, json.dumps({"error": "payload_too_large"}).encode("utf-8")
+
+    try:
+        update_data = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        return 400, base_headers, json.dumps({"error": "invalid_json"}).encode("utf-8")
+
+    if not isinstance(update_data, dict):
+        return 400, base_headers, json.dumps({"error": "invalid_payload"}).encode("utf-8")
+
+    raw_uid = update_data.get("update_id")
+    if raw_uid is None or isinstance(raw_uid, bool) or not isinstance(raw_uid, int) or raw_uid < 0:
+        return 400, base_headers, json.dumps({"error": "missing_or_invalid_update_id"}).encode("utf-8")
+    update_id = raw_uid
+
+    repo = None
+    claim_token: Optional[str] = None
+    processing_succeeded = False
+    try:
+        repo = get_webhook_repository()
+        if repo is not None:
+            if hasattr(repo, "claim_webhook_update"):
+                claimed, current_status, claim_token = repo.claim_webhook_update(
+                    update_id, lease_seconds=get_webhook_lease_seconds()
+                )
+            else:
+                claimed = repo.mark_webhook_update_processed(update_id)
+                current_status = "COMPLETED" if not claimed else "PROCESSING"
+            if not claimed:
+                if str(current_status).upper() == "COMPLETED":
+                    logger.info(
+                        "Ignored duplicate Telegram webhook update_id=%s (status=COMPLETED)",
+                        update_id,
+                    )
+                    return (
+                        200,
+                        base_headers,
+                        json.dumps(
+                            {"ok": True, "duplicate": True, "status": "COMPLETED", "update_id": update_id}
+                        ).encode("utf-8"),
+                    )
+                logger.info(
+                    "Webhook update_id=%s currently PROCESSING; returning retryable 409.",
+                    update_id,
+                )
+                return (
+                    409,
+                    base_headers,
+                    json.dumps(
+                        {"ok": False, "in_progress": True, "status": current_status, "update_id": update_id}
+                    ).encode("utf-8"),
+                )
+
+        with _request_lock:
+            app = get_webhook_application()
+            update = Update.de_json(update_data, getattr(app, "bot", None))
+            _run_coro(_process_update_with_persistence(app, update))
+        processing_succeeded = True
+        if repo is not None and claim_token is not None and hasattr(repo, "complete_webhook_update"):
+            if not repo.complete_webhook_update(update_id, claim_token):
+                logger.warning("Lost ownership of webhook update_id=%s before completion.", update_id)
+                return 500, base_headers, json.dumps({"error": "claim_lost"}).encode("utf-8")
+        return 200, base_headers, json.dumps({"ok": True, "update_id": update_id}).encode("utf-8")
+    except Exception as exc:
+        logger.exception("Error processing webhook update_id=%s: %s", update_id, type(exc).__name__)
+        if repo is not None and not processing_succeeded and claim_token is not None and hasattr(repo, "fail_webhook_update"):
+            try:
+                repo.fail_webhook_update(update_id, claim_token, error_type=type(exc).__name__)
+            except Exception as fail_exc:
+                logger.warning("Could not mark webhook update_id=%s FAILED: %s", update_id, type(fail_exc).__name__)
+        return 500, base_headers, json.dumps({"error": "internal_error"}).encode("utf-8")
+
+
+class WebhookHTTPRequestHandler(BaseHTTPRequestHandler):
+    """Reusable BaseHTTPRequestHandler for containerized and standalone HTTP webhook servers."""
+
+    server_version = "PlayOrderBot-Webhook/1.0"
+
+    def _dispatch(self, method: str) -> None:
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            content_len = max(0, int(raw_len))
+        except ValueError:
+            content_len = 0
+
+        if content_len > MAX_WEBHOOK_BODY_BYTES:
+            body = b""
+            status = 413
+            resp_headers = {"Content-Type": "application/json; charset=utf-8"}
+            resp_body = json.dumps({"error": "payload_too_large"}).encode("utf-8")
+        else:
+            body = self.rfile.read(content_len) if content_len > 0 else b""
+            headers_dict = {k: v for k, v in self.headers.items()} if self.headers else {}
+            status, resp_headers, resp_body = handle_webhook_request(
+                method=method,
+                path=getattr(self, "path", "/"),
+                headers=headers_dict,
+                body_bytes=body,
+            )
+
+        self.send_response(status)
+        for hk, hv in resp_headers.items():
+            self.send_header(hk, hv)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if resp_body and method != "HEAD":
+            self.wfile.write(resp_body)
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.debug("%s - %s", self.address_string(), format % args)
+
+
+def run_webhook_server(host: str = "0.0.0.0", port: int = 8080) -> None:
+    """Starts a standalone threaded HTTP webhook server (for Render Docker containers or VPS)."""
+    expected_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or os.getenv("WEBHOOK_SECRET_TOKEN") or "").strip()
+    allow_insecure = os.getenv("ALLOW_INSECURE_WEBHOOK_IN_TESTS", "").strip().lower() in ("true", "1", "yes")
+    if not expected_secret and not allow_insecure:
+        raise RuntimeError(
+            "TELEGRAM_WEBHOOK_SECRET must be configured before starting the webhook server."
+        )
+
+    # Initialize eagerly so Firestore/config startup errors fail immediately.
+    get_webhook_application()
+    server = ThreadingHTTPServer((host, port), WebhookHTTPRequestHandler)
+
+    if threading.current_thread() is threading.main_thread():
+        def _handle_stop_signal(signum: int, _frame: Any) -> None:
+            logger.info("Received signal %s; initiating graceful webhook shutdown...", signum)
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGINT, _handle_stop_signal)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+    logger.info("PlayOrderBot HTTP webhook server listening on %s:%s", host, port)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        _shutdown_webhook_runtime()
+

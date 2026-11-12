@@ -6,6 +6,7 @@ cross-service shared state, financial consistency, FIFO queue, and safety bounds
 
 import os
 from decimal import Decimal
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -91,6 +92,7 @@ class TestProductionSafetyCheck(unittest.TestCase):
             product_id="gpc_item_1",
             list_price=Decimal("10.00"),
             total_price=Decimal("10.00"),
+            purchase_time_millis=str(int(time.time() * 1000)),
         )
         ok, tag, order_data = order_service.submit_order_by_id(user_id=1, raw_order_id="GPA.1111-2222-3333-44444")
         self.assertTrue(ok)
@@ -162,6 +164,7 @@ class TestProductionSafetyCheck(unittest.TestCase):
             product_id="coupon_item_2",
             list_price=Decimal("4.00"),
             total_price=Decimal("1.00"),  # diff 3.00 > 0.20 -> Coupon, rate 75 -> 300 BDT = 30000 paisa
+            purchase_time_millis=str(int(time.time() * 1000)),
         )
         ok2, _, ord2 = order_service.submit_order_by_id(user_id=1, raw_order_id="GPA.2222-3333-4444-55555")
         self.assertTrue(ok2)

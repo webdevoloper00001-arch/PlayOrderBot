@@ -5,3 +5,5 @@ __pycache__/
 data/
 *.db
 backups/
+node_modules/
+firestore-debug.log

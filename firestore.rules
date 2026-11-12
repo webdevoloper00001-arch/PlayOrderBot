@@ -1,0 +1,715 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file documents and enforces data structures
+// for the PlayOrderBot backend migration (Project: playorderbot-a371b):
+//
+// 1. Collection: users
+//    Document ID: telegram_id (string, e.g. "123456789")
+//    Fields:
+//      - id: int or string (optional/system id) - System numeric identifier
+//      - telegram_id: int or string (required, immutable) - Telegram numeric ID
+//      - username: string (optional, max 64 chars) - Telegram username handle
+//      - first_name: string (optional, max 128 chars) - Display or first name
+//      - language: string (required, 'bn' or 'en') - Preferred UI language
+//      - language_selected: int or bool (optional, 0 or 1) - Flag if user selected language
+//      - account_status: string (required, 'ACTIVE', 'SUSPENDED', 'TRUSTED') - Account state
+//      - default_payment_method: string (optional, max 32 chars) - 'bKash', 'Nagad', 'Binance', etc.
+//      - default_wallet_number: string (optional, max 64 chars) - Wallet or account number
+//      - binance_uid: string (optional, max 64 chars) - Binance User ID
+//      - binance_username: string (optional, max 64 chars) - Binance account handle
+//      - notifications_enabled: int or bool (optional, 0 or 1) - Notification preference
+//      - referred_by: string or int (optional) - Telegram ID of referring user
+//      - created_at: string or timestamp (required, immutable) - Creation timestamp
+//      - updated_at: string or timestamp (required) - Last modification timestamp
+//
+// 2. Collection: balances
+//    Document ID: user_id or telegram_id (string)
+//    Fields:
+//      - user_id: int or string (optional, max 64 chars) - User identifier
+//      - telegram_id: int or string (optional, max 64 chars) - User Telegram ID
+//      - available_paisa: int (required, >= 0) - Available spendable balance in paisa (minor unit)
+//      - reserved_paisa: int (required, >= 0) - Funds held in active withdrawal review
+//      - lifetime_credited_paisa: int (required, >= 0) - Cumulative approved credits
+//      - lifetime_paid_paisa: int (required, >= 0) - Cumulative successfully disbursed funds
+//      - available_gpc: int (optional, >= 0) - Spendable Google Play Coupon / Card count
+//      - available_coupon: int (optional, >= 0) - Spendable promotional coupon count
+//      - gpc_balance: int (optional, >= 0) - Legacy / alias GPC count
+//      - coupon_balance: int (optional, >= 0) - Legacy / alias promotional coupon count
+//      - refunded_gpc: int (optional, >= 0) - Refunded GPC count
+//      - refunded_coupon: int (optional, >= 0) - Refunded coupon count
+//      - updated_at: string or timestamp (required) - Last ledger recalculation timestamp
+//
+// 3. Collection: orders
+//    Document ID: order_code (string, e.g. "ORD-XXXXXX")
+//    Fields:
+//      - id: int or string (optional) - Database sequence or internal ID
+//      - order_code: string (required, immutable, 5-64 chars) - Unique human-readable code
+//      - user_id: int or string (required, immutable, 1-64 chars) - Telegram ID of claimant
+//      - telegram_id: int or string (optional, max 64 chars) - Indexing alias
+//      - application_package: string (optional, max 128 chars) - Android package name
+//      - developer_reference: string (optional, max 128 chars) - In-app purchase reference
+//      - order_id_normalized: string (optional, max 128 chars) - Normalized Google Play GPA ID
+//      - product_id: string (optional, max 128 chars) - Google Play product SKU
+//      - purchase_token_hash: string (optional, max 128 chars) - SHA256 hashed purchase token
+//      - product_description: string (optional, max 256 chars) - Product title
+//      - purchase_date: string (optional, max 64 chars) - Formatted purchase date string
+//      - evidence_file_id: string (optional, max 256 chars) - Proof screenshot file ID
+//      - declaration_accepted: bool or int (optional) - Compliance declaration
+//      - item_type: string (optional, 'GPC', 'COUPON', 'OTHER') - Inventory item category
+//      - quantity: int (optional, 1-1000) - Number of items ordered
+//      - list_price: number (optional, >= 0) - Catalog unit price
+//      - total_price: number (optional, >= 0) - Gross order value
+//      - rounded_amount: number (optional, >= 0) - Rounded payout baseline
+//      - category_rate: number (optional, >= 0) - Conversion rate applied
+//      - submission_status: string (required, 'PENDING_REVIEW', 'NEEDS_INFORMATION', 'APPROVED', 'REJECTED', 'DUPLICATE', 'CANCELLED', 'UNDER_INVESTIGATION', 'REFUNDED')
+//      - verification_status: string (required, 'NOT_CHECKED', 'MANUAL_REVIEW', 'GOOGLE_API_CONFIRMED', 'GOOGLE_API_FAILED', 'PURCHASE_PENDING', 'UNVERIFIABLE', 'ORDER_EXPIRED')
+//      - financial_status: string (required, 'NOT_ELIGIBLE', 'AWAITING_CREDIT', 'CREDITED', 'REVERSED', 'REFUNDED')
+//      - reward_amount_minor: int (optional, >= 0) - Payout value in paisa
+//      - reviewed_by: string or int (optional) - Telegram ID of reviewing administrator
+//      - reviewed_at: string or timestamp (optional) - Review timestamp
+//      - review_note: string (optional, max 500 chars) - Administrative notes
+//      - verification_data: string or map (optional) - Sanitized Google API response
+//      - verified_at: string or timestamp (optional) - Automated verification timestamp
+//      - expiration_date: string (optional, max 64 chars) - Order expiration deadline string
+//      - expire_at: timestamp or string (optional) - TTL timestamp for automated document purging
+//      - is_expired: bool (optional) - Expiration status flag
+//      - created_at: string or timestamp (required, immutable) - Order submission timestamp
+//      - updated_at: string or timestamp (required) - Last modification timestamp
+//
+// 4. Collection: ledger_transactions
+//    Document ID: entry_code (string, e.g. "TX-XXXXXX")
+//    Fields:
+//      - id: int or string (optional) - Database sequence or internal ID
+//      - entry_code: string (required, immutable, 5-64 chars) - Unique ledger entry ID
+//      - user_id: int or string (required, immutable, 1-64 chars) - Target user Telegram ID
+//      - telegram_id: int or string (optional, max 64 chars)
+//      - entry_type: string (required, 'ORDER_CREDIT', 'PAYOUT_RESERVATION', 'PAYOUT_COMPLETED', 'PAYOUT_RELEASE', 'ADMIN_ADJUSTMENT', 'REVERSAL', 'REFERRAL_REWARD')
+//      - amount_minor: int (required) - Paisa delta (+ for credit, - for reservation/debit, 0 for status completion)
+//      - currency: string (required, 'BDT', 'USD', 'USDT') - Currency code
+//      - related_order_id: string or int (optional) - Linked order identifier
+//      - related_payout_id: string or int (optional) - Linked payout identifier
+//      - idempotency_key: string (optional, max 128 chars) - Deduplication token
+//      - created_by: string (required, max 64 chars) - 'SYSTEM' or Admin Telegram ID
+//      - reason: string (optional, max 500 chars) - Audit explanation
+//      - created_at: string or timestamp (required, immutable) - Ledger entry timestamp
+//
+// 5. Collection: withdrawals
+//    Document ID: payout_code (string, e.g. "PAY-XXXXXX")
+//    Fields:
+//      - id: int or string (optional) - Database sequence or internal ID
+//      - payout_code: string (required, immutable, 5-64 chars) - Unique payout request code
+//      - user_id: int or string (required, immutable, 1-64 chars) - Beneficiary Telegram ID
+//      - telegram_id: int or string (optional, max 64 chars)
+//      - amount_minor: int (required, > 0) - Requested payout amount in paisa
+//      - currency: string (required, 'BDT', 'USD', 'USDT') - Currency code
+//      - payment_method: string (required, 'bKash', 'Nagad', 'Binance', 'Bank', 'CellFin')
+//      - recipient_wallet: string (required, 1-128 chars) - Destination account or phone
+//      - status: string (required, 'REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PAID', 'REJECTED', 'CANCELLED')
+//      - idempotency_key: string (optional, max 128 chars) - Payout reservation idempotency key
+//      - reviewed_by: string or int (optional) - Administrator Telegram ID
+//      - reviewed_at: string or timestamp (optional) - Processing timestamp
+//      - payment_reference: string (optional, max 128 chars) - External TrxID
+//      - review_note: string (optional, max 500 chars) - Processing notes
+//      - created_at: string or timestamp (required, immutable) - Submission timestamp
+//      - updated_at: string or timestamp (required) - Last modification timestamp
+//
+// 6. Collection: payment_methods
+//    Document ID: telegram_id (string, e.g. "123456789")
+//    Fields:
+//      - telegram_id: int or string (optional, max 64 chars) - User Telegram ID
+//      - binance_uid: string (optional, max 64 chars) - Binance UID
+//      - binance_username: string (optional, max 64 chars) - Binance username
+//      - bkash: string (optional, max 32 chars) - bKash mobile number
+//      - nagad: string (optional, max 32 chars) - Nagad mobile number
+//      - cellfin: string (optional, max 32 chars) - CellFin account
+//      - bank: string (optional, max 128 chars) - Consolidated bank destination identifier
+//      - bank_name: string (optional, max 128 chars) - Bank institution
+//      - bank_account: string (optional, max 64 chars) - Bank account number
+//      - default_method: string (optional, max 32 chars) - Default payout route
+//      - updated_at: string or timestamp (required) - Last modification timestamp
+//
+// 7. Collection: settings
+//    Document ID: setting_key (string, e.g. "maintenance_mode", "min_payout_bdt_paisa")
+//    Fields:
+//      - key: string (required, immutable, 1-64 chars) - Config key
+//      - value: string (required, max 512 chars) - Serialized config value
+//      - updated_by: string (optional, max 64 chars) - Modifier identity
+//      - updated_at: string or timestamp (required) - Modification timestamp
+//
+// 8. Collection: support_records
+//    Document ID: ticket_code or record_code (string, e.g. "TKT-XXXXXX")
+//    Fields:
+//      - ticket_code: string (optional, max 64 chars) - Unique ticket code
+//      - record_code: string (optional, max 64 chars) - Legacy record code alias
+//      - record_type: string (optional, 'TICKET', 'DISPUTE') - Record classification
+//      - user_id: int or string (required, immutable, 1-64 chars) - Author Telegram ID
+//      - telegram_id: int or string (optional, max 64 chars)
+//      - subject: string (optional, max 256 chars) - Issue headline
+//      - message: string (required, 1-2000 chars) - User description or grievance
+//      - status: string (required, 'OPEN', 'RESOLVED', 'CLOSED', 'UPHELD', 'REVERSED')
+//      - admin_reply: string (optional, max 2000 chars) - Official resolution response
+//      - replied_by: string or int (optional) - Administrator Telegram ID
+//      - replied_at: string or timestamp (optional) - Reply timestamp
+//      - order_code: string (optional, max 64 chars) - Associated order code
+//      - created_at: string or timestamp (required, immutable) - Record timestamp
+//      - updated_at: string or timestamp (optional) - Last update timestamp
+//
+// 9. Collection: disputes
+//    Document ID: dispute_code (string, e.g. "DSP-XXXXXX")
+//    Fields:
+//      - id: int or string (optional) - Sequence or internal identifier
+//      - dispute_code: string (required, immutable, 5-64 chars) - Unique dispute code
+//      - order_id: int or string (optional, max 64 chars) - Disputed order database ID
+//      - order_code: string (optional, max 64 chars) - Disputed order code
+//      - user_id: int or string (required, immutable, 1-64 chars) - Author Telegram ID
+//      - telegram_id: int or string (optional, max 64 chars)
+//      - reason: string (required, 1-2000 chars) - Reason for disputing order rejection
+//      - status: string (required, 'OPEN', 'UPHELD', 'REVERSED') - Dispute review status
+//      - admin_notes: string (optional, max 2000 chars) - Administrator decision notes
+//      - resolved_by: string or int (optional) - Administrator Telegram ID
+//      - resolved_at: string or timestamp (optional) - Decision timestamp
+//      - created_at: string or timestamp (required, immutable) - Dispute creation timestamp
+//      - updated_at: string or timestamp (optional) - Last update timestamp
+//
+// 10. Collection: audit_logs
+//     Document ID: log_id (string, e.g. "AUD-XXXXXX")
+//     Fields:
+//       - id: string (optional, max 64 chars) - Log ID
+//       - log_id: string (optional, max 64 chars) - Unique log ID alias
+//       - actor_telegram_id: string or int (required) - Actor executing the action
+//       - action: string (required, 1-64 chars) - Operational action verb
+//       - entity_type: string (required, 1-64 chars) - Affected entity type
+//       - entity_id: string (optional, max 64 chars) - Affected entity code or ID
+//       - details: string or map (optional) - Structured JSON or text details
+//       - created_at: string or timestamp (required, immutable) - Log creation timestamp
+//
+// 11. Collection: bot_state (Backend Internal)
+//     Document ID: doc_id (string)
+//     Fields:
+//       - entries_json: string - Serialized conversation/user state
+//       - updated_at: string or timestamp
+//
+// 12. Collection: webhook_updates (Backend Internal)
+//     Document ID: update_id (string, e.g. "123456789")
+//     Fields:
+//       - update_id: int
+//       - status: string ('PROCESSING', 'COMPLETED', 'FAILED', 'RETRYABLE')
+//       - claim_token: string
+//       - claimed_at: string
+//       - lease_expires_epoch: number
+//       - processed_at: string
+//       - attempt: int
+//       - completed_at: string
+//       - failed_at: string
+//       - last_error: string
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    // Check if the request comes from an authenticated Firebase session
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Role-Based Access Control: verify if caller possesses trusted admin claims or verified bootstrap email.
+    // NOTE: Custom claims ('admin: true' or 'role: admin') set via the Firebase Admin SDK are the primary
+    // and cryptographically verified source of authority. The bootstrap email check requires strict email
+    // verification ('email_verified: true') and may be phased out in pure production environments once
+    // custom claims are minted on all admin UIDs.
+    function isAdmin() {
+      return isAuthenticated() && (
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        ('role' in request.auth.token && request.auth.token.role == 'admin') ||
+        ('email' in request.auth.token && 'email_verified' in request.auth.token &&
+         request.auth.token.email == 'admin@playorderbot.internal' &&
+         request.auth.token.email_verified == true)
+      );
+    }
+
+    // Check if authenticated user is the direct resource owner by matching document ID
+    function isOwner(userId) {
+      return isAuthenticated() && (
+        request.auth.uid == userId ||
+        request.auth.uid == string(userId)
+      );
+    }
+
+    // Check if authenticated user is the document owner via internal document data fields
+    function isDocOwner() {
+      return isAuthenticated() && (
+        (('telegram_id' in resource.data) && (resource.data.telegram_id == request.auth.uid || string(resource.data.telegram_id) == request.auth.uid)) ||
+        (('user_id' in resource.data) && (resource.data.user_id == request.auth.uid || string(resource.data.user_id) == request.auth.uid))
+      );
+    }
+
+    // Validate that required fields exist in data
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that document contains only allowed fields (Strict Schema Enforcement)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields remain unchanged during update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string length within bounds to prevent Resource Exhaustion / DoS
+    function validStringLength(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate optional string field
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen);
+    }
+
+    // Validate optional non-negative integer
+    function isValidOptionalNonNegativeInt(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is int && data[field] >= 0);
+    }
+
+    // Validate optional number (int or float) with minimum bound
+    function isValidOptionalNumber(data, field, minVal) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= minVal);
+    }
+
+    // Validate optional boolean or binary integer (0 or 1)
+    function isValidOptionalBoolOrInt(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is bool) || (data[field] is int && (data[field] == 0 || data[field] == 1));
+    }
+
+    // Validate that a field is either a native Firestore timestamp or a valid date/timestamp string
+    function isValidTimestampOrString(val) {
+      return (val is timestamp) || (val is string && val.size() >= 10 && val.size() <= 64);
+    }
+
+    // Validate optional timestamp or date string
+    function isValidOptionalTimestampOrString(data, field) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is timestamp) ||
+        (data[field] is string && data[field].size() >= 10 && data[field].size() <= 64);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'telegram_id', 'username', 'first_name', 'language', 'language_selected',
+          'account_status', 'default_payment_method', 'default_wallet_number',
+          'binance_uid', 'binance_username', 'notifications_enabled', 'referred_by',
+          'created_at', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, ['telegram_id', 'language', 'account_status', 'created_at', 'updated_at']) &&
+        (!('id' in data) || data.id == null || (data.id is int) || (data.id is string && data.id.size() <= 64)) &&
+        ((data.telegram_id is string && validStringLength(data.telegram_id, 1, 64)) || (data.telegram_id is int && data.telegram_id > 0)) &&
+        isValidOptionalString(data, 'username', 1, 64) &&
+        isValidOptionalString(data, 'first_name', 1, 128) &&
+        (data.language in ['bn', 'en']) &&
+        isValidOptionalBoolOrInt(data, 'language_selected') &&
+        (data.account_status in ['ACTIVE', 'SUSPENDED', 'TRUSTED']) &&
+        isValidOptionalString(data, 'default_payment_method', 1, 32) &&
+        isValidOptionalString(data, 'default_wallet_number', 1, 64) &&
+        isValidOptionalString(data, 'binance_uid', 1, 64) &&
+        isValidOptionalString(data, 'binance_username', 1, 64) &&
+        isValidOptionalBoolOrInt(data, 'notifications_enabled') &&
+        (!('referred_by' in data) || data.referred_by == null || (data.referred_by is string && data.referred_by.size() <= 64) || (data.referred_by is int)) &&
+        isValidTimestampOrString(data.created_at) &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidBalance(data) {
+      return hasOnlyAllowedFields(data, [
+          'user_id', 'telegram_id', 'available_paisa', 'reserved_paisa',
+          'lifetime_credited_paisa', 'lifetime_paid_paisa', 'available_gpc',
+          'available_coupon', 'gpc_balance', 'coupon_balance',
+          'refunded_gpc', 'refunded_coupon', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, [
+          'available_paisa', 'reserved_paisa', 'lifetime_credited_paisa',
+          'lifetime_paid_paisa', 'updated_at'
+        ]) &&
+        (!('user_id' in data) || (data.user_id is string && data.user_id.size() <= 64) || (data.user_id is int)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        data.available_paisa is int && data.available_paisa >= 0 &&
+        data.reserved_paisa is int && data.reserved_paisa >= 0 &&
+        data.lifetime_credited_paisa is int && data.lifetime_credited_paisa >= 0 &&
+        data.lifetime_paid_paisa is int && data.lifetime_paid_paisa >= 0 &&
+        isValidOptionalNonNegativeInt(data, 'available_gpc') &&
+        isValidOptionalNonNegativeInt(data, 'available_coupon') &&
+        isValidOptionalNonNegativeInt(data, 'gpc_balance') &&
+        isValidOptionalNonNegativeInt(data, 'coupon_balance') &&
+        isValidOptionalNonNegativeInt(data, 'refunded_gpc') &&
+        isValidOptionalNonNegativeInt(data, 'refunded_coupon') &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidOrder(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'order_code', 'user_id', 'telegram_id', 'application_package',
+          'developer_reference', 'order_id_normalized', 'product_id',
+          'purchase_token_hash', 'product_description', 'purchase_date',
+          'evidence_file_id', 'declaration_accepted', 'item_type', 'quantity',
+          'list_price', 'total_price', 'rounded_amount', 'category_rate',
+          'submission_status', 'verification_status', 'financial_status',
+          'reward_amount_minor', 'reviewed_by', 'reviewed_at', 'review_note',
+          'verification_data', 'verified_at', 'expiration_date', 'expire_at',
+          'is_expired', 'created_at', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, [
+          'order_code', 'user_id', 'submission_status', 'verification_status',
+          'financial_status', 'created_at', 'updated_at'
+        ]) &&
+        (!('id' in data) || data.id == null || (data.id is int) || (data.id is string && data.id.size() <= 64)) &&
+        validStringLength(data.order_code, 5, 64) &&
+        ((data.user_id is string && validStringLength(data.user_id, 1, 64)) || (data.user_id is int && data.user_id > 0)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        isValidOptionalString(data, 'application_package', 1, 128) &&
+        isValidOptionalString(data, 'developer_reference', 1, 128) &&
+        isValidOptionalString(data, 'order_id_normalized', 1, 128) &&
+        isValidOptionalString(data, 'product_id', 1, 128) &&
+        isValidOptionalString(data, 'purchase_token_hash', 1, 128) &&
+        isValidOptionalString(data, 'product_description', 1, 256) &&
+        isValidOptionalString(data, 'purchase_date', 1, 64) &&
+        isValidOptionalString(data, 'evidence_file_id', 1, 256) &&
+        isValidOptionalBoolOrInt(data, 'declaration_accepted') &&
+        (!('item_type' in data) || data.item_type == null || (data.item_type in ['GPC', 'COUPON', 'OTHER'])) &&
+        (!('quantity' in data) || data.quantity == null || (data.quantity is int && data.quantity >= 1 && data.quantity <= 1000)) &&
+        isValidOptionalNumber(data, 'list_price', 0) &&
+        isValidOptionalNumber(data, 'total_price', 0) &&
+        isValidOptionalNumber(data, 'rounded_amount', 0) &&
+        isValidOptionalNumber(data, 'category_rate', 0) &&
+        (data.submission_status in ['PENDING_REVIEW', 'NEEDS_INFORMATION', 'APPROVED', 'REJECTED', 'DUPLICATE', 'CANCELLED', 'UNDER_INVESTIGATION', 'REFUNDED']) &&
+        (data.verification_status in ['NOT_CHECKED', 'MANUAL_REVIEW', 'GOOGLE_API_CONFIRMED', 'GOOGLE_API_FAILED', 'PURCHASE_PENDING', 'UNVERIFIABLE', 'ORDER_EXPIRED']) &&
+        (data.financial_status in ['NOT_ELIGIBLE', 'AWAITING_CREDIT', 'CREDITED', 'REVERSED', 'REFUNDED']) &&
+        isValidOptionalNonNegativeInt(data, 'reward_amount_minor') &&
+        (!('reviewed_by' in data) || data.reviewed_by == null || (data.reviewed_by is string && data.reviewed_by.size() <= 64) || (data.reviewed_by is int)) &&
+        isValidOptionalTimestampOrString(data, 'reviewed_at') &&
+        isValidOptionalString(data, 'review_note', 0, 500) &&
+        (!('verification_data' in data) || data.verification_data == null || (data.verification_data is string && data.verification_data.size() <= 4096) || data.verification_data is map) &&
+        isValidOptionalTimestampOrString(data, 'verified_at') &&
+        isValidOptionalString(data, 'expiration_date', 1, 64) &&
+        isValidOptionalTimestampOrString(data, 'expire_at') &&
+        (!('is_expired' in data) || data.is_expired == null || data.is_expired is bool) &&
+        isValidTimestampOrString(data.created_at) &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidLedgerTransaction(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'entry_code', 'user_id', 'telegram_id', 'entry_type', 'amount_minor',
+          'currency', 'related_order_id', 'related_payout_id', 'idempotency_key',
+          'created_by', 'reason', 'created_at'
+        ]) &&
+        hasRequiredFields(data, [
+          'entry_code', 'user_id', 'entry_type', 'amount_minor', 'currency',
+          'created_by', 'created_at'
+        ]) &&
+        (!('id' in data) || data.id == null || (data.id is int) || (data.id is string && data.id.size() <= 64)) &&
+        validStringLength(data.entry_code, 5, 64) &&
+        ((data.user_id is string && validStringLength(data.user_id, 1, 64)) || (data.user_id is int && data.user_id > 0)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        (data.entry_type in ['ORDER_CREDIT', 'PAYOUT_RESERVATION', 'PAYOUT_COMPLETED', 'PAYOUT_RELEASE', 'ADMIN_ADJUSTMENT', 'REVERSAL', 'REFERRAL_REWARD']) &&
+        data.amount_minor is int &&
+        (data.currency in ['BDT', 'USD', 'USDT']) &&
+        (!('related_order_id' in data) || data.related_order_id == null || (data.related_order_id is string && data.related_order_id.size() <= 64) || (data.related_order_id is int)) &&
+        (!('related_payout_id' in data) || data.related_payout_id == null || (data.related_payout_id is string && data.related_payout_id.size() <= 64) || (data.related_payout_id is int)) &&
+        isValidOptionalString(data, 'idempotency_key', 1, 128) &&
+        validStringLength(data.created_by, 1, 64) &&
+        isValidOptionalString(data, 'reason', 0, 500) &&
+        isValidTimestampOrString(data.created_at);
+    }
+
+    function isValidWithdrawal(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'payout_code', 'user_id', 'telegram_id', 'amount_minor', 'currency',
+          'payment_method', 'recipient_wallet', 'status', 'idempotency_key',
+          'reviewed_by', 'reviewed_at', 'payment_reference', 'review_note',
+          'created_at', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, [
+          'payout_code', 'user_id', 'amount_minor', 'currency',
+          'payment_method', 'recipient_wallet', 'status', 'created_at', 'updated_at'
+        ]) &&
+        (!('id' in data) || data.id == null || (data.id is int) || (data.id is string && data.id.size() <= 64)) &&
+        validStringLength(data.payout_code, 5, 64) &&
+        ((data.user_id is string && validStringLength(data.user_id, 1, 64)) || (data.user_id is int && data.user_id > 0)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        data.amount_minor is int && data.amount_minor > 0 &&
+        (data.currency in ['BDT', 'USD', 'USDT']) &&
+        (data.payment_method in ['bKash', 'Nagad', 'Binance', 'Bank', 'CellFin']) &&
+        validStringLength(data.recipient_wallet, 1, 128) &&
+        (data.status in ['REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PAID', 'REJECTED', 'CANCELLED']) &&
+        isValidOptionalString(data, 'idempotency_key', 1, 128) &&
+        (!('reviewed_by' in data) || data.reviewed_by == null || (data.reviewed_by is string && data.reviewed_by.size() <= 64) || (data.reviewed_by is int)) &&
+        isValidOptionalTimestampOrString(data, 'reviewed_at') &&
+        isValidOptionalString(data, 'payment_reference', 1, 128) &&
+        isValidOptionalString(data, 'review_note', 0, 500) &&
+        isValidTimestampOrString(data.created_at) &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidPaymentMethod(data) {
+      return hasOnlyAllowedFields(data, [
+          'telegram_id', 'binance_uid', 'binance_username', 'bkash', 'nagad',
+          'cellfin', 'bank', 'bank_name', 'bank_account', 'default_method', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, ['updated_at']) &&
+        (!('telegram_id' in data) || data.telegram_id == null || (data.telegram_id is string && validStringLength(data.telegram_id, 1, 64)) || (data.telegram_id is int && data.telegram_id > 0)) &&
+        isValidOptionalString(data, 'binance_uid', 1, 64) &&
+        isValidOptionalString(data, 'binance_username', 1, 64) &&
+        isValidOptionalString(data, 'bkash', 1, 32) &&
+        isValidOptionalString(data, 'nagad', 1, 32) &&
+        isValidOptionalString(data, 'cellfin', 1, 32) &&
+        isValidOptionalString(data, 'bank', 1, 128) &&
+        isValidOptionalString(data, 'bank_name', 1, 128) &&
+        isValidOptionalString(data, 'bank_account', 1, 64) &&
+        isValidOptionalString(data, 'default_method', 1, 32) &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidSetting(data) {
+      return hasOnlyAllowedFields(data, ['key', 'value', 'updated_by', 'updated_at']) &&
+        hasRequiredFields(data, ['key', 'value', 'updated_at']) &&
+        validStringLength(data.key, 1, 64) &&
+        validStringLength(data.value, 0, 512) &&
+        isValidOptionalString(data, 'updated_by', 1, 64) &&
+        isValidTimestampOrString(data.updated_at);
+    }
+
+    function isValidSupportRecord(data) {
+      return hasOnlyAllowedFields(data, [
+          'ticket_code', 'record_code', 'record_type', 'user_id', 'telegram_id', 'subject',
+          'message', 'status', 'admin_reply', 'replied_by', 'replied_at',
+          'order_code', 'created_at', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, ['user_id', 'message', 'status', 'created_at']) &&
+        isValidOptionalString(data, 'ticket_code', 5, 64) &&
+        isValidOptionalString(data, 'record_code', 5, 64) &&
+        (!('record_type' in data) || data.record_type == null || (data.record_type in ['TICKET', 'DISPUTE'])) &&
+        ((data.user_id is string && validStringLength(data.user_id, 1, 64)) || (data.user_id is int && data.user_id > 0)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        isValidOptionalString(data, 'subject', 1, 256) &&
+        validStringLength(data.message, 1, 2000) &&
+        (data.status in ['OPEN', 'RESOLVED', 'CLOSED', 'UPHELD', 'REVERSED']) &&
+        isValidOptionalString(data, 'admin_reply', 0, 2000) &&
+        (!('replied_by' in data) || data.replied_by == null || (data.replied_by is string && data.replied_by.size() <= 64) || (data.replied_by is int)) &&
+        isValidOptionalTimestampOrString(data, 'replied_at') &&
+        isValidOptionalString(data, 'order_code', 1, 64) &&
+        isValidTimestampOrString(data.created_at) &&
+        isValidOptionalTimestampOrString(data, 'updated_at');
+    }
+
+    function isValidDispute(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'dispute_code', 'order_id', 'order_code', 'user_id', 'telegram_id',
+          'reason', 'status', 'admin_notes', 'resolved_by', 'resolved_at',
+          'created_at', 'updated_at'
+        ]) &&
+        hasRequiredFields(data, ['dispute_code', 'user_id', 'reason', 'status', 'created_at']) &&
+        (!('id' in data) || data.id == null || (data.id is int) || (data.id is string && data.id.size() <= 64)) &&
+        validStringLength(data.dispute_code, 5, 64) &&
+        (!('order_id' in data) || data.order_id == null || (data.order_id is int) || (data.order_id is string && data.order_id.size() <= 64)) &&
+        isValidOptionalString(data, 'order_code', 1, 64) &&
+        ((data.user_id is string && validStringLength(data.user_id, 1, 64)) || (data.user_id is int && data.user_id > 0)) &&
+        (!('telegram_id' in data) || (data.telegram_id is string && data.telegram_id.size() <= 64) || (data.telegram_id is int)) &&
+        validStringLength(data.reason, 1, 2000) &&
+        (data.status in ['OPEN', 'UPHELD', 'REVERSED']) &&
+        isValidOptionalString(data, 'admin_notes', 0, 2000) &&
+        (!('resolved_by' in data) || data.resolved_by == null || (data.resolved_by is string && data.resolved_by.size() <= 64) || (data.resolved_by is int)) &&
+        isValidOptionalTimestampOrString(data, 'resolved_at') &&
+        isValidTimestampOrString(data.created_at) &&
+        isValidOptionalTimestampOrString(data, 'updated_at');
+    }
+
+    function isValidAuditLog(data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'log_id', 'actor_telegram_id', 'action', 'entity_type', 'entity_id',
+          'details', 'created_at'
+        ]) &&
+        hasRequiredFields(data, ['actor_telegram_id', 'action', 'entity_type', 'created_at']) &&
+        isValidOptionalString(data, 'id', 1, 64) &&
+        isValidOptionalString(data, 'log_id', 1, 64) &&
+        ((data.actor_telegram_id is string && validStringLength(data.actor_telegram_id, 1, 64)) || (data.actor_telegram_id is int)) &&
+        validStringLength(data.action, 1, 64) &&
+        validStringLength(data.entity_type, 1, 64) &&
+        isValidOptionalString(data, 'entity_id', 1, 64) &&
+        (!('details' in data) || data.details == null || (data.details is string && data.details.size() <= 4096) || data.details is map) &&
+        isValidTimestampOrString(data.created_at);
+    }
+
+    // ===============================================================
+    // Collection Security Rules
+    // ===============================================================
+
+    // ---------------------------------------------------------------
+    // 1. Users Collection
+    // ---------------------------------------------------------------
+    // Document ID: telegram_id as string (e.g. "123456789")
+    // PII Protection: Contains private telegram identities, wallet numbers,
+    // and account statuses. Read access is strictly restricted to the owning
+    // user (request.auth.uid == telegramId) or verified administrators.
+    // Writes: Fully handled by trusted backend via Firebase Admin SDK.
+    // Client SDK writes are rejected to prevent self-role escalation.
+    match /users/{telegramId} {
+      allow read: if isOwner(telegramId) || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 2. Balances Collection
+    // ---------------------------------------------------------------
+    // Document ID: user_id or telegram_id as string
+    // Financial State: Holds user balances (available, reserved, credited).
+    // Read access is limited strictly to the owning user or administrators.
+    // Writes: Client mutations are strictly denied. All financial balance
+    // updates are computed transactionally by backend Cloud Functions.
+    match /balances/{userId} {
+      allow read: if isOwner(userId) || isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 3. Orders Collection
+    // ---------------------------------------------------------------
+    // Document ID: order_code (e.g. ORD-XXXXXX)
+    // Orders undergo Google Play Developer API verification, purchase token
+    // hashing, expiration tracking, and financial status tracking on the backend.
+    // Read: Users can query and view only their own submitted orders.
+    // Writes: Client writes are strictly denied to prevent token injection,
+    // status manipulation, or unauthorized approval.
+    match /orders/{orderCode} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 4. Ledger Transactions Collection
+    // ---------------------------------------------------------------
+    // Document ID: entry_code (e.g. TX-XXXXXX)
+    // Append-Only Financial Ledger: Contains immutable debit/credit entries.
+    // Read: Users can read only transactions affecting their own account.
+    // Writes: Direct client writes are unconditionally denied. Entries are
+    // created solely by transactional backend ledger services.
+    match /ledger_transactions/{entryCode} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 5. Withdrawals Collection
+    // ---------------------------------------------------------------
+    // Document ID: payout_code (e.g. PAY-XXXXXX)
+    // Withdrawal requests (bKash, Nagad, Binance, Bank, CellFin).
+    // Read: Users can view their own payout requests and statuses.
+    // Writes: Client writes are denied. Payout requests require transactional
+    // balance reservations executed strictly by backend Cloud Functions.
+    match /withdrawals/{payoutCode} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 6. Payment Methods Collection
+    // ---------------------------------------------------------------
+    // Document ID: telegram_id as string
+    // Private payout destinations (mobile banking numbers, Binance accounts, bank).
+    // Read: Protected against cross-user snooping; accessible only by owner or admin.
+    // Writes: Handled via authenticated bot/backend commands.
+    match /payment_methods/{telegramId} {
+      allow read: if isOwner(telegramId) || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 7. Settings Collection
+    // ---------------------------------------------------------------
+    // Document ID: setting_key (e.g. "min_payout_bdt_paisa", "maintenance_mode")
+    // Global operational configuration.
+    // Read: Authenticated clients can read operational parameters for UI display.
+    // Unauthenticated access is denied.
+    // Writes: Client writes are strictly denied; modified only by system admins via backend.
+    match /settings/{settingKey} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 8. Support Records Collection
+    // ---------------------------------------------------------------
+    // Document ID: ticket_code or record_code (e.g. "TKT-XXXXXX")
+    // Support tickets and customer service inquiries.
+    // Read: Users can view their own tickets. Administrators can view all.
+    // Writes: Mediated through backend Cloud Functions.
+    match /support_records/{recordCode} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 9. Disputes Collection
+    // ---------------------------------------------------------------
+    // Document ID: dispute_code (e.g. "DSP-XXXXXX")
+    // Order rejection disputes submitted by users.
+    // Read: Users can view their own disputes. Administrators can view all.
+    // Writes: Client writes are strictly denied; handled via backend services.
+    match /disputes/{disputeCode} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 10. Audit Logs Collection
+    // ---------------------------------------------------------------
+    // Document ID: log_id (e.g. "AUD-XXXXXX")
+    // Security & Compliance: Auditable records of all system actions.
+    // Read: Strictly restricted to verified administrators. Regular users have zero access.
+    // Writes: Append-only by backend service accounts. Direct client writes forbidden.
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 11. Bot State Collection (Backend Internal)
+    // ---------------------------------------------------------------
+    // Telegram conversation and bot state persistence.
+    // Client access is completely denied; accessed solely by backend servers.
+    match /bot_state/{docId} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // 12. Webhook Updates Collection (Backend Internal)
+    // ---------------------------------------------------------------
+    // Idempotent webhook deduplication and lease locking.
+    // Client access is completely denied; managed exclusively by backend webhooks.
+    match /webhook_updates/{updateId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Root Default Deny
+    // ===============================================================
+    // Deny all reads and writes to any unspecified documents or subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
