@@ -19,7 +19,7 @@ def get_reference_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     Row 2: [ 💰 Withdraw Balance ] [ 📄 My All Orders ]
     Row 3: [ 🔎 Search Order ID ] [ 👤 My Profile ]
     Row 4: [ 💳 Payment Method ] [ 💸 Payment History ]
-    Row 5: [ ✏️ Change Name ] [ ℹ️ Help ]
+    Row 5: [ 📞 Contact Admin ] [ ℹ️ Help ]
     """
     keyboard = [
         # Row 1: Full-width Submit Order ID
@@ -41,9 +41,9 @@ def get_reference_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
             KeyboardButton(get_message("btn_ref_payment_method", lang)),
             KeyboardButton(get_message("btn_ref_payment_history", lang)),
         ],
-        # Row 5: Change Name | Help
+        # Row 5: Contact Admin | Help
         [
-            KeyboardButton(get_message("btn_ref_change_name", lang)),
+            KeyboardButton(get_message("btn_ref_contact_admin", lang)),
             KeyboardButton(get_message("btn_ref_help", lang)),
         ],
     ]
@@ -84,10 +84,7 @@ def get_payment_method_keyboard(
             InlineKeyboardButton("✏️ Edit Nagad" if has_nagad else "➕ Add Nagad", callback_data="pay_method:nagad"),
         ],
         [
-            InlineKeyboardButton("✏️ Edit CellFin" if has_cellfin else "➕ Add CellFin (IBBL)", callback_data="pay_method:cellfin"),
             InlineKeyboardButton("✏️ Edit Bank" if has_bank else "➕ Add Bank", callback_data="pay_method:bank"),
-        ],
-        [
             InlineKeyboardButton("✏️ Edit Binance", callback_data="pay_method:binance"),
         ],
     ]
@@ -306,6 +303,26 @@ def get_bank_cancel_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     buttons = [
         [
             InlineKeyboardButton("❌ Cancel", callback_data="bank:cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_channel_join_keyboard(
+    channel_url: str = "https://t.me/about_udayvaiok",
+    lang: str = "en",
+) -> InlineKeyboardMarkup:
+    """
+    Builds the 2-button inline keyboard for mandatory official channel join:
+    1. 📢 Join Official Channel (URL button)
+    2. ✅ I've Joined (Callback button: verify_channel_join)
+    """
+    buttons = [
+        [
+            InlineKeyboardButton(get_message("btn_join_channel", lang), url=channel_url),
+        ],
+        [
+            InlineKeyboardButton(get_message("btn_joined_verify", lang), callback_data="verify_channel_join"),
         ],
     ]
     return InlineKeyboardMarkup(buttons)

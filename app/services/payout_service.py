@@ -101,6 +101,8 @@ class PayoutService:
                         else payout_code
                     )
                     p = self.firestore_repo.get_payout_by_code(target_code)
+                    if p and isinstance(p, dict) and "id" not in p:
+                        p["id"] = p.get("payout_code", target_code)
                     return True, "SUCCESS", p
                 elif reason == "INSUFFICIENT_FUNDS":
                     b = self.firestore_repo.get_user_balance(user_id)
@@ -229,6 +231,8 @@ class PayoutService:
             try:
                 active = self.firestore_repo.get_user_active_payout(user_id)
                 if active:
+                    if isinstance(active, dict) and "id" not in active:
+                        active["id"] = active.get("payout_code")
                     return active
             except Exception:
                 pass
@@ -265,11 +269,12 @@ class PayoutService:
             try:
                 with self.db.get_connection() as conn:
                     cursor = conn.execute(
-                        "SELECT created_at FROM payout_requests WHERE id = ?;",
-                        (payout_id,),
+                        "SELECT id, created_at FROM payout_requests WHERE id = ? OR payout_code = ?;",
+                        (payout_id, str(payout_id)),
                     )
                     target = cursor.fetchone()
                     if target:
+                        target_id = target["id"]
                         target_time = target["created_at"]
                         cursor = conn.execute(
                             """
@@ -277,7 +282,7 @@ class PayoutService:
                             WHERE status IN ('REQUESTED', 'UNDER_REVIEW')
                               AND (created_at < ? OR (created_at = ? AND id <= ?));
                             """,
-                            (target_time, target_time, payout_id),
+                            (target_time, target_time, target_id),
                         )
                         row = cursor.fetchone()
                         return int(row["pos"]) if row else 1
@@ -287,17 +292,18 @@ class PayoutService:
         # In-Memory position calculation
         target = None
         for p in self._runtime_payouts:
-            if p["id"] == payout_id:
+            if p.get("id") == payout_id or str(p.get("payout_code")) == str(payout_id):
                 target = p
                 break
         if not target:
             return 1
 
         t_time = target["created_at"]
+        t_id = target.get("id", 0)
         pos = 0
         for p in self._runtime_payouts:
             if p["status"] in ('REQUESTED', 'UNDER_REVIEW'):
-                if p["created_at"] < t_time or (p["created_at"] == t_time and p["id"] <= payout_id):
+                if p["created_at"] < t_time or (p["created_at"] == t_time and p.get("id", 0) <= t_id):
                     pos += 1
         return max(1, pos)
 

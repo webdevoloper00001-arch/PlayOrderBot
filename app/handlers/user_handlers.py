@@ -708,6 +708,10 @@ async def order_id_received(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     lang = get_user_lang(update, context)
     if await _reject_if_suspended(update, context, lang):
         return ConversationHandler.END
+    if update.effective_message and update.effective_message.text:
+        msg_text = update.effective_message.text.strip()
+        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
+            return await cancel_conversation(update, context)
     os_: OrderService = context.bot_data["order_service"]
     raw_id = update.effective_message.text.strip()
     norm_id = os_.normalize_order_id(raw_id)
@@ -809,7 +813,7 @@ async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.user_data["awaiting_dispute_reason"] = False
     if update.effective_message and update.effective_message.text:
         msg_text = update.effective_message.text.strip()
-        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
+        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
             # User tapped a reference menu button while inside a conversation.
             # End conversation and immediately dispatch to reference text message router!
             await ref_handle_menu_text_message(update, context)
@@ -853,7 +857,8 @@ async def start_withdrawal(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return ConversationHandler.END
 
     profile = us.get_or_create_user(user.id, user.username, user.first_name)
-    bal = ls.get_user_balance(profile["id"])
+    uid = profile.get("id") or profile.get("telegram_id") or user.id
+    bal = ls.get_user_balance(uid)
     min_payout_bdt = ss.get_int("min_payout_bdt_paisa", 30000) / 100.0
 
     if bal["available_paisa"] < ss.get_int("min_payout_bdt_paisa", 30000):
@@ -903,6 +908,10 @@ async def withdraw_method_selected(update: Update, context: ContextTypes.DEFAULT
 
 async def withdraw_wallet_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     lang = get_user_lang(update, context)
+    if update.effective_message and update.effective_message.text:
+        msg_text = update.effective_message.text.strip()
+        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
+            return await cancel_conversation(update, context)
     ps: PayoutService = context.bot_data["payout_service"]
     wallet = update.effective_message.text.strip()
 
@@ -921,6 +930,10 @@ async def withdraw_wallet_received(update: Update, context: ContextTypes.DEFAULT
 
 async def withdraw_amount_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     lang = get_user_lang(update, context)
+    if update.effective_message and update.effective_message.text:
+        msg_text = update.effective_message.text.strip()
+        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
+            return await cancel_conversation(update, context)
     user = update.effective_user
     us: UserService = context.bot_data["user_service"]
     ls: LedgerService = context.bot_data["ledger_service"]
@@ -936,6 +949,7 @@ async def withdraw_amount_received(update: Update, context: ContextTypes.DEFAULT
         return WITHDRAW_AMOUNT
 
     profile = us.get_or_create_user(user.id)
+    uid = profile.get("id") or profile.get("telegram_id") or user.id
     if UserService.is_account_suspended(profile):
         await update.effective_message.reply_text(
             _get_suspended_notice(lang),
@@ -944,7 +958,7 @@ async def withdraw_amount_received(update: Update, context: ContextTypes.DEFAULT
         )
         return ConversationHandler.END
 
-    bal = ls.get_user_balance(profile["id"])
+    bal = ls.get_user_balance(uid)
     min_paisa = ss.get_int("min_payout_bdt_paisa", 30000)
 
     if amount_paisa < min_paisa or amount_paisa > bal["available_paisa"]:
@@ -985,6 +999,7 @@ async def withdraw_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     profile = us.get_or_create_user(user.id)
+    uid = profile.get("id") or profile.get("telegram_id") or user.id
     method = context.user_data.get("withdraw_method", "bKash")
     wallet = context.user_data.get("withdraw_wallet", "")
     amt_paisa = context.user_data.get("withdraw_amount_paisa", 0)
@@ -998,7 +1013,7 @@ async def withdraw_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE)
         idem_key = f"cbq_{query.id}"
 
     success, msg, payout_row = ps.request_payout(
-        user_id=profile["id"],
+        user_id=uid,
         amount_paisa=amt_paisa,
         payment_method=method,
         recipient_wallet=wallet,
@@ -1051,12 +1066,18 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
 
     lang = get_user_lang(update, context)
     raw_text = (update.effective_message.text or "").strip()
+    if any(raw_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
+        context.user_data["awaiting_order_id"] = False
+        await ref_handle_menu_text_message(update, context)
+        return
+
     us: UserService = context.bot_data["user_service"]
     os: OrderService = context.bot_data["order_service"]
     if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
         context.user_data["awaiting_order_id"] = False
         return
     profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    uid = profile.get("id") or profile.get("telegram_id") or user.id
 
     # Check basic order ID structure
     if not raw_text or not (raw_text.upper().startswith("GPA.") or "GPA" in raw_text.upper()):
@@ -1070,7 +1091,7 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
 
     # Authoritative submission and verification
     ok, status_tag, order_data = os.submit_order_by_id(
-        user_id=profile["id"],
+        user_id=uid,
         raw_order_id=raw_text,
         require_price_info=True,
     )
@@ -1227,7 +1248,7 @@ async def ref_handle_dispute_reason_input(update: Update, context: ContextTypes.
         return
 
     reason_text = (update.effective_message.text or "").strip()
-    if reason_text == "/cancel" or any(reason_text.startswith(e) for e in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
+    if reason_text == "/cancel" or any(reason_text.startswith(e) for e in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
         await update.effective_message.reply_text(
             get_message("action_cancelled", lang),
             reply_markup=get_reference_reply_keyboard(lang),
@@ -1320,105 +1341,120 @@ async def ref_handle_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE
     ls: LedgerService = context.bot_data["ledger_service"]
     if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
         return
-    profile = us.get_or_create_user(user.id, user.username, user.first_name)
-    uid = profile["id"]
 
-    # A. Check if user already has an active request in the queue
-    active = ps.get_user_active_payout(uid)
-    if active:
-        pos = ps.get_queue_position(active["id"])
-        msg = get_message("ref_withdraw_in_queue", lang, position=pos)
-        await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
-        return
+    try:
+        profile = us.get_or_create_user(user.id, user.username, user.first_name)
+        uid = profile.get("id") or profile.get("telegram_id") or user.id
 
-    # B. Check available balance and minimum threshold (300 BDT)
-    bal = ls.get_user_balance(uid)
-    avail_paisa = bal.get("available_paisa", 0)
-    ss: Optional[SettingsService] = context.bot_data.get("settings_service")
-    min_payout_paisa = ss.get_int("min_payout_bdt_paisa", 30000) if ss else 30000
-    min_payout_bdt = min_payout_paisa / 100.0
+        # A. Check if user already has an active request in the queue
+        active = ps.get_user_active_payout(uid)
+        if active:
+            active_id = active.get("payout_code") or active.get("id")
+            pos = ps.get_queue_position(active_id)
+            msg = get_message("ref_withdraw_in_queue", lang, position=pos)
+            await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
+            return
 
-    if avail_paisa <= 0:
-        msg = get_message("ref_withdraw_no_balance", lang)
-        await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
-        return
+        # B. Check available balance and minimum threshold (300 BDT)
+        bal = ls.get_user_balance(uid)
+        avail_paisa = bal.get("available_paisa", 0)
+        ss: Optional[SettingsService] = context.bot_data.get("settings_service")
+        min_payout_paisa = ss.get_int("min_payout_bdt_paisa", 30000) if ss else 30000
+        min_payout_bdt = min_payout_paisa / 100.0
 
-    if avail_paisa < min_payout_paisa:
-        needed_bdt = (min_payout_paisa - avail_paisa) / 100.0
-        msg = get_message(
-            "ref_withdraw_min_error",
+        if avail_paisa <= 0:
+            msg = get_message("ref_withdraw_no_balance", lang)
+            await update.effective_message.reply_text(msg, reply_markup=get_reference_reply_keyboard(lang))
+            return
+
+        if avail_paisa < min_payout_paisa:
+            needed_bdt = (min_payout_paisa - avail_paisa) / 100.0
+            msg = get_message(
+                "ref_withdraw_min_error",
+                lang,
+                min_payout_bdt=f"{min_payout_bdt:.2f}",
+                available_bdt=f"{avail_paisa / 100.0:.2f}",
+                needed_bdt=f"{needed_bdt:.2f}",
+            )
+            await update.effective_message.reply_text(
+                msg,
+                reply_markup=get_reference_reply_keyboard(lang),
+                parse_mode="Markdown",
+            )
+            return
+
+        # C. Check saved payment method
+        methods = us.get_user_payment_methods(user.id)
+        bank_acct = us.get_user_bank_account(user.id)
+        meth = ""
+        wallet = ""
+        if methods.get("binance_uid"):
+            meth = "Binance"
+            wallet = f"UID: {methods['binance_uid']}"
+        elif methods.get("bkash"):
+            meth = "bKash"
+            wallet = methods["bkash"]
+        elif methods.get("nagad"):
+            meth = "Nagad"
+            wallet = methods["nagad"]
+        elif methods.get("cellfin"):
+            meth = "CellFin"
+            wallet = methods["cellfin"]
+        elif bank_acct:
+            meth = "Bank"
+            wallet = f"{bank_acct.get('bank_name')} - {bank_acct.get('account_number')} ({bank_acct.get('holder_name')})"
+        elif methods.get("bank"):
+            meth = "Bank"
+            wallet = methods["bank"]
+        elif profile.get("default_wallet_number"):
+            meth = profile.get("default_payment_method") or "bKash"
+            wallet = profile.get("default_wallet_number")
+
+        if not meth or not wallet:
+            msg = get_message("ref_withdraw_need_method", lang)
+            await update.effective_message.reply_text(
+                msg,
+                reply_markup=get_reference_reply_keyboard(lang),
+                parse_mode="Markdown",
+            )
+            return
+
+        # Create genuine withdrawal request for full available balance (FIFO queue)
+        ok, resp_tag, payout = ps.request_payout(
+            user_id=uid,
+            amount_paisa=avail_paisa,
+            payment_method=meth,
+            recipient_wallet=wallet,
+            min_payout_paisa=min_payout_paisa,
+        )
+
+        if not ok:
+            await update.effective_message.reply_text(f"❌ {resp_tag}", reply_markup=get_reference_reply_keyboard(lang))
+            return
+
+        payout_id = payout.get("payout_code") or payout.get("id") if isinstance(payout, dict) else payout
+        pos = ps.get_queue_position(payout_id)
+        amt_bdt = f"{avail_paisa / 100:.2f}"
+        success_msg = get_message(
+            "ref_withdraw_success",
             lang,
-            min_payout_bdt=f"{min_payout_bdt:.2f}",
-            available_bdt=f"{avail_paisa / 100.0:.2f}",
-            needed_bdt=f"{needed_bdt:.2f}",
+            position=pos,
+            amount=amt_bdt,
+            method=meth,
+            wallet=wallet,
         )
         await update.effective_message.reply_text(
-            msg,
+            success_msg,
             reply_markup=get_reference_reply_keyboard(lang),
             parse_mode="Markdown",
         )
-        return
-
-    # C. Check saved payment method
-    methods = us.get_user_payment_methods(user.id)
-    meth = ""
-    wallet = ""
-    if methods.get("binance_uid"):
-        meth = "Binance"
-        wallet = f"UID: {methods['binance_uid']}"
-    elif methods.get("bkash"):
-        meth = "bKash"
-        wallet = methods["bkash"]
-    elif methods.get("nagad"):
-        meth = "Nagad"
-        wallet = methods["nagad"]
-    elif methods.get("cellfin"):
-        meth = "CellFin"
-        wallet = methods["cellfin"]
-    elif methods.get("bank"):
-        meth = "Bank"
-        wallet = methods["bank"]
-    elif profile.get("default_wallet_number"):
-        meth = profile.get("default_payment_method") or "bKash"
-        wallet = profile.get("default_wallet_number")
-
-    if not meth or not wallet:
-        msg = get_message("ref_withdraw_need_method", lang)
+    except Exception as exc:
+        logger.error("Error in ref_handle_withdraw for user %s: %s", user.id, exc, exc_info=True)
         await update.effective_message.reply_text(
-            msg,
+            get_message("error_generic", lang),
             reply_markup=get_reference_reply_keyboard(lang),
             parse_mode="Markdown",
         )
-        return
-
-    # Create genuine withdrawal request for full available balance (FIFO queue)
-    ok, resp_tag, payout = ps.request_payout(
-        user_id=uid,
-        amount_paisa=avail_paisa,
-        payment_method=meth,
-        recipient_wallet=wallet,
-        min_payout_paisa=min_payout_paisa,
-    )
-
-    if not ok:
-        await update.effective_message.reply_text(f"❌ {resp_tag}", reply_markup=get_reference_reply_keyboard(lang))
-        return
-
-    pos = ps.get_queue_position(payout["id"])
-    amt_bdt = f"{avail_paisa / 100:.2f}"
-    success_msg = get_message(
-        "ref_withdraw_success",
-        lang,
-        position=pos,
-        amount=amt_bdt,
-        method=meth,
-        wallet=wallet,
-    )
-    await update.effective_message.reply_text(
-        success_msg,
-        reply_markup=get_reference_reply_keyboard(lang),
-        parse_mode="Markdown",
-    )
 
 
 async def ref_handle_my_all_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2082,6 +2118,11 @@ async def ref_handle_name_change_input(update: Update, context: ContextTypes.DEF
 
     lang = get_user_lang(update, context)
     raw_text = (update.effective_message.text or "").strip()
+    if any(raw_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️", "📞")):
+        context.user_data["awaiting_name_change"] = False
+        await ref_handle_menu_text_message(update, context)
+        return
+
     us: UserService = context.bot_data["user_service"]
 
     # Validation: max 30 chars, no numbers, reject empty
@@ -2109,6 +2150,17 @@ async def ref_handle_name_change_input(update: Update, context: ContextTypes.DEF
         reply_markup=get_reference_reply_keyboard(lang),
         parse_mode="Markdown",
     )
+
+
+async def ref_handle_contact_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """8. Contact Admin entrypoint for reference Reply Keyboard."""
+    context.user_data["awaiting_name_change"] = False
+    context.user_data["awaiting_order_id"] = False
+    context.user_data["awaiting_search_order_id"] = False
+    context.user_data["awaiting_payment_method"] = None
+    context.user_data["awaiting_dispute_reason"] = False
+    context.user_data.pop("bank_draft", None)
+    await show_contact_admin(update, context)
 
 
 async def ref_handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2232,6 +2284,16 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_payment_history(update, context)
+        return
+
+    if text.startswith("📞") or "contact admin" in t_lower or "অ্যাডমিন যোগাযোগ" in text or "contact support" in t_lower or "联系管理员" in text:
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_payment_method"] = None
+        context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data.pop("bank_draft", None)
+        await ref_handle_contact_admin(update, context)
         return
 
     if text.startswith("✏️") or "change name" in t_lower or "নাম পরিবর্তন" in text:

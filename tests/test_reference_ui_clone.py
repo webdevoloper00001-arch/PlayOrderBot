@@ -180,9 +180,9 @@ class TestReferenceUIClone(unittest.TestCase):
             self.assertIn("💳", rows[3][0].text)
             self.assertIn("💸", rows[3][1].text)
 
-            # Row 5: Change Name | Help
+            # Row 5: Contact Admin | Help
             self.assertEqual(len(rows[4]), 2)
-            self.assertIn("✏️", rows[4][0].text)
+            self.assertIn("📞", rows[4][0].text)
             self.assertIn("ℹ️", rows[4][1].text)
 
             total_buttons = sum(len(row) for row in rows)
@@ -713,6 +713,7 @@ class TestReferenceUIClone(unittest.TestCase):
             ("👤 My Profile", None, False),
             ("💳 Payment Method", None, False),
             ("💸 Payment History", None, False),
+            ("📞 Contact Admin", None, False),
             ("✏️ Change Name", "awaiting_name_change", True),
             ("ℹ️ Help", None, False),
         ]

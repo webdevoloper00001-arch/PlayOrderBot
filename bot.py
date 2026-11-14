@@ -23,6 +23,7 @@ from telegram.ext import (
     ContextTypes,
     ConversationHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 from config import load_config
@@ -35,6 +36,8 @@ from app.services.gpc_coupon_service import GpcCouponService
 from app.services.payout_service import PayoutService
 from app.services.settings_service import SettingsService, AuditService
 from app.services.support_service import SupportService
+from app.services.channel_service import ChannelService
+from app.handlers.channel_guard import channel_membership_guard, verify_channel_join_callback
 from app.handlers.common import (
     start_handler,
     help_handler,
@@ -104,7 +107,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             pass
 
 
-def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = False) -> Application:
+def create_application(
+    firestore_repo: Optional[Any] = None,
+    is_webhook: bool = False,
+    channel_service: Optional[ChannelService] = None,
+) -> Application:
     """Build and configure the Application instance with services and handlers."""
     try:
         app_config = load_config()
@@ -113,6 +120,19 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
         raise RuntimeError(f"Application configuration failed: {type(exc).__name__}") from exc
 
     app_config.ensure_directories()
+
+    # Initialize ChannelService for mandatory subscription checks
+    if channel_service is None:
+        channel_service = ChannelService(
+            channel_username=app_config.official_channel_username,
+            channel_url=app_config.official_channel_url,
+            channel_id=app_config.official_channel_id,
+        )
+    logger.info(
+        "Official channel subscription requirement active: %s (%s)",
+        channel_service.channel_username,
+        channel_service.channel_url,
+    )
 
     # Initialize Firestore or SQLite/In-Memory Database & Services
     use_firestore = firestore_repo is not None or os.getenv("USE_FIRESTORE", "").lower() in ("true", "1", "yes")
@@ -191,8 +211,14 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
     application.bot_data["settings_service"] = settings_service
     application.bot_data["audit_service"] = audit_service
     application.bot_data["support_service"] = support_service
+    application.bot_data["channel_service"] = channel_service
+
+    # 0. Global Channel Subscription Guard (Group -1 Middleware)
+    # Intercepts every update before any group 0 handler runs.
+    application.add_handler(TypeHandler(Update, channel_membership_guard), group=-1)
 
     is_persistent = firestore_repo is not None
+    MENU_BUTTONS_REGEX = filters.Regex(r"^[🧾💰📄🔎👤💳💸✏️ℹ️📞]")
 
     # 1. Order Submission ConversationHandler (Order-ID-Only Automated Verification)
     order_conv_handler = ConversationHandler(
@@ -201,14 +227,14 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
         ],
         states={
             ORDER_ID: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, order_id_received),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_BUTTONS_REGEX, order_id_received),
             ],
             ORDER_CONFIRM: [
                 CallbackQueryHandler(order_confirmed, pattern="^confirm_submit_order$"),
             ],
         },
         fallbacks=[
-            MessageHandler(filters.Regex(r"^[🧾💰📄🔎👤💳💸✏️ℹ️]"), cancel_conversation),
+            MessageHandler(MENU_BUTTONS_REGEX, cancel_conversation),
             CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
             CommandHandler("cancel", cancel_conversation),
         ],
@@ -228,17 +254,17 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
                 CallbackQueryHandler(withdraw_method_selected, pattern="^w_method:"),
             ],
             WITHDRAW_WALLET: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, withdraw_wallet_received),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_BUTTONS_REGEX, withdraw_wallet_received),
             ],
             WITHDRAW_AMOUNT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, withdraw_amount_received),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_BUTTONS_REGEX, withdraw_amount_received),
             ],
             WITHDRAW_CONFIRM: [
                 CallbackQueryHandler(withdraw_confirmed, pattern="^confirm_withdraw$"),
             ],
         },
         fallbacks=[
-            MessageHandler(filters.Regex(r"^[🧾💰📄🔎👤💳💸✏️ℹ️]"), cancel_conversation),
+            MessageHandler(MENU_BUTTONS_REGEX, cancel_conversation),
             CallbackQueryHandler(cancel_conversation, pattern="^cancel_conv$"),
             CommandHandler("cancel", cancel_conversation),
         ],
@@ -256,6 +282,7 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
     application.add_handler(CommandHandler("cancel", cancel_handler))
 
     # 4. Central Callback Router & Reference UI Text Message Router
+    application.add_handler(CallbackQueryHandler(verify_channel_join_callback, pattern="^verify_channel_join$"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ref_handle_menu_text_message))
     application.add_handler(CallbackQueryHandler(callback_router))
 

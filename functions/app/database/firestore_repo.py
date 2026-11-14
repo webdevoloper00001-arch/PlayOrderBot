@@ -329,6 +329,8 @@ class FirestoreRepository:
             user_doc = user_ref.get()
             if user_doc.exists:
                 data = user_doc.to_dict() or {}
+                if "id" not in data:
+                    data["id"] = int(data.get("telegram_id") or doc_id)
                 updates: Dict[str, Any] = {"updated_at": now_str}
                 if username and username != data.get("username"):
                     updates["username"] = username
@@ -434,9 +436,15 @@ class FirestoreRepository:
         if not self.use_mock and self.client is not None:
             doc = self.client.collection("users").document(doc_id).get()
             if doc.exists:
-                return doc.to_dict()
+                data = doc.to_dict() or {}
+                if "id" not in data:
+                    data["id"] = int(data.get("telegram_id") or doc_id)
+                return data
             return None
-        return self._mock_data["users"].get(doc_id)
+        res = self._mock_data["users"].get(doc_id)
+        if res and isinstance(res, dict) and "id" not in res:
+            res["id"] = int(res.get("telegram_id") or doc_id)
+        return res
 
     def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Retrieves user profile by system ID."""
@@ -1549,8 +1557,17 @@ class FirestoreRepository:
         """Retrieves payout request by code."""
         if not self.use_mock and self.client is not None:
             doc = self.client.collection("withdrawals").document(payout_code).get()
-            return doc.to_dict() if doc.exists else None
-        return self._mock_data["withdrawals"].get(payout_code)
+            if doc.exists:
+                data = doc.to_dict() or {}
+                if "id" not in data:
+                    data["id"] = data.get("payout_code") or doc.id
+                return data
+            return None
+        p = self._mock_data["withdrawals"].get(payout_code)
+        if p and isinstance(p, dict) and "id" not in p:
+            p = dict(p)
+            p["id"] = p.get("payout_code") or payout_code
+        return p
 
     def list_payouts_for_user(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
         """Lists payouts for a given user."""
@@ -1912,10 +1929,18 @@ class FirestoreRepository:
                 .limit(1)
             )
             docs = list(query.stream())
-            return docs[0].to_dict() if docs else None
+            if not docs:
+                return None
+            data = docs[0].to_dict() or {}
+            if "id" not in data:
+                data["id"] = data.get("payout_code") or docs[0].id
+            return data
         for p in self._mock_data["withdrawals"].values():
             if p.get("user_id") == uid and p.get("status") in active_statuses:
-                return dict(p)
+                res = dict(p)
+                if "id" not in res:
+                    res["id"] = res.get("payout_code")
+                return res
         return None
 
     def get_payout_queue_position(self, payout_identifier: Any) -> int:

@@ -37,6 +37,9 @@ class AppConfig:
     min_payout_bdt_paisa: int = 30000     # 300.00 BDT
     default_usd_bdt_rate: float = 60.0    # 1 USD = 60 BDT
     default_language: str = "en"          # Default UI language: 'en' or 'bn'
+    official_channel_username: str = "@about_udayvaiok"
+    official_channel_url: str = "https://t.me/about_udayvaiok"
+    official_channel_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", self.base_dir / "data")
@@ -263,6 +266,17 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     auto_verify_raw = os.getenv("GOOGLE_PLAY_AUTO_VERIFY", "true").strip().lower()
     auto_verify = auto_verify_raw not in ("false", "0", "no", "off")
 
+    raw_channel_user = os.getenv("OFFICIAL_CHANNEL_USERNAME", "@about_udayvaiok").strip() or "@about_udayvaiok"
+    if not raw_channel_user.startswith("@") and not raw_channel_user.startswith("-"):
+        raw_channel_user = f"@{raw_channel_user}"
+
+    raw_channel_url = os.getenv("OFFICIAL_CHANNEL_URL", "https://t.me/about_udayvaiok").strip()
+    if not raw_channel_url:
+        clean_user = raw_channel_user.lstrip("@")
+        raw_channel_url = f"https://t.me/{clean_user}"
+
+    raw_channel_id = os.getenv("OFFICIAL_CHANNEL_ID", "").strip() or None
+
     return AppConfig(
         bot_token=bot_token,
         admin_ids=admin_ids,
@@ -277,5 +291,8 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         min_payout_bdt_paisa=min_payout,
         default_usd_bdt_rate=usd_rate,
         default_language=default_lang,
+        official_channel_username=raw_channel_user,
+        official_channel_url=raw_channel_url,
+        official_channel_id=raw_channel_id,
     )
 

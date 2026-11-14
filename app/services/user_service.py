@@ -36,12 +36,15 @@ class UserService:
 
         if self.firestore_repo is not None:
             try:
-                return self.firestore_repo.get_or_create_user(
+                res = self.firestore_repo.get_or_create_user(
                     telegram_id=tid,
                     username=uname,
                     first_name=fname,
                     referrer_id=referrer_id,
                 )
+                if res and isinstance(res, dict) and "id" not in res:
+                    res["id"] = res.get("telegram_id") or tid
+                return res
             except Exception as exc:
                 logger.warning("Firestore get_or_create_user failed, falling back: %s", exc)
 
@@ -131,6 +134,8 @@ class UserService:
             try:
                 u = self.firestore_repo.get_user_by_id(user_id)
                 if u:
+                    if isinstance(u, dict) and "id" not in u:
+                        u["id"] = u.get("telegram_id") or user_id
                     return u
             except Exception:
                 pass
@@ -154,6 +159,8 @@ class UserService:
             try:
                 u = self.firestore_repo.get_user_by_telegram_id(tid)
                 if u:
+                    if isinstance(u, dict) and "id" not in u:
+                        u["id"] = u.get("telegram_id") or tid
                     return u
             except Exception:
                 pass

@@ -63,6 +63,73 @@ def escape_pdf_text(text: Any) -> str:
     return s
 
 
+HELVETICA_GLYPH_WIDTHS: Dict[str, int] = {
+    ' ': 278, '!': 278, '"': 355, '#': 556, '$': 556, '%': 889, '&': 667, '\'': 222,
+    '(': 333, ')': 333, '*': 389, '+': 584, ',': 278, '-': 333, '.': 278, '/': 278,
+    '0': 556, '1': 556, '2': 556, '3': 556, '4': 556, '5': 556, '6': 556, '7': 556,
+    '8': 556, '9': 556, ':': 278, ';': 278, '<': 584, '=': 584, '>': 584, '?': 556,
+    '@': 1015, 'A': 667, 'B': 667, 'C': 722, 'D': 722, 'E': 667, 'F': 611, 'G': 778,
+    'H': 722, 'I': 278, 'J': 500, 'K': 667, 'L': 556, 'M': 833, 'N': 722, 'O': 778,
+    'P': 667, 'Q': 778, 'R': 722, 'S': 667, 'T': 611, 'U': 722, 'V': 667, 'W': 944,
+    'X': 667, 'Y': 667, 'Z': 611, '[': 278, '\\': 278, ']': 278, '^': 469, '_': 556,
+    '`': 222, 'a': 556, 'b': 556, 'c': 500, 'd': 556, 'e': 556, 'f': 278, 'g': 556,
+    'h': 556, 'i': 222, 'j': 222, 'k': 500, 'l': 222, 'm': 833, 'n': 556, 'o': 556,
+    'p': 556, 'q': 556, 'r': 333, 's': 500, 't': 278, 'u': 556, 'v': 500, 'w': 722,
+    'x': 500, 'y': 500, 'z': 500, '{': 334, '|': 260, '}': 334, '~': 584
+}
+
+
+def get_string_width(text: str, font_size: float = 8.5) -> float:
+    """Calculates approximate rendered width of text string in Helvetica font."""
+    return sum(HELVETICA_GLYPH_WIDTHS.get(c, 556) for c in text) * (font_size / 1000.0)
+
+
+def wrap_text_lines(text: str, max_width: float, font_size: float = 8.5) -> List[str]:
+    """Wraps text cleanly across multiple lines within max_width at word boundaries."""
+    text = text.strip()
+    if not text:
+        return [""]
+    words = text.split(" ")
+    lines: List[str] = []
+    curr_line: List[str] = []
+    curr_width = 0.0
+    space_width = get_string_width(" ", font_size)
+
+    for word in words:
+        if not word:
+            continue
+        ww = get_string_width(word, font_size)
+        if curr_line:
+            needed = curr_width + space_width + ww
+            if needed <= max_width:
+                curr_line.append(word)
+                curr_width += space_width + ww
+            else:
+                lines.append(" ".join(curr_line))
+                curr_line = [word]
+                curr_width = ww
+        else:
+            if ww <= max_width:
+                curr_line = [word]
+                curr_width = ww
+            else:
+                # Break long word across lines if it exceeds max_width
+                chunk = ""
+                for char in word:
+                    if get_string_width(chunk + char, font_size) <= max_width:
+                        chunk += char
+                    else:
+                        lines.append(chunk)
+                        chunk = char
+                if chunk:
+                    curr_line = [chunk]
+                    curr_width = get_string_width(chunk, font_size)
+
+    if curr_line:
+        lines.append(" ".join(curr_line))
+    return lines
+
+
 class SimplePDFBuilder:
     """Pure Python PDF 1.4 document generator."""
 
@@ -170,9 +237,15 @@ class PdfService:
         col_widths: List[float],
         rows: List[List[str]],
         footer_section: Optional[Dict[str, Any]] = None,
+        landscape: bool = False,
+        wrap_cells: bool = False,
     ) -> bytes:
         """Generic table-based PDF report generator with automatic pagination."""
-        builder = SimplePDFBuilder()
+        if landscape:
+            builder = SimplePDFBuilder(page_width=841.89, page_height=595.28)
+        else:
+            builder = SimplePDFBuilder(page_width=595.28, page_height=841.89)
+
         page_ops: List[str] = []
         builder.pages_ops.append(page_ops)
 
@@ -209,31 +282,71 @@ class PdfService:
             return y
 
         curr_y = draw_page_header(page_ops, is_first=True)
-        row_height = 18.0
+        line_height = 11.0
 
         for r_idx, row in enumerate(rows):
-            # Check if need new page
-            if curr_y - row_height < builder.margin_bottom + 20:
-                page_ops = []
-                builder.pages_ops.append(page_ops)
-                curr_y = draw_page_header(page_ops, is_first=False)
+            if wrap_cells:
+                # Wrap text in each cell according to column width
+                row_wrapped_cells: List[List[str]] = []
+                for cell_val, w in zip(row, col_widths):
+                    max_w = max(10.0, w - 8.0)
+                    cell_str = str(cell_val) if cell_val is not None else ""
+                    lines = wrap_text_lines(cell_str, max_w, font_size=8.5)
+                    row_wrapped_cells.append(lines)
 
-            # Alternating background
-            if r_idx % 2 == 1:
-                page_ops.append(f"0.96 0.96 0.98 rg {start_x:.2f} {curr_y - row_height:.2f} {usable_w:.2f} {row_height:.2f} re f")
+                max_lines = max((len(lines) for lines in row_wrapped_cells), default=1)
+                if max_lines <= 1:
+                    row_height = 18.0
+                else:
+                    row_height = 8.0 + max_lines * line_height
 
-            # Border line under row
-            page_ops.append(f"0.85 0.85 0.88 RG 0.5 w {start_x:.2f} {curr_y - row_height:.2f} m {start_x + usable_w:.2f} {curr_y - row_height:.2f} l S")
+                # Check if need new page
+                if curr_y - row_height < builder.margin_bottom + 20:
+                    page_ops = []
+                    builder.pages_ops.append(page_ops)
+                    curr_y = draw_page_header(page_ops, is_first=False)
 
-            # Draw cells
-            curr_x = start_x
-            for cell_val, w in zip(row, col_widths):
-                cv = escape_pdf_text(cell_val)
-                # Cell text
-                page_ops.append(f"BT /F1 8.5 Tf 0.1 0.1 0.1 rg {curr_x + 4:.2f} {curr_y - 13:.2f} Td ({cv}) Tj ET")
-                curr_x += w
+                # Alternating background
+                if r_idx % 2 == 1:
+                    page_ops.append(f"0.96 0.96 0.98 rg {start_x:.2f} {curr_y - row_height:.2f} {usable_w:.2f} {row_height:.2f} re f")
 
-            curr_y -= row_height
+                # Border line under row
+                page_ops.append(f"0.85 0.85 0.88 RG 0.5 w {start_x:.2f} {curr_y - row_height:.2f} m {start_x + usable_w:.2f} {curr_y - row_height:.2f} l S")
+
+                # Draw cells
+                curr_x = start_x
+                for c_idx, (w_lines, w) in enumerate(zip(row_wrapped_cells, col_widths)):
+                    for l_idx, line in enumerate(w_lines):
+                        cv = escape_pdf_text(line)
+                        base_y = curr_y - 13.0 if max_lines <= 1 else curr_y - 12.0 - l_idx * line_height
+                        page_ops.append(f"BT /F1 8.5 Tf 0.1 0.1 0.1 rg {curr_x + 4:.2f} {base_y:.2f} Td ({cv}) Tj ET")
+                    curr_x += w
+
+                curr_y -= row_height
+            else:
+                row_height = 18.0
+                # Check if need new page
+                if curr_y - row_height < builder.margin_bottom + 20:
+                    page_ops = []
+                    builder.pages_ops.append(page_ops)
+                    curr_y = draw_page_header(page_ops, is_first=False)
+
+                # Alternating background
+                if r_idx % 2 == 1:
+                    page_ops.append(f"0.96 0.96 0.98 rg {start_x:.2f} {curr_y - row_height:.2f} {usable_w:.2f} {row_height:.2f} re f")
+
+                # Border line under row
+                page_ops.append(f"0.85 0.85 0.88 RG 0.5 w {start_x:.2f} {curr_y - row_height:.2f} m {start_x + usable_w:.2f} {curr_y - row_height:.2f} l S")
+
+                # Draw cells
+                curr_x = start_x
+                for cell_val, w in zip(row, col_widths):
+                    cv = escape_pdf_text(cell_val)
+                    # Cell text
+                    page_ops.append(f"BT /F1 8.5 Tf 0.1 0.1 0.1 rg {curr_x + 4:.2f} {curr_y - 13:.2f} Td ({cv}) Tj ET")
+                    curr_x += w
+
+                curr_y -= row_height
 
         if footer_section:
             # Bottom section (e.g. LIFETIME ORDER STATISTICS)
@@ -296,14 +409,6 @@ class PdfService:
         Generates All Submitted Orders PDF Report:
         - User name & Telegram ID
         - Report generation date/time (Bangladesh Time)
-        - Summary block distinguishing:
-          1. Total displayed orders
-          2. Approved/eligible GPC orders
-          3. Approved/eligible Coupon orders
-          4. Expired order count
-          5. GPC reward total
-          6. Coupon reward total
-          7. Combined verified reward total
         - Columns: #, Order ID, Submitted Date (BD), Amount, Category, Reward (BDT), Status
         - Financial safety:
           - REJECTED orders: completely excluded from PDF and summaries
@@ -419,14 +524,6 @@ class PdfService:
         meta = [
             f"User Name: {user_name}  |  Telegram ID: {telegram_id}",
             f"Report Generated: {now_bd}",
-            f"Total Displayed Orders: {total_displayed}",
-            f"Total Eligible Orders: {total_eligible}",
-            f"Approved/Eligible GPC Orders: {total_eligible_gpc}",
-            f"Approved/Eligible Coupon Orders: {total_eligible_coupon}",
-            f"Expired Order Count: {total_expired}",
-            f"Total GPC Reward (BDT): {total_gpc_reward:.2f} BDT",
-            f"Total Coupon Reward (BDT): {total_coupon_reward:.2f} BDT",
-            f"Combined Verified Reward (BDT): {combined_reward:.2f} BDT",
         ]
 
         # Lifetime Order Statistics
@@ -513,8 +610,10 @@ class PdfService:
         orders: List[Dict[str, Any]],
     ) -> bytes:
         """
-        Generates Rejected Orders PDF Report:
-        - Rejected Order IDs, Rejection reasons, Submission date, Rejection date
+        Generates Rejected Orders PDF Report in Landscape Orientation:
+        - Columns: #, Order ID, Rejection Reason, Submission Date (BD), Rejection Date (BD)
+        - Column widths adapted for readability and non-overlapping content
+        - Long rejection reasons wrap across multiple lines with dynamic row height
         """
         title = "REJECTED ORDERS REPORT"
         now_bd = get_bd_time_str()
@@ -524,7 +623,7 @@ class PdfService:
             f"Total Rejected Orders: {len(orders)}",
         ]
         headers = ["#", "Order ID", "Rejection Reason", "Submission Date (BD)", "Rejection Date (BD)"]
-        col_widths = [25.0, 160.0, 150.0, 90.0, 90.0]
+        col_widths = [28.0, 140.0, 313.0, 140.0, 140.0]
 
         rows = []
         for idx, o in enumerate(orders, 1):
@@ -534,7 +633,7 @@ class PdfService:
             rej_date = get_bd_time_str(o.get("updated_at") or o.get("reviewed_at"))
             rows.append([str(idx), str(oid), str(reason), str(sub_date), str(rej_date)])
 
-        return cls._create_report(title, meta, headers, col_widths, rows)
+        return cls._create_report(title, meta, headers, col_widths, rows, landscape=True, wrap_cells=True)
 
     @classmethod
     def generate_all_payments_pdf(

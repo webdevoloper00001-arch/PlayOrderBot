@@ -49,6 +49,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_contact_admin": "📞 অ্যাডমিন যোগাযোগ",
         "btn_help_rules": "ℹ️ সাহায্য ও নিয়মাবলি",
         "btn_withdraw_methods": "💳 উত্তোলন মাধ্যম",
+        "btn_join_channel": "📢 Join Official Channel",
+        "btn_joined_verify": "✅ I've Joined",
+
+        "channel_join_required": (
+            "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
+            "⚠️ **অফিশিয়াল চ্যানেলে যুক্ত হওয়া বাধ্যতামূলক**\n\n"
+            "PlayOrderBot ব্যবহার করতে হলে আপনাকে প্রথমে আমাদের অফিশিয়াল টেলিগ্রাম চ্যানেলে যুক্ত হতে হবে:\n"
+            "👉 {channel_username}\n\n"
+            "নিচের **📢 Join Official Channel** বাটনে ক্লিক করে চ্যানেলে জয়েন করুন, তারপর অ্যাক্সেস আনলক করতে **✅ I've Joined** বাটনে চাপুন।"
+        ),
+        "channel_not_joined_alert": "❌ আপনি এখনো {channel_username} চ্যানেলে যুক্ত হননি!\n\nদয়া করে প্রথমে অফিশিয়াল চ্যানেলে জয়েন করুন, তারপর '✅ I\'ve Joined' চাপুন।",
+        "channel_joined_success_alert": "✅ চ্যানেল মেম্বারশিপ সফলভাবে যাচাই করা হয়েছে! PlayOrderBot-এ স্বাগতম।",
+        "channel_joined_success": "✅ **চ্যানেল মেম্বারশিপ সফলভাবে যাচাই করা হয়েছে!**\n\nPlayOrderBot-এ আপনাকে স্বাগতম।",
+        "channel_verify_error": "⚠️ নেটওয়ার্ক সমস্যার কারণে যাচাই করা যায়নি। অনুগ্রহ করে একটু পর আবার চেষ্টা করুন।",
+        "channel_config_error": "⚠️ চ্যানেল কনফিগারেশন সমস্যা। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।",
 
         "onboarding_welcome": (
             "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
@@ -295,6 +310,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_ref_payment_method": "💳 পেমেন্ট মাধ্যম",
         "btn_ref_payment_history": "💸 পেমেন্ট ইতিহাস",
         "btn_ref_change_name": "✏️ নাম পরিবর্তন",
+        "btn_ref_contact_admin": "📞 অ্যাডমিন যোগাযোগ",
         "btn_ref_help": "ℹ️ সাহায্য",
 
         "ref_submit_order_prompt": "🧾 অনুগ্রহ করে আপনার গুগল প্লে অর্ডার আইডি লিখুন।\n\nউদাহরণ:\nGPA.1234-1234-1234-12345",
@@ -434,6 +450,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_contact_admin": "📞 Contact Admin",
         "btn_help_rules": "ℹ️ Help & Rules",
         "btn_withdraw_methods": "💳 Withdraw Methods",
+        "btn_join_channel": "📢 Join Official Channel",
+        "btn_joined_verify": "✅ I've Joined",
+
+        "channel_join_required": (
+            "👋 **Welcome to PlayOrderBot!**\n\n"
+            "⚠️ **Official Channel Subscription Required**\n\n"
+            "To access and use PlayOrderBot, you must first join our official Telegram channel:\n"
+            "👉 {channel_username}\n\n"
+            "Please join the channel using the button below, then tap **✅ I've Joined** to verify your membership and unlock the bot."
+        ),
+        "channel_not_joined_alert": "❌ You have not joined {channel_username} yet!\n\nPlease join the official channel first, then press '✅ I\'ve Joined'.",
+        "channel_joined_success_alert": "✅ Membership verified! Welcome to PlayOrderBot.",
+        "channel_joined_success": "✅ **Channel Membership Verified!**\n\nWelcome to PlayOrderBot. You now have full access.",
+        "channel_verify_error": "⚠️ Unable to verify membership due to a network error. Please try again shortly.",
+        "channel_config_error": "⚠️ Channel configuration issue. Please contact support.",
 
         "onboarding_welcome": (
             "👋 **Welcome to PlayOrderBot!**\n\n"
@@ -680,6 +711,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_ref_payment_method": "💳 Payment Method",
         "btn_ref_payment_history": "💸 Payment History",
         "btn_ref_change_name": "✏️ Change Name",
+        "btn_ref_contact_admin": "📞 Contact Admin",
         "btn_ref_help": "ℹ️ Help",
 
         "ref_submit_order_prompt": "🧾 Please enter your Google Play Order ID.\n\nExample:\nGPA.1234-1234-1234-12345",
@@ -819,6 +851,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_contact_admin": "📞 联系管理员",
         "btn_help_rules": "ℹ️ 帮助与规则",
         "btn_withdraw_methods": "💳 提现方式",
+        "btn_ref_contact_admin": "📞 联系管理员",
 
         "onboarding_welcome": (
             "👋 **欢迎使用 PlayOrderBot！**\n\n"

@@ -92,6 +92,27 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     context.user_data["lang"] = lang
 
+    # Channel membership check (defense-in-depth)
+    channel_service = context.bot_data.get("channel_service")
+    if channel_service:
+        is_member, _ = await channel_service.check_membership(context.bot, user.id, use_cache=False)
+        if not is_member:
+            from app.handlers.keyboards import get_channel_join_keyboard
+            keyboard = get_channel_join_keyboard(channel_url=channel_service.channel_url, lang=lang)
+            join_text = get_message(
+                "channel_join_required",
+                lang,
+                channel_username=channel_service.channel_username,
+                channel_url=channel_service.channel_url,
+            )
+            if update.effective_message:
+                await update.effective_message.reply_text(
+                    join_text,
+                    reply_markup=keyboard,
+                    parse_mode="Markdown",
+                )
+            return
+
     # If first time user OR user has not selected a language yet:
     if is_new or not language_selected:
         welcome_text = get_message("onboarding_welcome", "en")
@@ -162,6 +183,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data
     user = update.effective_user
     lang = get_user_lang(update, context)
+
+    # 1. Channel Membership Verification Callback
+    if data == "verify_channel_join":
+        from app.handlers.channel_guard import verify_channel_join_callback
+        await verify_channel_join_callback(update, context)
+        return
 
     # 1. Language Switching
     if data.startswith("lang:set:"):
