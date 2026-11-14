@@ -28,6 +28,10 @@ from app.handlers.keyboards import (
     get_payment_history_keyboard,
     get_help_tutorial_keyboard,
     get_file_dispute_keyboard,
+    get_bank_account_manage_keyboard,
+    get_bank_delete_confirm_keyboard,
+    get_bank_confirm_keyboard,
+    get_bank_cancel_keyboard,
 )
 from app.services.user_service import UserService
 from app.services.order_service import OrderService
@@ -1595,10 +1599,10 @@ async def ref_handle_my_profile(update: Update, context: ContextTypes.DEFAULT_TY
     await show_profile(update, context)
 
 
-async def ref_handle_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """6. Payment Method management screen."""
+async def _render_payment_methods_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, edit_query=None) -> None:
+    """Renders the Payment Method management screen, either editing an existing message or sending a new one."""
     user = update.effective_user
-    if not user or not update.effective_message:
+    if not user:
         return
 
     lang = get_user_lang(update, context)
@@ -1635,15 +1639,27 @@ async def ref_handle_payment_method(update: Update, context: ContextTypes.DEFAUL
         has_bkash=bool(methods.get("bkash")),
         has_nagad=bool(methods.get("nagad")),
         has_cellfin=bool(methods.get("cellfin")),
-        has_bank=bool(methods.get("bank")),
+        has_bank=bool(methods.get("bank") or methods.get("bank_account_number")),
         lang=lang,
     )
 
-    await update.effective_message.reply_text(
-        text,
-        reply_markup=reply_markup,
-        parse_mode="Markdown",
-    )
+    if edit_query:
+        await edit_query.edit_message_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode="Markdown",
+        )
+    elif update.effective_message:
+        await update.effective_message.reply_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode="Markdown",
+        )
+
+
+async def ref_handle_payment_method(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """6. Payment Method management screen."""
+    await _render_payment_methods_screen(update, context)
 
 
 async def ref_payment_method_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1653,7 +1669,140 @@ async def ref_payment_method_callback(update: Update, context: ContextTypes.DEFA
         return
     await query.answer()
 
-    target = query.data.split(":")[-1]  # bkash, nagad, cellfin, bank, binance
+    data = query.data
+    user = update.effective_user
+    if not user:
+        return
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+
+    if data == "pay_method:menu":
+        context.user_data.pop("bank_draft", None)
+        context.user_data["awaiting_payment_method"] = None
+        await _render_payment_methods_screen(update, context, edit_query=query)
+        return
+
+    if data in ("pay_method:bank", "bank:view"):
+        bank_acc = us.get_user_bank_account(user.id)
+        if bank_acc and (bank_acc.get("bank_account_number") or bank_acc.get("account_number")):
+            holder = bank_acc.get("bank_account_holder") or bank_acc.get("holder_name") or "N/A"
+            bank_name = bank_acc.get("bank_name") or "N/A"
+            acc_num = bank_acc.get("bank_account_number") or bank_acc.get("account_number") or "N/A"
+            text = (
+                "🏦 *Saved Bank Account Details*\n\n"
+                f"👤 *Account Holder Name:* {holder}\n"
+                f"🏛️ *Bank Name:* {bank_name}\n"
+                f"🔢 *Bank Account Number:* `{acc_num}`"
+            )
+            await query.edit_message_text(
+                text,
+                reply_markup=get_bank_account_manage_keyboard(lang),
+                parse_mode="Markdown",
+            )
+            return
+        else:
+            context.user_data["bank_draft"] = {}
+            context.user_data["awaiting_payment_method"] = "bank_holder"
+            context.user_data["awaiting_order_id"] = False
+            context.user_data["awaiting_search_order_id"] = False
+            context.user_data["awaiting_name_change"] = False
+            await query.edit_message_text(
+                "Enter Account Holder Name:\n\n*(English letters only, maximum 30 characters)*",
+                reply_markup=get_bank_cancel_keyboard(lang),
+                parse_mode="Markdown",
+            )
+            return
+
+    if data == "bank:start_add":
+        context.user_data["bank_draft"] = {}
+        context.user_data["awaiting_payment_method"] = "bank_holder"
+        context.user_data["awaiting_order_id"] = False
+        context.user_data["awaiting_search_order_id"] = False
+        context.user_data["awaiting_name_change"] = False
+        await query.edit_message_text(
+            "Enter Account Holder Name:\n\n*(English letters only, maximum 30 characters)*",
+            reply_markup=get_bank_cancel_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "bank:delete_prompt":
+        await query.edit_message_text(
+            "⚠️ *Are you sure you want to delete your saved bank account?*\n\nThis action cannot be undone.",
+            reply_markup=get_bank_delete_confirm_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "bank:confirm_delete":
+        us.delete_user_bank_account(user.id)
+        context.user_data.pop("bank_draft", None)
+        context.user_data["awaiting_payment_method"] = None
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add New Bank Account", callback_data="bank:start_add")],
+            [InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu")],
+        ])
+        await query.edit_message_text(
+            "✅ *Bank account deleted successfully.*\n\nYou can add a new bank account at any time.",
+            reply_markup=keyboard,
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "bank:cancel":
+        context.user_data.pop("bank_draft", None)
+        context.user_data["awaiting_payment_method"] = None
+        await query.edit_message_text(
+            "❌ *Bank account action cancelled.*",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu")]
+            ]),
+            parse_mode="Markdown",
+        )
+        return
+
+    if data == "bank:confirm_save":
+        draft = context.user_data.pop("bank_draft", None)
+        context.user_data["awaiting_payment_method"] = None
+        if not draft or not draft.get("holder_name") or not draft.get("bank_name") or not draft.get("account_number"):
+            await query.edit_message_text(
+                "❌ Session expired or incomplete details. Please try adding your bank account again.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Try Again", callback_data="bank:start_add")],
+                    [InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu")],
+                ]),
+                parse_mode="Markdown",
+            )
+            return
+
+        ok, err = us.save_user_bank_account(
+            user.id,
+            draft["holder_name"],
+            draft["bank_name"],
+            draft["account_number"],
+        )
+        if ok:
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏦 View Bank Account", callback_data="bank:view")],
+                [InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu")],
+            ])
+            await query.edit_message_text(
+                "✅ *Bank account added successfully!*",
+                reply_markup=keyboard,
+                parse_mode="Markdown",
+            )
+        else:
+            await query.edit_message_text(
+                f"❌ Failed to save bank account: {err}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Try Again", callback_data="bank:start_add")],
+                    [InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu")],
+                ]),
+                parse_mode="Markdown",
+            )
+        return
+
+    target = data.split(":")[-1]  # bkash, nagad, cellfin, binance
     context.user_data["awaiting_payment_method"] = target
     context.user_data["awaiting_order_id"] = False
     context.user_data["awaiting_search_order_id"] = False
@@ -1663,7 +1812,6 @@ async def ref_payment_method_callback(update: Update, context: ContextTypes.DEFA
         "bkash": "Please enter your personal 11-digit bKash mobile number (e.g. `01712345678`).\n\n*Note:* Merchant or Agent accounts are strictly not accepted.",
         "nagad": "Please enter your personal 11-digit Nagad mobile number (e.g. `01812345678`).",
         "cellfin": "Please enter your CellFin account number or linked mobile number:",
-        "bank": "Please enter your Bank details in this format:\n`Bank Name, Account Holder Name, Account Number`",
         "binance": "Please enter your Binance details in this format:\n`Binance UID, Binance Username`",
     }
 
@@ -1681,6 +1829,133 @@ async def ref_handle_payment_method_input(update: Update, context: ContextTypes.
     raw_text = (update.effective_message.text or "").strip()
     target = context.user_data.get("awaiting_payment_method")
     us: UserService = context.bot_data["user_service"]
+
+    if raw_text.lower() in ("/cancel", "cancel", "বাতিল"):
+        context.user_data.pop("bank_draft", None)
+        context.user_data["awaiting_payment_method"] = None
+        await update.effective_message.reply_text(
+            "❌ Action cancelled.",
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        await _render_payment_methods_screen(update, context)
+        return
+
+    if target == "bank_holder":
+        if not raw_text:
+            await update.effective_message.reply_text(
+                "❌ Account Holder Name cannot be empty. Please enter Account Holder Name (English letters only, max 30 chars):",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+        if len(raw_text) > 30:
+            await update.effective_message.reply_text(
+                "❌ Account Holder Name must not exceed 30 characters. Please try again:",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+        if not re.match(r"^[A-Za-z\s]+$", raw_text) or not raw_text.replace(" ", ""):
+            await update.effective_message.reply_text(
+                "❌ Invalid Account Holder Name. Only English letters and spaces are allowed. Please try again:",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+
+        draft = context.user_data.setdefault("bank_draft", {})
+        draft["holder_name"] = raw_text.strip()
+        context.user_data["awaiting_payment_method"] = "bank_name"
+        await update.effective_message.reply_text(
+            "Enter Bank Name:",
+            reply_markup=get_bank_cancel_keyboard(lang),
+        )
+        return
+
+    if target == "bank_name":
+        if not raw_text:
+            await update.effective_message.reply_text(
+                "❌ Bank Name cannot be empty. Please enter Bank Name:",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+        draft = context.user_data.setdefault("bank_draft", {})
+        draft["bank_name"] = raw_text.strip()
+        context.user_data["awaiting_payment_method"] = "bank_number"
+        await update.effective_message.reply_text(
+            "Enter Bank Account Number:\n\n*(Numbers only, 6 to 30 digits)*",
+            reply_markup=get_bank_cancel_keyboard(lang),
+        )
+        return
+
+    if target == "bank_number":
+        clean_num = re.sub(r"[\s\-]", "", raw_text)
+        if not clean_num.isdigit():
+            await update.effective_message.reply_text(
+                "❌ Invalid Bank Account Number. Numbers only (digits 0-9). Please try again:",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+        if len(clean_num) < 6 or len(clean_num) > 30:
+            await update.effective_message.reply_text(
+                "❌ Invalid Bank Account Number length. Account number must be between 6 and 30 digits. Please try again:",
+                reply_markup=get_bank_cancel_keyboard(lang),
+            )
+            return
+
+        draft = context.user_data.setdefault("bank_draft", {})
+        draft["account_number"] = clean_num
+        context.user_data["awaiting_payment_method"] = None
+
+        preview_text = (
+            "🏦 *Please confirm your Bank Account details:*\n\n"
+            f"👤 *Account Holder Name:* {draft.get('holder_name')}\n"
+            f"🏛️ *Bank Name:* {draft.get('bank_name')}\n"
+            f"🔢 *Bank Account Number:* `{draft.get('account_number')}`\n\n"
+            "Click *Confirm* to save or *Cancel* to discard."
+        )
+        await update.effective_message.reply_text(
+            preview_text,
+            reply_markup=get_bank_confirm_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    if target == "bank":
+        if "," in raw_text:
+            parts = [p.strip() for p in raw_text.split(",")]
+            if len(parts) >= 3:
+                b_name, h_name, a_num = parts[0], parts[1], parts[2]
+                clean_num = re.sub(r"[\s\-]", "", a_num)
+                if (
+                    re.match(r"^[A-Za-z\s]+$", h_name)
+                    and 1 <= len(h_name) <= 30
+                    and b_name
+                    and clean_num.isdigit()
+                    and 6 <= len(clean_num) <= 30
+                ):
+                    draft = context.user_data.setdefault("bank_draft", {})
+                    draft["holder_name"] = h_name
+                    draft["bank_name"] = b_name
+                    draft["account_number"] = clean_num
+                    context.user_data["awaiting_payment_method"] = None
+                    preview_text = (
+                        "🏦 *Please confirm your Bank Account details:*\n\n"
+                        f"👤 *Account Holder Name:* {draft.get('holder_name')}\n"
+                        f"🏛️ *Bank Name:* {draft.get('bank_name')}\n"
+                        f"🔢 *Bank Account Number:* `{draft.get('account_number')}`\n\n"
+                        "Click *Confirm* to save or *Cancel* to discard."
+                    )
+                    await update.effective_message.reply_text(
+                        preview_text,
+                        reply_markup=get_bank_confirm_keyboard(lang),
+                        parse_mode="Markdown",
+                    )
+                    return
+        context.user_data["bank_draft"] = {}
+        context.user_data["awaiting_payment_method"] = "bank_holder"
+        await update.effective_message.reply_text(
+            "Enter Account Holder Name:\n\n*(English letters only, maximum 30 characters)*",
+            reply_markup=get_bank_cancel_keyboard(lang),
+        )
+        return
 
     ok = True
     err_str = ""
@@ -1712,14 +1987,6 @@ async def ref_handle_payment_method_input(update: Update, context: ContextTypes.
             )
             return
         ok, err_str = us.set_user_payment_method(user.id, "binance", f"UID: {uid}")
-
-    elif target == "bank":
-        if len(raw_text) < 5:
-            await update.effective_message.reply_text(
-                "❌ Invalid bank details. Please enter Bank Name, Account Name, and Account Number."
-            )
-            return
-        ok, err_str = us.set_user_payment_method(user.id, "bank", raw_text)
 
     elif target == "cellfin":
         if len(raw_text) < 4:
@@ -1918,6 +2185,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_submit_order(update, context)
         return
 
@@ -1928,6 +2196,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_withdraw(update, context)
         return
 
@@ -1938,6 +2207,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_my_all_orders(update, context)
         return
 
@@ -1948,6 +2218,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_search_order(update, context)
         return
 
@@ -1958,6 +2229,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_my_profile(update, context)
         return
 
@@ -1968,6 +2240,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_payment_method(update, context)
         return
 
@@ -1978,6 +2251,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_payment_history(update, context)
         return
 
@@ -1988,6 +2262,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_change_name(update, context)
         return
 
@@ -1998,6 +2273,7 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
         context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("bank_draft", None)
         await ref_handle_help(update, context)
         return
 

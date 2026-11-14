@@ -470,6 +470,9 @@ class FirestoreRepository:
             "nagad": None,
             "cellfin": None,
             "bank": None,
+            "bank_account_holder": None,
+            "bank_name": None,
+            "bank_account_number": None,
             "binance_uid": None,
             "binance_username": None,
         }
@@ -506,6 +509,49 @@ class FirestoreRepository:
         if doc_id not in self._mock_data["payment_methods"]:
             self._mock_data["payment_methods"][doc_id] = {}
         self._mock_data["payment_methods"][doc_id].update(payload)
+
+    def set_user_bank_account(
+        self,
+        telegram_id: int,
+        holder_name: str,
+        bank_name: str,
+        account_number: str,
+    ) -> None:
+        """Persists structured bank account details."""
+        doc_id = str(int(telegram_id))
+        bank_summary = f"{bank_name.strip()} - {account_number.strip()} ({holder_name.strip()})"
+        payload = {
+            "bank": bank_summary,
+            "bank_account_holder": holder_name.strip(),
+            "bank_name": bank_name.strip(),
+            "bank_account_number": account_number.strip(),
+            "updated_at": _get_utc_now_str(),
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("payment_methods").document(doc_id).set(payload, merge=True)
+            return
+
+        if doc_id not in self._mock_data["payment_methods"]:
+            self._mock_data["payment_methods"][doc_id] = {}
+        self._mock_data["payment_methods"][doc_id].update(payload)
+
+    def delete_user_bank_account(self, telegram_id: int) -> None:
+        """Deletes user's saved bank account details."""
+        doc_id = str(int(telegram_id))
+        payload = {
+            "bank": None,
+            "bank_account_holder": None,
+            "bank_name": None,
+            "bank_account_number": None,
+            "updated_at": _get_utc_now_str(),
+        }
+        if not self.use_mock and self.client is not None:
+            self.client.collection("payment_methods").document(doc_id).set(payload, merge=True)
+            return
+
+        if doc_id in self._mock_data["payment_methods"]:
+            for k in ("bank", "bank_account_holder", "bank_name", "bank_account_number"):
+                self._mock_data["payment_methods"][doc_id][k] = None
 
     def count_users(self) -> int:
         """Counts total registered users."""

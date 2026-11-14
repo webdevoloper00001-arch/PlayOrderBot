@@ -289,6 +289,9 @@ class UserService:
             "nagad": "",
             "cellfin": "",
             "bank": "",
+            "bank_account_holder": "",
+            "bank_name": "",
+            "bank_account_number": "",
         }
 
         # 1. Retrieve from Firestore first if available (authoritative persistence)
@@ -408,6 +411,148 @@ class UserService:
         # In-memory execution (testing/dev without DB)
         self._runtime_payment_methods[telegram_id] = dict(current)
         return True, "SUCCESS"
+
+    def save_user_bank_account(
+        self,
+        telegram_id: int,
+        holder_name: str,
+        bank_name: str,
+        account_number: str,
+    ) -> Tuple[bool, str]:
+        """Saves structured bank account credentials with cross-layer persistence."""
+        import json
+        tid = int(telegram_id)
+        holder = holder_name.strip()
+        b_name = bank_name.strip()
+        acct_no = account_number.strip()
+        bank_summary = f"{b_name} - {acct_no} ({holder})"
+
+        # 1. Update in-memory runtime store
+        current = self.get_user_payment_methods(tid)
+        current["bank"] = bank_summary
+        current["bank_account_holder"] = holder
+        current["bank_name"] = b_name
+        current["bank_account_number"] = acct_no
+        self._runtime_payment_methods[tid] = dict(current)
+
+        # 2. Firestore persistence
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.set_user_bank_account(tid, holder, b_name, acct_no)
+            except Exception as exc:
+                masked_acct = f"***{acct_no[-4:]}" if len(acct_no) >= 4 else "***"
+                logger.error("Firestore save_user_bank_account failed for user %s (%s): %s", tid, masked_acct, exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        # 3. SQLite persistence (if db is configured)
+        if self.db:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (key, value, updated_by, updated_at)
+                        VALUES (?, ?, 'USER', CURRENT_TIMESTAMP)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (f"user_methods_{tid}", json.dumps(current)),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET default_payment_method = 'Bank', default_wallet_number = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
+                        """,
+                        (bank_summary, tid),
+                    )
+            except Exception as exc:
+                logger.error("DB save_user_bank_account failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        masked_acct = f"***{acct_no[-4:]}" if len(acct_no) >= 4 else "***"
+        logger.info("Bank account successfully saved for user %s: Bank=%s, Acct=%s", tid, b_name, masked_acct)
+        return True, "SUCCESS"
+
+    def delete_user_bank_account(self, telegram_id: int) -> Tuple[bool, str]:
+        """Deletes user's saved bank account credentials across all persistence layers."""
+        import json
+        tid = int(telegram_id)
+        current = self.get_user_payment_methods(tid)
+        current["bank"] = ""
+        current["bank_account_holder"] = ""
+        current["bank_name"] = ""
+        current["bank_account_number"] = ""
+        self._runtime_payment_methods[tid] = dict(current)
+
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.delete_user_bank_account(tid)
+            except Exception as exc:
+                logger.error("Firestore delete_user_bank_account failed for user %s: %s", tid, exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        if self.db:
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO settings (key, value, updated_by, updated_at)
+                        VALUES (?, ?, 'USER', CURRENT_TIMESTAMP)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (f"user_methods_{tid}", json.dumps(current)),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET default_wallet_number = NULL, updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ? AND default_payment_method = 'Bank';
+                        """,
+                        (tid,),
+                    )
+            except Exception as exc:
+                logger.error("DB delete_user_bank_account failed: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}"
+
+        logger.info("Bank account deleted for user %s", tid)
+        return True, "SUCCESS"
+
+    def get_user_bank_account(self, telegram_id: int) -> Optional[Dict[str, str]]:
+        """Returns structured bank account details if configured, else None."""
+        methods = self.get_user_payment_methods(telegram_id)
+        acct_no = methods.get("bank_account_number") or ""
+        holder = methods.get("bank_account_holder") or ""
+        b_name = methods.get("bank_name") or ""
+        if acct_no or (holder and b_name):
+            return {
+                "holder_name": holder,
+                "bank_account_holder": holder,
+                "bank_name": b_name,
+                "account_number": acct_no,
+                "bank_account_number": acct_no,
+            }
+        bank_raw = methods.get("bank") or ""
+        if bank_raw and "," in bank_raw:
+            parts = [p.strip() for p in bank_raw.split(",")]
+            if len(parts) >= 3:
+                return {
+                    "bank_name": parts[0],
+                    "holder_name": parts[1],
+                    "bank_account_holder": parts[1],
+                    "account_number": parts[2],
+                    "bank_account_number": parts[2],
+                }
+        elif bank_raw and " - " in bank_raw:
+            import re
+            m = re.match(r"^(.*?)\s*-\s*(\d+)\s*\((.*?)\)$", bank_raw)
+            if m:
+                return {
+                    "bank_name": m.group(1).strip(),
+                    "account_number": m.group(2).strip(),
+                    "bank_account_number": m.group(2).strip(),
+                    "holder_name": m.group(3).strip(),
+                    "bank_account_holder": m.group(3).strip(),
+                }
+        return None
 
     def update_binance_details(
         self,

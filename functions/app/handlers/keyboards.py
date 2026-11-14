@@ -343,3 +343,48 @@ def get_broadcast_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
         [InlineKeyboardButton(get_message("btn_admin_broadcast_compose", lang), callback_data="admin:broadcast:compose")],
         [InlineKeyboardButton("⬅️ " + get_message("btn_admin_dashboard", lang), callback_data="admin:dashboard")],
     ])
+
+def get_bank_account_manage_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds inline keyboard for managing an existing saved bank account."""
+    buttons = [
+        [
+            InlineKeyboardButton("🗑️ Delete Bank Account", callback_data="bank:delete_prompt"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ Back to Payment Methods", callback_data="pay_method:menu"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_bank_delete_confirm_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds confirmation inline keyboard for deleting bank account."""
+    buttons = [
+        [
+            InlineKeyboardButton("🗑️ Yes, Delete", callback_data="bank:confirm_delete"),
+            InlineKeyboardButton("❌ No, Cancel", callback_data="bank:view"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_bank_confirm_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds confirmation inline keyboard for saving new bank account."""
+    buttons = [
+        [
+            InlineKeyboardButton("✅ Confirm", callback_data="bank:confirm_save"),
+            InlineKeyboardButton("❌ Cancel", callback_data="bank:cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_bank_cancel_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds single Cancel button for multi-step bank registration."""
+    buttons = [
+        [
+            InlineKeyboardButton("❌ Cancel", callback_data="bank:cancel"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
