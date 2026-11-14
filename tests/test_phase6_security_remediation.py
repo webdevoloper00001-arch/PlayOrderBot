@@ -20,7 +20,6 @@ from telegram.ext._utils.trackingdict import TrackingDict
 from bot import create_application
 from config import AppConfig
 from app.database.firestore_repo import FirestoreRepository
-from app.handlers.admin_handlers import admin_dashboard, admin_user_toggle_action, verify_admin
 from app.handlers.common import callback_router
 from app.handlers.user_handlers import (
     WITHDRAW_AMOUNT,
@@ -233,10 +232,8 @@ class TestSuspendedAccountEnforcement(unittest.TestCase):
         ok_p, _, _ = self.payout_service.request_payout(no_status_uid, 30000, "bKash", "01711223344", 30000, "upd_default_ok")
         self.assertTrue(ok_p)
 
-        # Admin unblocks suspended user 61001 via callback -> payout succeeds afterward
-        q = MagicMock(data=f"adm_user_toggle:{self.uid}", answer=AsyncMock(), edit_message_text=AsyncMock())
-        upd_adm = MagicMock(effective_user=MagicMock(id=9999), callback_query=q)
-        _drive_async_direct(admin_user_toggle_action(upd_adm, self._ctx()))
+        # Unblock user 61001 via service -> payout succeeds afterward
+        self.user_service.set_account_status(self.uid, "ACTIVE")
         self.assertEqual(self.repo.get_user_by_telegram_id(self.uid)["account_status"], "ACTIVE")
 
         ok_after, _, _ = self.payout_service.request_payout(self.uid, 30000, "bKash", "01711223344", 30000, "upd_after_unblock")
@@ -319,25 +316,6 @@ class TestAdminAuthorizationConsistency(unittest.TestCase):
             )
         )
         self.assertIn("Order not found", msg_none.reply_text.call_args[0][0])
-
-    def test_callback_admin_authorization_enforced(self):
-        cfg_ok = AppConfig(bot_token="123:TEST", admin_ids={9999})
-        cfg_empty = AppConfig(bot_token="123:TEST", admin_ids=set())
-
-        # Unauthorized callback attempt blocked cleanly
-        q_bad = MagicMock(data="admin:dashboard", answer=AsyncMock(), edit_message_text=AsyncMock())
-        m_bad = AsyncMock()
-        _drive_async_direct(callback_router(MagicMock(effective_user=MagicMock(id=1001), callback_query=q_bad, effective_message=m_bad), self._ctx(cfg_ok)))
-        q_bad.edit_message_text.assert_not_awaited()
-        m_bad.reply_text.assert_awaited_once()
-
-        # Empty config also denies 9999
-        self.assertFalse(verify_admin(MagicMock(effective_user=MagicMock(id=9999)), self._ctx(cfg_empty)))
-
-        # Authorized admin callback succeeds
-        q_good = MagicMock(data="admin:dashboard", answer=AsyncMock(), edit_message_text=AsyncMock())
-        _drive_async_direct(callback_router(MagicMock(effective_user=MagicMock(id=9999), callback_query=q_good, effective_message=None), self._ctx(cfg_ok)))
-        q_good.edit_message_text.assert_awaited_once()
 
 
 class TestWebhookAlignmentAndInitErrors(unittest.TestCase):

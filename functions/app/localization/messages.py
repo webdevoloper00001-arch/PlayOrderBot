@@ -58,27 +58,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "select_language": "🌐 অনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:\nPlease select your preferred language:",
         "language_changed": "✅ ভাষা সফলভাবে বাংলায় পরিবর্তন করা হয়েছে।",
 
-        "btn_admin_dashboard": "📊 ড্যাশবোর্ড",
-        "btn_admin_review_orders": "🔎 অর্ডার রিভিউ",
-        "btn_admin_manage_users": "👥 ইউজার ব্যবস্থাপনা",
-        "btn_admin_manage_payouts": "💸 পে-আউট ব্যবস্থাপনা",
-        "btn_admin_rates_rewards": "⚙️ রেট ও রিওয়ার্ড",
-        "btn_admin_reports": "📈 রিপোর্ট ও পরিসংখ্যান",
-        "btn_admin_audit_logs": "📜 অডিট লগস",
-        "btn_admin_bot_settings": "🛠️ বট সেটিংস",
-        "btn_admin_pending_queue": "⏳ পেন্ডিং কিউ",
-        "btn_admin_block_user": "🚫 ইউজার ব্লক/আনব্লক",
-        "btn_admin_maintenance_mode": "🚧 মেইনটেন্যান্স মোড",
-        "btn_admin_announcements": "📢 নোটিশ তৈরি",
-        "btn_admin_seller_stats": "📊 সেলার পরিসংখ্যান",
-        "btn_admin_export_reports": "📥 রিপোর্ট এক্সপোর্ট",
-        "btn_admin_broadcast": "📨 সার্বজনীন বার্তা",
-        "btn_admin_support_tickets": "🎫 সাপোর্ট টিকিট",
-        "btn_admin_disputes": "⚖️ বিরোধ নিষ্পত্তি",
-        "btn_admin_verify_user": "🛡️ ইউজার ভেরিফাই",
-        "btn_admin_commissions": "💰 কমিশন ও ফি",
-        "btn_admin_system_health": "🩺 সিস্টেম স্বাস্থ্য",
-        "btn_admin_exit": "🚪 অ্যাডমিন প্যানেল বন্ধ",
 
         "welcome": (
             "স্বাগতম, {name}! 👋\n\n"
@@ -305,16 +284,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "withdraw_error_amount": "❌ উত্তোলনের পরিমাণ ন্যূনতম সীমার কম অথবা উপলব্ধ ব্যালান্সের বেশি।",
         "withdraw_error_wallet": "❌ সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর প্রদান করুন।",
 
-        "admin_dashboard_text": (
-            "🛡️ **অ্যাডমিন কন্ট্রোল সেন্টার (Admin Dashboard)**\n\n"
-            "• মোট নিবন্ধিত ইউজার: **{total_users}**\n"
-            "• রিভিউয়ের জন্য পেন্ডিং অর্ডার: **{pending_orders}** টি\n"
-            "• পেন্ডিং পে-আউট রিকোয়েস্ট: **{pending_payouts}** টি\n"
-            "• সিস্টেম মোট প্রদত্ত রিওয়ার্ড: {total_credited_bdt} টাকা\n"
-            "• সিস্টেম মোট পরিশোধিত ক্যাশ: {total_paid_bdt} টাকা\n"
-            "• মেইনটেন্যান্স মোড: **{maintenance}**"
-        ),
-        "admin_access_denied": "⛔ দুঃখিত, এই প্যানেলটি শুধুমাত্র অনুমোদিত অ্যাডমিনিস্ট্রেটরদের জন্য সংরক্ষিত।",
         "maintenance_notice": "🚧 **সিস্টেম রক্ষণাবেক্ষণ চলছে**\n\nসাময়িক সময়ের জন্য নতুন অর্ডার জমা ও উত্তোলন বন্ধ রয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
 
         # Reference UI Clone Strings (Noman006Bot) - Bengali
@@ -429,13 +398,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "dispute_not_eligible": "❌ এই অর্ডারটির জন্য বিরোধ নিষ্পত্তি আবেদন প্রযোজ্য নয়। কেবল রিজেক্টেড বা বাতিলকৃত অর্ডারের ক্ষেত্রেই বিরোধ আবেদন করা যায়।",
         "dispute_not_found": "❌ সংশ্লিষ্ট অর্ডারটি খুঁজে পাওয়া যায়নি।",
 
-        "btn_admin_broadcast_compose": "✍️ নতুন বার্তা প্রস্তুত করুন",
-        "btn_admin_broadcast_confirm": "✅ নিশ্চিত ও প্রেরণ করুন",
-        "btn_admin_broadcast_cancel": "❌ বাতিল করুন",
-        "admin_broadcast_prompt": "📢 **সার্বজনীন বার্তা প্রস্তুতি (Admin Broadcast)**\n\nআপনি সকল নিবন্ধিত ব্যবহারকারীদের কাছে যে বার্তাটি প্রচার করতে চান তা লিখে পাঠান।\n\nবাতিল করতে /cancel লিখুন।",
-        "admin_broadcast_preview": "📢 **ব্রডকাস্ট বার্তা প্রিভিউ (Broadcast Preview):**\n\n---\n{text}\n---\n\n👥 **প্রাপক:** সকল সক্রিয় নিবন্ধিত ব্যবহারকারী\n⚠️ **নিরাপত্তা নিশ্চিতকরণ:** আপনি কি বার্তাটি সকলের কাছে পাঠাতে চান?",
-        "admin_broadcast_sent": "✅ **ব্রডকাস্ট সফলভাবে সম্পন্ন হয়েছে!**\n\n📤 সফল প্রেরণ: `{sent_count}`\n❌ ব্যর্থ প্রেরণ: `{failed_count}`\n👥 মোট লক্ষ্য: `{total_count}`",
-        "admin_broadcast_cancelled": "❌ ব্রডকাস্ট বার্তা প্রেরণ বাতিল করা হয়েছে।",
 
         "empty_list": "📭 এখানে প্রদর্শনের মতো কোনো তথ্য নেই।",
         "action_cancelled": "❌ আপনার চলমান কাজটি বাতিল করা হয়েছে।",
@@ -481,27 +443,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "select_language": "🌐 Please select your preferred language:\nঅনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:",
         "language_changed": "✅ Language has been successfully set to English.",
 
-        "btn_admin_dashboard": "📊 Dashboard",
-        "btn_admin_review_orders": "🔎 Review Orders",
-        "btn_admin_manage_users": "👥 Manage Users",
-        "btn_admin_manage_payouts": "💸 Manage Payouts",
-        "btn_admin_rates_rewards": "⚙️ Rates & Rewards",
-        "btn_admin_reports": "📈 Reports",
-        "btn_admin_audit_logs": "📜 Audit Logs",
-        "btn_admin_bot_settings": "🛠️ Bot Settings",
-        "btn_admin_pending_queue": "⏳ Pending Queue",
-        "btn_admin_block_user": "🚫 Block / Unblock",
-        "btn_admin_maintenance_mode": "🚧 Maintenance Mode",
-        "btn_admin_announcements": "📢 Announcements",
-        "btn_admin_seller_stats": "📊 Seller Statistics",
-        "btn_admin_export_reports": "📥 Export Reports",
-        "btn_admin_broadcast": "📨 Admin Broadcast",
-        "btn_admin_support_tickets": "🎫 Support Tickets",
-        "btn_admin_disputes": "⚖️ Manage Disputes",
-        "btn_admin_verify_user": "🛡️ Verify User",
-        "btn_admin_commissions": "💰 Manage Commissions",
-        "btn_admin_system_health": "🩺 System Health",
-        "btn_admin_exit": "🚪 Exit Admin Panel",
 
         "welcome": (
             "Welcome, {name}! 👋\n\n"
@@ -728,16 +669,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "withdraw_error_amount": "❌ The withdrawal amount is below the minimum threshold or exceeds your available balance.",
         "withdraw_error_wallet": "❌ Please enter a valid 11-digit Bangladeshi mobile number.",
 
-        "admin_dashboard_text": (
-            "🛡️ **Admin Control Center**\n\n"
-            "• Total Registered Users: **{total_users}**\n"
-            "• Pending Order Reviews: **{pending_orders}**\n"
-            "• Pending Payout Requests: **{pending_payouts}**\n"
-            "• Total Lifetime Rewards Credited: {total_credited_bdt} BDT\n"
-            "• Total Payouts Disbursed: {total_paid_bdt} BDT\n"
-            "• Maintenance Mode: **{maintenance}**"
-        ),
-        "admin_access_denied": "⛔ Access denied. This panel is strictly restricted to authorized administrators.",
         "maintenance_notice": "🚧 **System Maintenance in Progress**\n\nNew order submissions and withdrawal requests are temporarily paused. Please try again shortly.",
 
         # Reference UI Clone Strings (Noman006Bot)
@@ -852,13 +783,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "dispute_not_eligible": "❌ A dispute can only be filed for rejected or expired orders.",
         "dispute_not_found": "❌ The specified order was not found.",
 
-        "btn_admin_broadcast_compose": "✍️ Compose New Broadcast",
-        "btn_admin_broadcast_confirm": "✅ Confirm & Send",
-        "btn_admin_broadcast_cancel": "❌ Cancel",
-        "admin_broadcast_prompt": "📢 **Compose Admin Broadcast**\n\nPlease type the announcement message you wish to broadcast to all registered users.\n\nType /cancel to abort.",
-        "admin_broadcast_preview": "📢 **Broadcast Message Preview:**\n\n---\n{text}\n---\n\n👥 **Recipients:** All registered active users\n⚠️ **Confirmation:** Are you sure you want to broadcast this message to everyone?",
-        "admin_broadcast_sent": "✅ **Broadcast Completed Successfully!**\n\n📤 Sent: `{sent_count}`\n❌ Failed: `{failed_count}`\n👥 Total Target: `{total_count}`",
-        "admin_broadcast_cancelled": "❌ Broadcast cancelled.",
 
         "empty_list": "📭 No records found.",
         "action_cancelled": "❌ The active action has been cancelled.",
@@ -904,27 +828,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "select_language": "🌐 请选择您的首选语言 / Please select your preferred language:",
         "language_changed": "✅ 语言已成功设置为简体中文。",
 
-        "btn_admin_dashboard": "📊 控制面板",
-        "btn_admin_review_orders": "🔎 审核订单",
-        "btn_admin_manage_users": "👥 用户管理",
-        "btn_admin_manage_payouts": "💸 提现管理",
-        "btn_admin_rates_rewards": "⚙️ 费率与奖励",
-        "btn_admin_reports": "📈 数据报表",
-        "btn_admin_audit_logs": "📜 审计日志",
-        "btn_admin_bot_settings": "🛠️ 系统设置",
-        "btn_admin_pending_queue": "⏳ 待办队列",
-        "btn_admin_block_user": "🚫 封禁/解封",
-        "btn_admin_maintenance_mode": "🚧 维护模式",
-        "btn_admin_announcements": "📢 发布公告",
-        "btn_admin_seller_stats": "📊 卖家统计",
-        "btn_admin_export_reports": "📥 导出报表",
-        "btn_admin_broadcast": "📨 全员广播",
-        "btn_admin_support_tickets": "🎫 客服工单",
-        "btn_admin_disputes": "⚖️ 申诉处理",
-        "btn_admin_verify_user": "🛡️ 认证用户",
-        "btn_admin_commissions": "💰 手续费管理",
-        "btn_admin_system_health": "🩺 系统健康",
-        "btn_admin_exit": "🚪 退出管理后台",
 
         "welcome": (
             "欢迎，{name}！👋\n\n"
@@ -1108,16 +1011,6 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "withdraw_error_amount": "❌ 提现金额低于最低限制或超过可用余额。",
         "withdraw_error_wallet": "❌ 请输入有效的 11 位孟加拉手机号码。",
 
-        "admin_dashboard_text": (
-            "🛡️ **管理员控制中心**\n\n"
-            "• 注册用户总数：**{total_users}**\n"
-            "• 待审核订单：**{pending_orders}** 笔\n"
-            "• 待处理提现：**{pending_payouts}** 笔\n"
-            "• 平台累计已发奖励：{total_credited_bdt} BDT\n"
-            "• 平台累计已付现金：{total_paid_bdt} BDT\n"
-            "• 维护模式状态：**{maintenance}**"
-        ),
-        "admin_access_denied": "⛔ 权限不足。此控制面板仅限授权管理员访问。",
         "maintenance_notice": "🚧 **系统维护中**\n\n系统正在维护升级，新订单提交与提现功能暂时关闭，请稍后再试。",
 
         "empty_list": "📭 暂无记录。",

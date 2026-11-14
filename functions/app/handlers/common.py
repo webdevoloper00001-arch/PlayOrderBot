@@ -1,7 +1,7 @@
 """
 Common Telegram bot handlers for PlayOrderBot.
 Integrates user auto-registration, language persistence, referral capture,
-and centralized callback routing for all 16 user and 20 admin operations.
+and centralized callback routing for user operations.
 """
 
 import logging
@@ -14,7 +14,6 @@ from app.handlers.keyboards import (
     get_reference_reply_keyboard,
     get_language_keyboard,
     get_back_to_menu_keyboard,
-    get_admin_dashboard_keyboard,
 )
 from app.services.user_service import UserService
 from app.handlers.user_handlers import (
@@ -41,32 +40,6 @@ from app.handlers.user_handlers import (
     ref_payment_history_callback,
     ref_help_tutorial_callback,
     ref_dispute_button_callback,
-)
-from app.handlers.admin_handlers import (
-    admin_dashboard,
-    admin_review_orders,
-    admin_manage_payouts,
-    admin_manage_users,
-    admin_maintenance_toggle,
-    admin_system_health,
-    admin_audit_logs,
-    admin_export_reports,
-    admin_pending_queue,
-    admin_rates_rewards,
-    admin_commissions,
-    admin_seller_stats,
-    admin_bot_settings,
-    admin_reports,
-    admin_announcements,
-    admin_broadcast,
-    admin_broadcast_compose,
-    admin_broadcast_confirm,
-    admin_broadcast_cancel,
-    admin_support_tickets,
-    admin_disputes,
-    admin_order_decision,
-    admin_payout_decision,
-    admin_user_toggle_action,
 )
 
 logger = logging.getLogger("PlayOrderBot.Handlers.Common")
@@ -180,13 +153,8 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
 
-async def admin_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handles /admin command with strict numeric Telegram ID authorization."""
-    await admin_dashboard(update, context)
-
-
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Central router for all user and admin inline keyboard callbacks."""
+    """Central router for user inline keyboard callbacks."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -249,7 +217,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await ref_orders_pdf_callback(update, context)
         return
 
-    if data.startswith("pay_method:"):
+    if data.startswith("pay_method:") or data.startswith("bank:"):
         await ref_payment_method_callback(update, context)
         return
 
@@ -288,60 +256,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await user_screen_map[data](update, context)
         return
 
-    # 4. Admin Feature Screens & Operations (All 20 Admin operations mapped)
-    if data.startswith("admin:"):
-        admin_map = {
-            "admin:dashboard": admin_dashboard,
-            "admin:review_orders": admin_review_orders,
-            "admin:manage_payouts": admin_manage_payouts,
-            "admin:manage_users": admin_manage_users,
-            "admin:maintenance_mode": admin_maintenance_toggle,
-            "admin:system_health": admin_system_health,
-            "admin:audit_logs": admin_audit_logs,
-            "admin:export_reports": admin_export_reports,
-            "admin:pending_queue": admin_pending_queue,
-            "admin:block_user": admin_manage_users,
-            "admin:verify_user": admin_manage_users,
-            "admin:seller_stats": admin_seller_stats,
-            "admin:rates_rewards": admin_rates_rewards,
-            "admin:commissions": admin_commissions,
-            "admin:bot_settings": admin_bot_settings,
-            "admin:reports": admin_reports,
-            "admin:announcements": admin_announcements,
-            "admin:broadcast": admin_broadcast,
-            "admin:support_tickets": admin_support_tickets,
-            "admin:disputes": admin_disputes,
-        }
-        if data in admin_map:
-            await admin_map[data](update, context)
-            return
-
-        if data.startswith("admin:broadcast:"):
-            sub = data.split("admin:broadcast:")[1]
-            if sub == "compose":
-                await admin_broadcast_compose(update, context)
-                return
-            elif sub == "confirm":
-                await admin_broadcast_confirm(update, context)
-                return
-            elif sub == "cancel":
-                await admin_broadcast_cancel(update, context)
-                return
-
     if data.startswith("dispute:order:"):
         await ref_dispute_button_callback(update, context)
-        return
-
-    if data.startswith("adm_appr_ord:") or data.startswith("adm_rej_ord:") or data.startswith("adm_ref_ord:"):
-        await admin_order_decision(update, context)
-        return
-
-    if data.startswith("adm_pay_done:") or data.startswith("adm_pay_rej:"):
-        await admin_payout_decision(update, context)
-        return
-
-    if data.startswith("adm_user_toggle:") or data.startswith("adm_user_verify:"):
-        await admin_user_toggle_action(update, context)
         return
 
     logger.warning("Unrouted callback query: %s", data)

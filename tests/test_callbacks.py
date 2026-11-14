@@ -1,6 +1,6 @@
 """
 Automated callback verification test suite.
-Validates that every single button in the 16 User and 20 Admin keyboards,
+Validates that every single button in user keyboards,
 as well as all 10 language switcher buttons, are wired to real handlers in the central router.
 """
 
@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 from app.handlers.keyboards import (
     get_main_menu_keyboard,
-    get_admin_dashboard_keyboard,
     get_language_keyboard,
 )
 from app.handlers.common import callback_router
@@ -51,42 +50,6 @@ class TestCallbacks(unittest.TestCase):
         }
 
         self.assertEqual(set(user_callbacks), expected_callbacks)
-
-    def test_all_admin_callbacks_have_routes(self):
-        """Verifies that all 20 operational buttons in the admin dashboard have mapped targets."""
-        kb = get_admin_dashboard_keyboard("en")
-        admin_callbacks = []
-        for row in kb.inline_keyboard:
-            for btn in row:
-                if btn.callback_data != "menu:main":
-                    admin_callbacks.append(btn.callback_data)
-
-        self.assertEqual(len(admin_callbacks), 20)
-
-        expected_admin_callbacks = {
-            "admin:dashboard",
-            "admin:review_orders",
-            "admin:manage_users",
-            "admin:manage_payouts",
-            "admin:rates_rewards",
-            "admin:reports",
-            "admin:audit_logs",
-            "admin:bot_settings",
-            "admin:pending_queue",
-            "admin:block_user",
-            "admin:maintenance_mode",
-            "admin:announcements",
-            "admin:seller_stats",
-            "admin:export_reports",
-            "admin:broadcast",
-            "admin:support_tickets",
-            "admin:disputes",
-            "admin:verify_user",
-            "admin:commissions",
-            "admin:system_health",
-        }
-
-        self.assertEqual(set(admin_callbacks), expected_admin_callbacks)
 
     def test_all_10_language_callbacks_generated(self):
         """Verifies that get_language_keyboard generates callbacks for all 10 supported languages."""

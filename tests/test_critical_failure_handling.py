@@ -27,7 +27,6 @@ from app.services.payout_service import PayoutService
 from app.services.settings_service import SettingsService, AuditService
 from app.services.gpc_coupon_service import GpcCouponService
 from app.services.google_play_service import GooglePlayService
-from app.handlers.admin_handlers import admin_order_decision, admin_payout_decision
 from app.handlers.user_handlers import ref_handle_name_change_input, ref_handle_payment_method_input
 
 
@@ -168,67 +167,6 @@ class TestCriticalFirestoreFailureHandling(unittest.TestCase):
             ok, reason = self.order_service.admin_review_order("ORD-REV-1", 9999, "APPROVE")
             self.assertFalse(ok)
             self.assertIn("PERSISTENCE_ERROR", reason)
-
-    # -------------------------------------------------------------------------
-    # 4. ADMIN TELEGRAM HANDLERS: NO FALSE CONFIRMATION ON FAILURE
-    # -------------------------------------------------------------------------
-
-    def test_admin_order_decision_shows_failure_on_service_rejection(self):
-        """When order service returns failure, admin_order_decision edits message to show action failed error."""
-        mock_query = AsyncMock()
-        mock_query.data = "adm_ref_ord:ORD-FAIL-1"
-        mock_query.answer = AsyncMock()
-        mock_query.edit_message_text = AsyncMock()
-
-        mock_update = MagicMock()
-        mock_update.callback_query = mock_query
-        mock_update.effective_user = MagicMock(id=999999, username="bot_admin")
-
-        mock_context = MagicMock()
-        mock_context.bot_data = {
-            "order_service": self.order_service,
-            "settings_service": self.settings_service,
-            "audit_service": self.audit_service,
-            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
-        }
-
-        with patch("app.handlers.admin_handlers.verify_admin", return_value=True):
-            with patch.object(self.order_service, "process_order_refund", return_value=(False, "ORDER_NOT_FOUND", None)):
-                run_async(admin_order_decision(mock_update, mock_context))
-
-                mock_query.edit_message_text.assert_called_once()
-                call_args = mock_query.edit_message_text.call_args[0][0]
-                self.assertIn("অর্ডার প্রসেস ব্যর্থ হয়েছে", call_args)
-                self.assertIn("ORDER_NOT_FOUND", call_args)
-                self.assertNotIn("Refunded successfully", call_args)
-
-    def test_admin_payout_decision_shows_failure_on_service_rejection(self):
-        """When payout service returns failure, admin_payout_decision edits message to show failure error."""
-        mock_query = AsyncMock()
-        mock_query.data = "adm_pay_done:PAY-FAIL-1"
-        mock_query.answer = AsyncMock()
-        mock_query.edit_message_text = AsyncMock()
-
-        mock_update = MagicMock()
-        mock_update.callback_query = mock_query
-        mock_update.effective_user = MagicMock(id=999999, username="bot_admin")
-
-        mock_context = MagicMock()
-        mock_context.bot_data = {
-            "payout_service": self.payout_service,
-            "audit_service": self.audit_service,
-            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
-        }
-
-        with patch("app.handlers.admin_handlers.verify_admin", return_value=True):
-            with patch.object(self.payout_service, "admin_process_payout", return_value=(False, "PERSISTENCE_ERROR: Firestore timeout")):
-                run_async(admin_payout_decision(mock_update, mock_context))
-
-                mock_query.edit_message_text.assert_called_once()
-                call_args = mock_query.edit_message_text.call_args[0][0]
-                self.assertIn("পে-আউট প্রসেস ব্যর্থ হয়েছে", call_args)
-                self.assertIn("PERSISTENCE_ERROR: Firestore timeout", call_args)
-                self.assertNotIn("Marked as PAID", call_args)
 
     # -------------------------------------------------------------------------
     # 5. USER TELEGRAM HANDLERS: NO FALSE CONFIRMATION ON FAILURE

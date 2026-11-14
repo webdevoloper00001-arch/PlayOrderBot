@@ -32,7 +32,6 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.database.connection import Database
-from app.handlers.admin_handlers import admin_dashboard
 from app.handlers.common import callback_router, menu_handler, start_handler
 from app.handlers.keyboards import (
     get_help_tutorial_keyboard,
@@ -630,17 +629,6 @@ class TestReferenceUIClone(unittest.TestCase):
         # Awaiting state must be cleared and withdraw screen presented
         self.assertFalse(ctx.user_data.get("awaiting_order_id"))
         mock_msg.reply_text.assert_awaited_once()
-
-    def test_20_admin_compatibility_and_database_free(self):
-        """20. Admin dashboard (/admin) remains strictly accessible and operational without database changes."""
-        mock_msg = AsyncMock()
-        mock_update = MagicMock(callback_query=None, effective_user=MagicMock(id=9999, username="admin"), effective_message=mock_msg)
-        ctx = self._get_context()
-
-        run_async(admin_dashboard(mock_update, ctx))
-        mock_msg.reply_text.assert_awaited_once()
-        text = mock_msg.reply_text.call_args[0][0]
-        self.assertIn("Admin Control Center", text)
 
     def test_21_user_service_in_memory_runtime_without_database(self):
         """21. UserService operates in-memory for payment methods and names without any DB dependency."""

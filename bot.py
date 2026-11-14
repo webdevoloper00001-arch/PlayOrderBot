@@ -6,7 +6,7 @@ Features:
 - Thread-safe SQLite persistence with WAL mode & foreign keys
 - Services for Users, Orders, Immutable Ledger, and Manual Payouts
 - ConversationHandlers for Order Submission and bKash/Nagad Withdrawals
-- Centralized bilingual routing for all 16 User and 20 Admin buttons
+- Centralized bilingual routing for user features
 - Secure error handling and secret protection
 """
 
@@ -41,7 +41,6 @@ from app.handlers.common import (
     menu_handler,
     language_handler,
     cancel_handler,
-    admin_handler,
     callback_router,
 )
 from app.health_server import start_health_server, stop_health_server
@@ -255,7 +254,6 @@ def create_application(firestore_repo: Optional[Any] = None, is_webhook: bool = 
     application.add_handler(CommandHandler("menu", menu_handler))
     application.add_handler(CommandHandler("language", language_handler))
     application.add_handler(CommandHandler("cancel", cancel_handler))
-    application.add_handler(CommandHandler("admin", admin_handler))
 
     # 4. Central Callback Router & Reference UI Text Message Router
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ref_handle_menu_text_message))

@@ -7,7 +7,6 @@ import unittest
 from app.localization.messages import MESSAGES, SUPPORTED_LANGUAGES, get_message
 from app.handlers.keyboards import (
     get_main_menu_keyboard,
-    get_admin_dashboard_keyboard,
     get_language_keyboard,
     LANGUAGE_OPTIONS,
 )
@@ -76,13 +75,9 @@ class TestLocalization(unittest.TestCase):
         Verify that a key missing in a partial language dictionary
         cleanly falls back to English, then Bengali.
         """
-        # "admin_dashboard_text" might not be translated in Hindi/Urdu,
-        # but calling get_message should not return raw bracket or raise KeyError.
-        val = get_message("admin_dashboard_text", "hi", total_users=5, pending_orders=2,
-                          pending_payouts=1, total_credited_bdt="100.00", total_paid_bdt="50.00",
-                          maintenance="No")
+        val = get_message("btn_help_rules", "hi")
         self.assertTrue(len(val) > 0)
-        self.assertNotIn("[admin_dashboard_text]", val)
+        self.assertNotIn("[btn_help_rules]", val)
 
     def test_get_message_fallback_for_unknown_key(self):
         msg = get_message("non_existent_key_12345", "bn")
@@ -120,13 +115,6 @@ class TestLocalization(unittest.TestCase):
                 "menu:help_rules",
             ]
             self.assertEqual(callbacks, expected_callbacks)
-
-    def test_admin_dashboard_keyboard_structure(self):
-        """Verifies that all 20 required Admin buttons + Exit button are present."""
-        for lang in ("bn", "en", "zh"):
-            kb = get_admin_dashboard_keyboard(lang)
-            total_buttons = sum(len(row) for row in kb.inline_keyboard)
-            self.assertEqual(total_buttons, 21)
 
     def test_language_keyboard_options_count(self):
         """Verify LANGUAGE_OPTIONS has all 10 languages."""

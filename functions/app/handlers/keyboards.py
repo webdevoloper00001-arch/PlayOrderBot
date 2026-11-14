@@ -1,6 +1,6 @@
 """
 Inline keyboard builders for PlayOrderBot.
-Provides complete bilingual layouts for all 16 User and 20 Admin features.
+Provides complete bilingual layouts for user features.
 """
 
 from telegram import (
@@ -47,7 +47,13 @@ def get_reference_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
             KeyboardButton(get_message("btn_ref_help", lang)),
         ],
     ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
+        selective=False,
+    )
 
 
 def get_orders_report_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
@@ -205,62 +211,6 @@ def get_help_rules_back_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def get_admin_dashboard_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
-    """Builds the complete 20-button Administrative Control Center."""
-    buttons = [
-        # Queue & Reviews
-        [
-            InlineKeyboardButton(get_message("btn_admin_dashboard", lang), callback_data="admin:dashboard"),
-            InlineKeyboardButton(get_message("btn_admin_pending_queue", lang), callback_data="admin:pending_queue"),
-        ],
-        [
-            InlineKeyboardButton(get_message("btn_admin_review_orders", lang), callback_data="admin:review_orders"),
-            InlineKeyboardButton(get_message("btn_admin_manage_payouts", lang), callback_data="admin:manage_payouts"),
-        ],
-        # Users & Security
-        [
-            InlineKeyboardButton(get_message("btn_admin_manage_users", lang), callback_data="admin:manage_users"),
-            InlineKeyboardButton(get_message("btn_admin_block_user", lang), callback_data="admin:block_user"),
-        ],
-        [
-            InlineKeyboardButton(get_message("btn_admin_verify_user", lang), callback_data="admin:verify_user"),
-            InlineKeyboardButton(get_message("btn_admin_seller_stats", lang), callback_data="admin:seller_stats"),
-        ],
-        # System & Financial Configuration
-        [
-            InlineKeyboardButton(get_message("btn_admin_rates_rewards", lang), callback_data="admin:rates_rewards"),
-            InlineKeyboardButton(get_message("btn_admin_commissions", lang), callback_data="admin:commissions"),
-        ],
-        [
-            InlineKeyboardButton(get_message("btn_admin_bot_settings", lang), callback_data="admin:bot_settings"),
-            InlineKeyboardButton(get_message("btn_admin_maintenance_mode", lang), callback_data="admin:maintenance_mode"),
-        ],
-        # Reports & Analytics
-        [
-            InlineKeyboardButton(get_message("btn_admin_reports", lang), callback_data="admin:reports"),
-            InlineKeyboardButton(get_message("btn_admin_export_reports", lang), callback_data="admin:export_reports"),
-        ],
-        [
-            InlineKeyboardButton(get_message("btn_admin_audit_logs", lang), callback_data="admin:audit_logs"),
-            InlineKeyboardButton(get_message("btn_admin_system_health", lang), callback_data="admin:system_health"),
-        ],
-        # Communications & Support
-        [
-            InlineKeyboardButton(get_message("btn_admin_announcements", lang), callback_data="admin:announcements"),
-            InlineKeyboardButton(get_message("btn_admin_broadcast", lang), callback_data="admin:broadcast"),
-        ],
-        [
-            InlineKeyboardButton(get_message("btn_admin_support_tickets", lang), callback_data="admin:support_tickets"),
-            InlineKeyboardButton(get_message("btn_admin_disputes", lang), callback_data="admin:disputes"),
-        ],
-        # Close / Return
-        [
-            InlineKeyboardButton(get_message("btn_admin_exit", lang), callback_data="menu:main"),
-        ],
-    ]
-    return InlineKeyboardMarkup(buttons)
-
-
 LANGUAGE_OPTIONS = [
     ("bn", "বাংলা 🇧🇩"),
     ("en", "English 🇺🇸"),
@@ -308,17 +258,6 @@ def get_back_to_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def get_admin_back_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
-    """Back button returning to the Admin Dashboard."""
-    buttons = [
-        [
-            InlineKeyboardButton("⬅️ " + get_message("btn_admin_dashboard", lang), callback_data="admin:dashboard"),
-            InlineKeyboardButton(get_message("btn_main_menu", lang), callback_data="menu:main"),
-        ],
-    ]
-    return InlineKeyboardMarkup(buttons)
-
-
 def get_file_dispute_keyboard(order_code: str, lang: str = "en") -> InlineKeyboardMarkup:
     """Builds inline keyboard allowing a user to file a dispute on a rejected or expired order."""
     btn_text = get_message("btn_file_dispute", lang)
@@ -326,23 +265,6 @@ def get_file_dispute_keyboard(order_code: str, lang: str = "en") -> InlineKeyboa
         [InlineKeyboardButton(btn_text, callback_data=f"dispute:order:{order_code}")],
     ])
 
-
-def get_broadcast_preview_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
-    """Builds confirmation inline keyboard for admin broadcast."""
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(get_message("btn_admin_broadcast_confirm", lang), callback_data="admin:broadcast:confirm"),
-            InlineKeyboardButton(get_message("btn_admin_broadcast_cancel", lang), callback_data="admin:broadcast:cancel"),
-        ]
-    ])
-
-
-def get_broadcast_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
-    """Builds entrypoint keyboard for admin broadcast dashboard."""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(get_message("btn_admin_broadcast_compose", lang), callback_data="admin:broadcast:compose")],
-        [InlineKeyboardButton("⬅️ " + get_message("btn_admin_dashboard", lang), callback_data="admin:dashboard")],
-    ])
 
 def get_bank_account_manage_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     """Builds inline keyboard for managing an existing saved bank account."""
@@ -387,4 +309,3 @@ def get_bank_cancel_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
         ],
     ]
     return InlineKeyboardMarkup(buttons)
-

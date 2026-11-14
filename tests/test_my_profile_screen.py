@@ -306,10 +306,8 @@ class TestMyProfileScreen(unittest.TestCase):
         _, kwargs = mock_query.edit_message_text.call_args
         reply_markup = kwargs.get("reply_markup")
 
-        # Verify Back to Main Menu button is present
-        self.assertIsNotNone(reply_markup)
-        back_button = reply_markup.inline_keyboard[0][0]
-        self.assertEqual(back_button.callback_data, "menu:main")
+        # Verify Back to Main Menu button is removed from My Profile screen
+        self.assertIsNone(reply_markup)
 
         # Verify Main Menu restores full 12-button keyboard
         main_kb = get_main_menu_keyboard("en")
@@ -340,6 +338,46 @@ class TestMyProfileScreen(unittest.TestCase):
         # 4. Default USD-BDT rate remains 60.0
         default_usd_rate = self.settings_service.get_float("default_usd_bdt_rate", 60.0)
         self.assertEqual(default_usd_rate, 60.0)
+
+    def test_15_profile_reply_keyboard_persistence_and_no_main_menu_button(self):
+        """15. Verify My Profile sends persistent ReplyKeyboardMarkup without any 🏠 Main Menu button."""
+        from telegram import ReplyKeyboardMarkup
+        from app.handlers.user_handlers import ref_handle_my_profile
+
+        mock_tg_user = MagicMock(id=987654321, username="crypto_trader", full_name="Alice Trader")
+        mock_msg = AsyncMock()
+        mock_update = MagicMock(
+            callback_query=None,
+            effective_user=mock_tg_user,
+            effective_message=mock_msg,
+        )
+        mock_context = MagicMock()
+        mock_context.user_data = {"lang": "en"}
+        mock_context.bot_data = {
+            "user_service": self.user_service,
+            "order_service": self.order_service,
+            "ledger_service": self.ledger_service,
+            "payout_service": self.payout_service,
+            "settings_service": self.settings_service,
+        }
+
+        run_async(ref_handle_my_profile(mock_update, mock_context))
+
+        mock_msg.reply_text.assert_awaited()
+        _, kwargs = mock_msg.reply_text.call_args
+        reply_markup = kwargs.get("reply_markup")
+
+        self.assertIsInstance(reply_markup, ReplyKeyboardMarkup)
+        self.assertTrue(reply_markup.resize_keyboard)
+        self.assertTrue(reply_markup.is_persistent)
+        self.assertFalse(reply_markup.one_time_keyboard)
+        self.assertFalse(reply_markup.selective)
+
+        # Confirm 🏠 Main Menu button is NOT present in any row of the reply keyboard
+        button_texts = [btn.text for row in reply_markup.keyboard for btn in row]
+        for t in button_texts:
+            self.assertNotIn("Main Menu", t)
+            self.assertNotIn("প্রধান মেনু", t)
 
 
 if __name__ == "__main__":

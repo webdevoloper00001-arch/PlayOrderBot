@@ -87,21 +87,6 @@ def parse_withdrawal_bdt_to_paisa(raw_text: str) -> Optional[int]:
     return int((dec * Decimal("100")).to_integral_exact())
 
 
-def _is_config_admin(config: Any, telegram_id: int) -> bool:
-    """Checks central AppConfig.is_admin(telegram_id) safely without accepting mock side-effects."""
-    if config is None:
-        return False
-    is_admin_fn = getattr(config, "is_admin", None)
-    if callable(is_admin_fn):
-        res = is_admin_fn(telegram_id)
-        if isinstance(res, bool):
-            return res
-    admin_ids = getattr(config, "admin_ids", None)
-    if isinstance(admin_ids, (set, frozenset, list, tuple)):
-        return int(telegram_id) in admin_ids
-    return False
-
-
 def _get_suspended_notice(lang: str) -> str:
     """Returns localized suspended-account notice matching PlayOrderBot style."""
     if lang == "bn":
@@ -241,11 +226,14 @@ async def show_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         binance_uid_display=binance_uid_display,
         binance_username_display=binance_username_display,
     )
-    reply_markup = get_back_to_menu_keyboard(lang)
     if query:
-        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        await query.edit_message_text(text, reply_markup=None, parse_mode="Markdown")
     elif update.effective_message:
-        await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+        await update.effective_message.reply_text(
+            text,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
 
 
 async def show_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -819,8 +807,6 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     lang = get_user_lang(update, context)
     context.user_data["awaiting_dispute_reason"] = False
-    context.user_data["awaiting_broadcast_message"] = False
-    context.user_data.pop("pending_broadcast_text", None)
     if update.effective_message and update.effective_message.text:
         msg_text = update.effective_message.text.strip()
         if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
@@ -1549,7 +1535,7 @@ async def ref_handle_search_order_input(update: Update, context: ContextTypes.DE
     order = os.search_order(query_text)
 
     # Privacy Enforcement: ordinary users can only see their own orders
-    is_admin = _is_config_admin(config, user.id)
+    is_admin = bool(config and callable(getattr(config, "is_admin", None)) and config.is_admin(user.id))
     if order and (order["user_id"] == profile["id"] or is_admin):
         oid = order.get("order_id_normalized") or order.get("order_code")
         uname = order.get("username") or "N/A"
@@ -2184,7 +2170,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_submit_order(update, context)
         return
@@ -2195,7 +2180,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_withdraw(update, context)
         return
@@ -2206,7 +2190,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_my_all_orders(update, context)
         return
@@ -2217,7 +2200,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_search_order(update, context)
         return
@@ -2228,7 +2210,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_my_profile(update, context)
         return
@@ -2239,7 +2220,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_payment_method(update, context)
         return
@@ -2250,7 +2230,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_payment_history(update, context)
         return
@@ -2261,7 +2240,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_change_name(update, context)
         return
@@ -2272,7 +2250,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
         context.user_data["awaiting_dispute_reason"] = False
-        context.user_data["awaiting_broadcast_message"] = False
         context.user_data.pop("bank_draft", None)
         await ref_handle_help(update, context)
         return
@@ -2280,11 +2257,6 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
     # Priority 2: Check active input state
     if context.user_data.get("awaiting_dispute_reason"):
         await ref_handle_dispute_reason_input(update, context)
-        return
-
-    if context.user_data.get("awaiting_broadcast_message"):
-        from app.handlers.admin_handlers import admin_broadcast_message_input
-        await admin_broadcast_message_input(update, context)
         return
 
     if context.user_data.get("awaiting_order_id"):

@@ -1,22 +1,14 @@
 """
-Comprehensive test suite for Phase 2: File Dispute UI & Admin Broadcast.
+Comprehensive test suite for File Dispute UI.
 
 Covers:
-Task A - File Dispute:
  1. File Dispute button presented on rejected order (submission and search).
  2. Dispute callback prompts user for reason with localized message.
  3. Dispute reason submission creates dispute, updates order document, and logs audit event.
  4. Duplicate dispute prevention for the same order.
  5. Unauthorized user cannot file dispute on another user's order.
  6. Clean cancellation via /cancel or menu button.
-
-Task B - Admin Broadcast:
- 7. Non-admin users are strictly blocked from all broadcast operations.
- 8. Admin broadcast compose prompts for broadcast message.
- 9. Admin broadcast input shows message preview with confirmation requirement.
-10. Admin broadcast confirmation sends to all registered users and reports sent/failed counts.
-11. Broadcast delivery errors are safely caught and reflected in failure statistics.
-12. Admin broadcast cancellation aborts cleanly.
+ 7. Central callback_router dispatches dispute callback.
 """
 
 from decimal import Decimal
@@ -32,13 +24,6 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 from app.database.connection import Database
 from app.database.firestore_repo import FirestoreRepository
-from app.handlers.admin_handlers import (
-    admin_broadcast,
-    admin_broadcast_cancel,
-    admin_broadcast_compose,
-    admin_broadcast_confirm,
-    admin_broadcast_message_input,
-)
 from app.handlers.common import callback_router
 from app.handlers.user_handlers import (
     ref_dispute_button_callback,
@@ -351,176 +336,16 @@ class TestPhase2DisputeAndBroadcast(unittest.TestCase):
         msg = mock_query.message.reply_text.call_args[0][0]
         self.assertIn("খুঁজে পাওয়া যায়নি", msg)
 
-    # =========================================================================
-    # TASK B: ADMIN BROADCAST TESTS
-    # =========================================================================
-
-    def test_06_non_admin_cannot_access_broadcast(self):
-        """6. Non-admin users are strictly rejected from all broadcast endpoints."""
+    def test_06_dispute_callback_routing_in_central_router(self):
+        """6. Central callback_router correctly dispatches dispute sub-actions."""
         ctx = self._get_context()
-        mock_query = AsyncMock()
-        mock_query.data = "admin:broadcast"
-        # Non-admin user
         mock_user = MagicMock(id=self.user_id, username="normal_user")
-        mock_update = MagicMock(effective_user=mock_user, callback_query=mock_query)
 
-        run_async(admin_broadcast(mock_update, ctx))
-        mock_query.edit_message_text.assert_not_awaited()
-
-        # Non-admin trying compose
-        mock_query.data = "admin:broadcast:compose"
-        run_async(admin_broadcast_compose(mock_update, ctx))
-        self.assertNotIn("awaiting_broadcast_message", ctx.user_data)
-
-        # Non-admin trying confirm
-        mock_query.data = "admin:broadcast:confirm"
-        run_async(admin_broadcast_confirm(mock_update, ctx))
-        ctx.bot.send_message.assert_not_awaited()
-
-    def test_07_admin_broadcast_compose_prompts_message(self):
-        """7. Admin clicking broadcast compose sets state and prompts for message text."""
-        ctx = self._get_context()
-        mock_query = AsyncMock()
-        mock_query.data = "admin:broadcast:compose"
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-        mock_update = MagicMock(effective_user=mock_admin, callback_query=mock_query)
-
-        run_async(admin_broadcast_compose(mock_update, ctx))
-
-        self.assertTrue(ctx.user_data.get("awaiting_broadcast_message"))
-        mock_query.edit_message_text.assert_awaited_once()
-        prompt = mock_query.edit_message_text.call_args[0][0]
-        self.assertIn("সার্বজনীন বার্তা প্রস্তুতি", prompt)
-
-    def test_08_admin_broadcast_message_input_shows_preview_and_requires_confirmation(self):
-        """8. Admin entering message receives preview with confirmation buttons before sending."""
-        ctx = self._get_context()
-        ctx.user_data["awaiting_broadcast_message"] = True
-
-        mock_msg = AsyncMock()
-        mock_msg.text = "System maintenance tonight from 2:00 AM to 3:00 AM BD time."
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-        mock_update = MagicMock(effective_user=mock_admin, effective_message=mock_msg)
-
-        run_async(admin_broadcast_message_input(mock_update, ctx))
-
-        self.assertFalse(ctx.user_data.get("awaiting_broadcast_message"))
-        self.assertEqual(ctx.user_data.get("pending_broadcast_text"), "System maintenance tonight from 2:00 AM to 3:00 AM BD time.")
-
-        mock_msg.reply_text.assert_awaited_once()
-        args, kwargs = mock_msg.reply_text.call_args
-        self.assertIn("ব্রডকাস্ট বার্তা প্রিভিউ", args[0])
-        self.assertIn("System maintenance tonight", args[0])
-
-        reply_markup = kwargs.get("reply_markup")
-        self.assertIsInstance(reply_markup, InlineKeyboardMarkup)
-        btn_confirm = reply_markup.inline_keyboard[0][0]
-        self.assertEqual(btn_confirm.callback_data, "admin:broadcast:confirm")
-        btn_cancel = reply_markup.inline_keyboard[0][1]
-        self.assertEqual(btn_cancel.callback_data, "admin:broadcast:cancel")
-
-    def test_09_admin_broadcast_confirm_transmits_and_reports_stats(self):
-        """9. Admin clicking confirm sends broadcast to registered users and reports stats."""
-        ctx = self._get_context()
-        ctx.user_data["pending_broadcast_text"] = "Welcome to the upgraded PlayOrderBot!"
-
-        mock_query = AsyncMock()
-        mock_query.data = "admin:broadcast:confirm"
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-        mock_update = MagicMock(effective_user=mock_admin, callback_query=mock_query)
-
-        # Execute confirmation
-        run_async(admin_broadcast_confirm(mock_update, ctx))
-
-        # Must have attempted transmission to registered users
-        self.assertGreaterEqual(ctx.bot.send_message.await_count, 2)
-        self.assertNotIn("pending_broadcast_text", ctx.user_data)
-
-        # Must report delivery stats
-        mock_query.edit_message_text.assert_awaited_once()
-        report = mock_query.edit_message_text.call_args[0][0]
-        self.assertIn("সফলভাবে সম্পন্ন", report)
-        self.assertIn("সফল প্রেরণ", report)
-
-    def test_10_admin_broadcast_delivery_failure_handling(self):
-        """10. Broadcast handles delivery exceptions gracefully and accurately reports failed count."""
-        ctx = self._get_context()
-        ctx.user_data["pending_broadcast_text"] = "Notice with one simulated delivery error."
-
-        # Make send_message fail on the first user, succeed on the rest
-        call_count = 0
-
-        async def mock_send(chat_id, text, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise Exception("Blocked by user (Forbidden: bot was blocked by the user)")
-            return True
-
-        ctx.bot.send_message.side_effect = mock_send
-
-        mock_query = AsyncMock()
-        mock_query.data = "admin:broadcast:confirm"
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-        mock_update = MagicMock(effective_user=mock_admin, callback_query=mock_query)
-
-        run_async(admin_broadcast_confirm(mock_update, ctx))
-
-        report = mock_query.edit_message_text.call_args[0][0]
-        self.assertIn("ব্যর্থ প্রেরণ: `1`", report)
-
-    def test_11_admin_broadcast_cancel_aborts_cleanly(self):
-        """11. Admin clicking cancel discards pending message without sending."""
-        ctx = self._get_context()
-        ctx.user_data["pending_broadcast_text"] = "Unsent draft"
-        ctx.user_data["awaiting_broadcast_message"] = True
-
-        mock_query = AsyncMock()
-        mock_query.data = "admin:broadcast:cancel"
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-        mock_update = MagicMock(effective_user=mock_admin, callback_query=mock_query)
-
-        run_async(admin_broadcast_cancel(mock_update, ctx))
-
-        self.assertNotIn("pending_broadcast_text", ctx.user_data)
-        self.assertFalse(ctx.user_data.get("awaiting_broadcast_message"))
-        ctx.bot.send_message.assert_not_awaited()
-        mock_query.edit_message_text.assert_awaited_once()
-        msg = mock_query.edit_message_text.call_args[0][0]
-        self.assertIn("বাতিল করা হয়েছে", msg)
-
-    def test_12_dispute_and_broadcast_callback_routing_in_central_router(self):
-        """12. Central callback_router correctly dispatches dispute and broadcast sub-actions."""
-        ctx = self._get_context()
-        mock_admin = MagicMock(id=self.admin_id, username="system_admin")
-
-        # 1. Test dispute route
         mock_query_disp = AsyncMock(data="dispute:order:ORD-FAKE999")
-        mock_update_disp = MagicMock(effective_user=mock_admin, callback_query=mock_query_disp)
+        mock_update_disp = MagicMock(effective_user=mock_user, callback_query=mock_query_disp)
         with patch("app.handlers.common.ref_dispute_button_callback", new_callable=AsyncMock) as mock_disp_cb:
             run_async(callback_router(mock_update_disp, ctx))
             mock_disp_cb.assert_awaited_once()
-
-        # 2. Test admin broadcast compose route
-        mock_query_comp = AsyncMock(data="admin:broadcast:compose")
-        mock_update_comp = MagicMock(effective_user=mock_admin, callback_query=mock_query_comp)
-        with patch("app.handlers.common.admin_broadcast_compose", new_callable=AsyncMock) as mock_comp_cb:
-            run_async(callback_router(mock_update_comp, ctx))
-            mock_comp_cb.assert_awaited_once()
-
-        # 3. Test admin broadcast confirm route
-        mock_query_conf = AsyncMock(data="admin:broadcast:confirm")
-        mock_update_conf = MagicMock(effective_user=mock_admin, callback_query=mock_query_conf)
-        with patch("app.handlers.common.admin_broadcast_confirm", new_callable=AsyncMock) as mock_conf_cb:
-            run_async(callback_router(mock_update_conf, ctx))
-            mock_conf_cb.assert_awaited_once()
-
-        # 4. Test admin broadcast cancel route
-        mock_query_canc = AsyncMock(data="admin:broadcast:cancel")
-        mock_update_canc = MagicMock(effective_user=mock_admin, callback_query=mock_query_canc)
-        with patch("app.handlers.common.admin_broadcast_cancel", new_callable=AsyncMock) as mock_canc_cb:
-            run_async(callback_router(mock_update_canc, ctx))
-            mock_canc_cb.assert_awaited_once()
 
 
 if __name__ == "__main__":

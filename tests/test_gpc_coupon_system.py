@@ -41,7 +41,6 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from app.database.connection import Database
-from app.handlers.admin_handlers import admin_review_orders, admin_order_decision
 from app.handlers.user_handlers import show_profile
 from app.services.google_play_service import (
     GooglePlayService,
@@ -511,86 +510,3 @@ class TestGpcCouponSystem(unittest.TestCase):
         self.assertEqual(order["reward_amount_minor"], 0)
         self.assertIn("missing price details", order["review_note"])
 
-    # =========================================================================
-    # Admin Panel Review & Actions Tests
-    # =========================================================================
-
-    def test_25_admin_review_orders_screen_display(self):
-        """Admin order review screen displays Order ID, Category, List Price, Total, Rounded, Rate, and Reward."""
-        # Submit an order that is pending manual review
-        self.mock_client.orders().get.return_value.execute.return_value = {
-            "orderId": "GPA.3333-4444-5555-66666",
-            "state": "PROCESSED",
-            "lineItems": [{"productId": "sample_gpc", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
-        }
-        # Insert directly as pending review with price details
-        with self.db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    order_code, user_id, order_id_normalized, application_package,
-                    item_type, list_price, total_price, rounded_amount, category_rate,
-                    reward_amount_minor, submission_status, verification_status
-                ) VALUES (
-                    'ORD-ADMTEST1', ?, 'GPA.3333-4444-5555-66666', 'com.imagefiletoolkit.image_file_toolkit',
-                    'GPC', 1.99, 1.99, 2.00, 85.0, 17000, 'PENDING_REVIEW', 'MANUAL_REVIEW'
-                );
-                """,
-                (self.user_id,),
-            )
-
-        mock_query = AsyncMock()
-        mock_admin_user = MagicMock(id=999999, username="bot_admin", full_name="Admin")
-        mock_update = MagicMock(callback_query=mock_query, effective_user=mock_admin_user)
-        mock_context = MagicMock()
-        mock_context.bot_data = {
-            "order_service": self.order_service,
-            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
-        }
-
-        run_async(admin_review_orders(mock_update, mock_context))
-
-        args, kwargs = mock_query.edit_message_text.call_args
-        text = args[0]
-
-        # Verify all required fields are present
-        self.assertIn("ORD-ADMTEST1", text)
-        self.assertIn("GPA.3333-4444-5555-66666", text)
-        self.assertIn("Category: **GPC**", text)
-        self.assertIn("List Price: `1.99` | Total: `1.99`", text)
-        self.assertIn("Rounded Amount: `2.00`", text)
-        self.assertIn("Category Rate: `85.00 BDT`", text)
-        self.assertIn("Final BDT Reward: `170.00 BDT`", text)
-        self.assertIn("Verification Status: `MANUAL_REVIEW`", text)
-
-    def test_26_admin_refund_action(self):
-        """Admin can trigger refund action which updates order and ledger."""
-        # Create an approved order
-        self.mock_client.orders().get.return_value.execute.return_value = {
-            "orderId": "GPA.8888-2222-1111-00001",
-            "state": "PROCESSED",
-            "purchaseTimeMillis": str(int(time.time() * 1000)),
-            "lineItems": [{"productId": "gpc_p", "listPrice": {"priceMicros": "1990000"}, "totalPrice": {"priceMicros": "1990000"}}],
-        }
-        _, _, ord_row = self.order_service.submit_order_by_id(user_id=self.user_id, raw_order_id="GPA.8888-2222-1111-00001")
-
-        mock_query = AsyncMock()
-        mock_query.data = f"adm_ref_ord:{ord_row['order_code']}"
-        mock_admin_user = MagicMock(id=999999, username="bot_admin")
-        mock_update = MagicMock(callback_query=mock_query, effective_user=mock_admin_user)
-        mock_context = MagicMock()
-        mock_context.bot_data = {
-            "order_service": self.order_service,
-            "settings_service": self.settings_service,
-            "audit_service": self.audit_service,
-            "config": MagicMock(admin_ids={999999}, is_admin=lambda uid: uid == 999999),
-        }
-
-        run_async(admin_order_decision(mock_update, mock_context))
-
-        args, _ = mock_query.edit_message_text.call_args
-        self.assertIn("Refunded", args[0])
-
-        updated = self.order_service.get_order_by_code(ord_row["order_code"])
-        self.assertEqual(updated["submission_status"], "REFUNDED")
-        self.assertEqual(updated["financial_status"], "REVERSED")
