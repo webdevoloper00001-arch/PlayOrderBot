@@ -258,7 +258,12 @@ class TestAutoVerification(unittest.TestCase):
             "state": "PROCESSED",
             "purchaseToken": "tok_order_id_flow_1",
             "purchaseTimeMillis": str(int(time.time() * 1000)),
-            "lineItems": [{"productId": "toolkit_pro_lifetime", "productTitle": "Pro"}],
+            "lineItems": [{
+                "productId": "toolkit_pro_lifetime",
+                "productTitle": "Pro",
+                "listingPrice": {"currency": "USD", "priceMicros": "1000000"},
+                "total": {"currency": "USD", "priceMicros": "1000000"},
+            }],
         }
         mock_prod_get = self.mock_client.purchases().products().get
         mock_prod_get.return_value.execute.return_value = {
@@ -271,7 +276,6 @@ class TestAutoVerification(unittest.TestCase):
         ok, msg, order = self.order_service.submit_order_by_id(
             user_id=self.user_id,
             raw_order_id="GPA.8888-1111-2222-33333",
-            reward_amount_paisa=6000,
             auto_verify=True,
         )
 
@@ -280,14 +284,14 @@ class TestAutoVerification(unittest.TestCase):
         self.assertEqual(order["submission_status"], "APPROVED")
         self.assertEqual(order["verification_status"], "GOOGLE_API_CONFIRMED")
         self.assertEqual(order["financial_status"], "CREDITED")
-        self.assertEqual(order["reward_amount_minor"], 6000)
+        self.assertEqual(order["reward_amount_minor"], 8500)
         self.assertEqual(order["product_id"], "toolkit_pro_lifetime")
         self.assertEqual(order["application_package"], "com.imagefiletoolkit.image_file_toolkit")
         self.assertEqual(order["purchase_token_hash"], hash_token("tok_order_id_flow_1"))
 
-        # User ledger balance check
+        # User ledger balance check (1.00 USD GPC * 85 BDT = 85.00 BDT = 8500 paisa)
         bal = self.ledger_service.get_user_balance(self.user_id)
-        self.assertEqual(bal["available_paisa"], 6000)
+        self.assertEqual(bal["available_paisa"], 8500)
 
     def test_submit_order_by_id_duplicate_prevention(self):
         """Submitting the same Order ID twice must be rejected."""
@@ -297,7 +301,11 @@ class TestAutoVerification(unittest.TestCase):
             "state": "PROCESSED",
             "purchaseToken": "tok_dup_test_1",
             "purchaseTimeMillis": str(int(time.time() * 1000)),
-            "lineItems": [{"productId": "toolkit_pro_lifetime"}],
+            "lineItems": [{
+                "productId": "toolkit_pro_lifetime",
+                "listingPrice": {"currency": "USD", "priceMicros": "1000000"},
+                "total": {"currency": "USD", "priceMicros": "1000000"},
+            }],
         }
         self.mock_client.purchases().products().get.return_value.execute.return_value = {
             "orderId": "GPA.1111-0000-1111-00000",
@@ -321,9 +329,9 @@ class TestAutoVerification(unittest.TestCase):
         self.assertIn("DUPLICATE_FOUND", msg2)
         self.assertIsNone(order2)
 
-        # Balance remains 6000 (credited once only)
+        # Balance remains 8500 (credited once only)
         bal = self.ledger_service.get_user_balance(self.user_id)
-        self.assertEqual(bal["available_paisa"], 6000)
+        self.assertEqual(bal["available_paisa"], 8500)
 
     def test_submit_order_by_id_token_replay_protection(self):
         """If orders.get returns a purchase token that was already redeemed, reject submission."""

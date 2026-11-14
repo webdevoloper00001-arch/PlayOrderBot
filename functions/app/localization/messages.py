@@ -422,6 +422,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "৫. টাকা পাঠানো হলে স্ট্যাটাস PAID হবে এবং ট্রানজাকশন আইডি যুক্ত হবে।"
         ),
 
+        "btn_file_dispute": "⚖️ বিরোধ নিষ্পত্তি আবেদন",
+        "dispute_prompt_reason": "⚖️ **অর্ডার বিরোধ নিষ্পত্তি (File Dispute)**\n\n🧾 অর্ডার: `{order_code}` ({order_id})\n\nদয়া করে আপনার বিরোধের কারণ বা বিস্তারিত তথ্য লিখে পাঠান (যেমন: পেমেন্ট সফল হওয়া সত্ত্বেও রিজেক্ট হয়েছে, ইত্যাদি)।\n\nবাতিল করতে /cancel লিখুন।",
+        "dispute_already_exists": "⚠️ **ইতিমধ্যে আবেদন করা হয়েছে**\n\nএই অর্ডারটির (`{order_code}`) জন্য ইতিমধ্যে একটি বিরোধ আবেদন নিষ্পত্তির অপেক্ষায় রয়েছে (কোড: `{dispute_code}`)। অনুগ্রহ করে আমাদের অ্যাডমিন টিমের সিদ্ধান্তের জন্য অপেক্ষা করুন।",
+        "dispute_submitted_success": "✅ **বিরোধ নিষ্পত্তি আবেদন সফলভাবে জমা দেওয়া হয়েছে!**\n\n📌 বিরোধ কোড: `{dispute_code}`\n🧾 অর্ডার: `{order_code}`\n\nআমাদের অ্যাডমিন টিম এটি পর্যালোচনা করে উপযুক্ত ব্যবস্থা গ্রহণ করবে।",
+        "dispute_not_eligible": "❌ এই অর্ডারটির জন্য বিরোধ নিষ্পত্তি আবেদন প্রযোজ্য নয়। কেবল রিজেক্টেড বা বাতিলকৃত অর্ডারের ক্ষেত্রেই বিরোধ আবেদন করা যায়।",
+        "dispute_not_found": "❌ সংশ্লিষ্ট অর্ডারটি খুঁজে পাওয়া যায়নি।",
+
+        "btn_admin_broadcast_compose": "✍️ নতুন বার্তা প্রস্তুত করুন",
+        "btn_admin_broadcast_confirm": "✅ নিশ্চিত ও প্রেরণ করুন",
+        "btn_admin_broadcast_cancel": "❌ বাতিল করুন",
+        "admin_broadcast_prompt": "📢 **সার্বজনীন বার্তা প্রস্তুতি (Admin Broadcast)**\n\nআপনি সকল নিবন্ধিত ব্যবহারকারীদের কাছে যে বার্তাটি প্রচার করতে চান তা লিখে পাঠান।\n\nবাতিল করতে /cancel লিখুন।",
+        "admin_broadcast_preview": "📢 **ব্রডকাস্ট বার্তা প্রিভিউ (Broadcast Preview):**\n\n---\n{text}\n---\n\n👥 **প্রাপক:** সকল সক্রিয় নিবন্ধিত ব্যবহারকারী\n⚠️ **নিরাপত্তা নিশ্চিতকরণ:** আপনি কি বার্তাটি সকলের কাছে পাঠাতে চান?",
+        "admin_broadcast_sent": "✅ **ব্রডকাস্ট সফলভাবে সম্পন্ন হয়েছে!**\n\n📤 সফল প্রেরণ: `{sent_count}`\n❌ ব্যর্থ প্রেরণ: `{failed_count}`\n👥 মোট লক্ষ্য: `{total_count}`",
+        "admin_broadcast_cancelled": "❌ ব্রডকাস্ট বার্তা প্রেরণ বাতিল করা হয়েছে।",
+
         "empty_list": "📭 এখানে প্রদর্শনের মতো কোনো তথ্য নেই।",
         "action_cancelled": "❌ আপনার চলমান কাজটি বাতিল করা হয়েছে।",
         "error_generic": "⚠️ একটি অপ্রত্যাশিত ত্রুটি ঘটেছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
@@ -829,6 +844,21 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "4. The admin pays out requests sequentially in queue order.\n"
             "5. Once disbursed, your payment status is marked PAID with a transaction reference."
         ),
+
+        "btn_file_dispute": "⚖️ File Dispute",
+        "dispute_prompt_reason": "⚖️ **File Order Dispute**\n\n🧾 Order: `{order_code}` ({order_id})\n\nPlease provide the reason or explanation for your dispute:\n\nType /cancel to abort.",
+        "dispute_already_exists": "⚠️ **Dispute Already Exists**\n\nA dispute has already been submitted for order `{order_code}` and is currently under review (Code: `{dispute_code}`). Please await admin review.",
+        "dispute_submitted_success": "✅ **Dispute Submitted Successfully!**\n\n📌 Dispute Code: `{dispute_code}`\n🧾 Order: `{order_code}`\n\nOur administrative team will review your claim shortly.",
+        "dispute_not_eligible": "❌ A dispute can only be filed for rejected or expired orders.",
+        "dispute_not_found": "❌ The specified order was not found.",
+
+        "btn_admin_broadcast_compose": "✍️ Compose New Broadcast",
+        "btn_admin_broadcast_confirm": "✅ Confirm & Send",
+        "btn_admin_broadcast_cancel": "❌ Cancel",
+        "admin_broadcast_prompt": "📢 **Compose Admin Broadcast**\n\nPlease type the announcement message you wish to broadcast to all registered users.\n\nType /cancel to abort.",
+        "admin_broadcast_preview": "📢 **Broadcast Message Preview:**\n\n---\n{text}\n---\n\n👥 **Recipients:** All registered active users\n⚠️ **Confirmation:** Are you sure you want to broadcast this message to everyone?",
+        "admin_broadcast_sent": "✅ **Broadcast Completed Successfully!**\n\n📤 Sent: `{sent_count}`\n❌ Failed: `{failed_count}`\n👥 Total Target: `{total_count}`",
+        "admin_broadcast_cancelled": "❌ Broadcast cancelled.",
 
         "empty_list": "📭 No records found.",
         "action_cancelled": "❌ The active action has been cancelled.",

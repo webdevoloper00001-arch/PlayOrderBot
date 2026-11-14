@@ -14,6 +14,8 @@ from app.handlers.keyboards import (
     get_admin_dashboard_keyboard,
     get_admin_back_keyboard,
     get_main_menu_keyboard,
+    get_broadcast_preview_keyboard,
+    get_broadcast_menu_keyboard,
 )
 from app.services.user_service import UserService
 from app.services.order_service import OrderService
@@ -625,28 +627,193 @@ async def admin_announcements(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not verify_admin(update, context):
         return
     query = update.callback_query
-    await query.answer()
+    if query:
+        await query.answer()
 
+    lang = get_admin_lang(update, context)
     msg = (
-        "📢 **অ্যাডমিন নোটিশ ও ঘোষণা ড্যাশবোর্ড**\n\n"
-        "ব্যবহারকারীদের জন্য নতুন নোটিশ প্রস্তুত করতে এবং সার্বজনীন নোটিফিকেশন পাঠাতে "
-        "অ্যাডমিন ব্রডকাস্ট ফিচারটি ব্যবহার করুন।"
+        "📢 **অ্যাডমিন নোটিশ ও সার্বজনীন ঘোষণা**\n\n"
+        "ব্যবহারকারীদের জন্য নোটিশ প্রস্তুত করতে ও সার্বজনীন ব্রডকাস্ট পাঠাতে নিচের অপশনটি ব্যবহার করুন।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
+    reply_markup = get_broadcast_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
 
 
 async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not verify_admin(update, context):
         return
     query = update.callback_query
-    await query.answer()
+    if query:
+        await query.answer()
 
+    lang = get_admin_lang(update, context)
     msg = (
         "📨 **সার্বজনীন বার্তা (Admin Broadcast Control)**\n\n"
         "⚠️ **নিরাপত্তা সতর্কতা:** ব্রডকাস্ট বার্তা প্রেরণের পূর্বে প্রিভিউ এবং স্পষ্ট অনুমোদন প্রয়োজন। "
-        "অযাচিত বার্তা প্রেরণে টেলিগ্রামের রেট লিমিট প্রযোজ্য হতে পারে।"
+        "অযাচিত বার্তা প্রেরণে টেলিগ্রামের রেট লিমিট প্রযোজ্য হতে পারে। বার্তা তৈরি করতে নিচের বাটনে চাপুন।"
     )
-    await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(), parse_mode="Markdown")
+    reply_markup = get_broadcast_menu_keyboard(lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+async def admin_broadcast_compose(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Initiates broadcast composition workflow for an authorized admin."""
+    if not verify_admin(update, context):
+        return
+    query = update.callback_query
+    if query:
+        await query.answer()
+
+    lang = get_admin_lang(update, context)
+    context.user_data["awaiting_broadcast_message"] = True
+    context.user_data.pop("pending_broadcast_text", None)
+
+    prompt_text = get_message("admin_broadcast_prompt", lang)
+    cancel_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_cancel", lang), callback_data="admin:broadcast:cancel")]
+    ])
+    if query:
+        await query.edit_message_text(prompt_text, reply_markup=cancel_kb, parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(prompt_text, reply_markup=cancel_kb, parse_mode="Markdown")
+
+
+async def admin_broadcast_message_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Receives broadcast text from the admin, saves to context, and displays confirmation preview."""
+    if not verify_admin(update, context):
+        context.user_data["awaiting_broadcast_message"] = False
+        return
+    if not update.effective_message:
+        return
+
+    text = (update.effective_message.text or "").strip()
+    lang = get_admin_lang(update, context)
+
+    if text == "/cancel" or any(text.startswith(e) for e in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
+        context.user_data["awaiting_broadcast_message"] = False
+        context.user_data.pop("pending_broadcast_text", None)
+        await update.effective_message.reply_text(
+            get_message("admin_broadcast_cancelled", lang),
+            reply_markup=get_admin_back_keyboard(lang),
+        )
+        return
+
+    context.user_data["awaiting_broadcast_message"] = False
+    context.user_data["pending_broadcast_text"] = text
+
+    preview_msg = get_message("admin_broadcast_preview", lang, text=text)
+    await update.effective_message.reply_text(
+        preview_msg,
+        reply_markup=get_broadcast_preview_keyboard(lang),
+        parse_mode="Markdown",
+    )
+
+
+async def admin_broadcast_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Transmits broadcast message to all registered users and reports delivery stats."""
+    if not verify_admin(update, context):
+        return
+    query = update.callback_query
+    if query:
+        await query.answer()
+
+    lang = get_admin_lang(update, context)
+    text = context.user_data.pop("pending_broadcast_text", None)
+    if not text:
+        err_msg = "❌ কোনো বার্তা অপেক্ষমাণ নেই। আবার চেষ্টা করুন।"
+        if query:
+            await query.edit_message_text(err_msg, reply_markup=get_admin_back_keyboard(lang))
+        elif update.effective_message:
+            await update.effective_message.reply_text(err_msg, reply_markup=get_admin_back_keyboard(lang))
+        return
+
+    us: Optional[UserService] = context.bot_data.get("user_service")
+    users = us.list_users(limit=1000) if us else []
+    target_tids = list(dict.fromkeys([
+        int(u["telegram_id"])
+        for u in users
+        if u.get("telegram_id") and str(u.get("telegram_id")).isdigit()
+    ]))
+
+    sent_count = 0
+    failed_count = 0
+
+    notice_header = "📢 **অফিসিয়াল নোটিশ (Official Announcement)**" if lang == "bn" else "📢 **Official Announcement**"
+    broadcast_payload = f"{notice_header}\n\n{text}"
+
+    for tid in target_tids:
+        try:
+            await context.bot.send_message(
+                chat_id=tid,
+                text=broadcast_payload,
+                parse_mode="Markdown",
+            )
+            sent_count += 1
+        except Exception as exc:
+            failed_count += 1
+            logger.warning("Broadcast delivery to telegram_id=%s failed: %s", tid, exc)
+
+    actor_id = update.effective_user.id if update.effective_user else 0
+    audit_svc: Optional[AuditService] = context.bot_data.get("audit_service")
+    if audit_svc:
+        try:
+            audit_svc.log_action(
+                admin_id=actor_id,
+                action_type="BROADCAST_SENT",
+                details=f"Sent to {sent_count} users, {failed_count} failed",
+            )
+        except Exception:
+            pass
+
+    firestore_repo = context.bot_data.get("firestore_repo")
+    if firestore_repo:
+        try:
+            firestore_repo.log_audit_event(
+                action="BROADCAST_SENT",
+                actor_id=actor_id,
+                target_type="GLOBAL",
+                target_id="ALL_USERS",
+                details={"sent_count": sent_count, "failed_count": failed_count, "message_preview": text[:100]},
+            )
+        except Exception:
+            pass
+
+    report_text = get_message(
+        "admin_broadcast_sent",
+        lang,
+        sent_count=sent_count,
+        failed_count=failed_count,
+        total_count=len(target_tids),
+    )
+    if query:
+        await query.edit_message_text(report_text, reply_markup=get_admin_back_keyboard(lang), parse_mode="Markdown")
+    elif update.effective_message:
+        await update.effective_message.reply_text(report_text, reply_markup=get_admin_back_keyboard(lang), parse_mode="Markdown")
+
+
+async def admin_broadcast_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Cancels active broadcast composition."""
+    if not verify_admin(update, context):
+        return
+    query = update.callback_query
+    if query:
+        await query.answer()
+
+    lang = get_admin_lang(update, context)
+    context.user_data["awaiting_broadcast_message"] = False
+    context.user_data.pop("pending_broadcast_text", None)
+
+    msg = get_message("admin_broadcast_cancelled", lang)
+    if query:
+        await query.edit_message_text(msg, reply_markup=get_admin_back_keyboard(lang))
+    elif update.effective_message:
+        await update.effective_message.reply_text(msg, reply_markup=get_admin_back_keyboard(lang))
 
 
 async def admin_support_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -90,12 +90,16 @@ class TestOnboarding(unittest.TestCase):
 
             # Query answered
             mock_query.answer.assert_awaited()
-            # Message edited to show confirmation and main menu
+            # Message edited to show confirmation
             mock_query.edit_message_text.assert_awaited()
-            _, edit_kwargs = mock_query.edit_message_text.call_args
-            reply_markup = edit_kwargs.get("reply_markup")
-            total_buttons = sum(len(row) for row in reply_markup.inline_keyboard)
-            self.assertEqual(total_buttons, 12)  # Approved 12-button menu
+            # Reference Reply Keyboard mounted via reply_text
+            mock_query.message.reply_text.assert_awaited()
+            _, reply_kwargs = mock_query.message.reply_text.call_args
+            reply_markup = reply_kwargs.get("reply_markup")
+            self.assertIsNotNone(reply_markup)
+            rows = reply_markup.keyboard
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(sum(len(r) for r in rows), 9)
 
             # Verify database state
             u = self.user_service.get_user_by_telegram_id(9002)
@@ -104,7 +108,7 @@ class TestOnboarding(unittest.TestCase):
             self.assertTrue(self.user_service.has_saved_language(9002))
 
     def test_returning_user_receives_welcome_in_saved_language_and_main_menu(self):
-        """Returning user with saved language sends /start -> welcome in saved language + 16 buttons."""
+        """Returning user with saved language sends /start -> welcome in saved language + 9-button reference keyboard."""
         # Setup user with saved English language
         self.user_service.get_or_create_user(telegram_id=9003, username="existing_en", first_name="John")
         self.user_service.update_language(9003, "en")
@@ -127,13 +131,12 @@ class TestOnboarding(unittest.TestCase):
         # Must contain English welcome text
         self.assertIn("Welcome, John!", reply_text)
 
-        # Keyboard must be the approved 12-button Main Menu directly
-        total_buttons = sum(len(row) for row in reply_markup.inline_keyboard)
-        self.assertEqual(total_buttons, 12)
-
-        # Menu contains Change Language button
-        callbacks = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
-        self.assertIn("menu:change_language", callbacks)
+        # Keyboard must be the reference 9-button Reply Keyboard directly
+        self.assertIsNotNone(reply_markup)
+        rows = reply_markup.keyboard
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(sum(len(r) for r in rows), 9)
+        self.assertIn("🧾", rows[0][0].text)
 
     def test_change_language_from_menu_shows_settings_keyboard(self):
         """User clicks 'Change Language' button -> shows 10 languages + Back to Main Menu."""

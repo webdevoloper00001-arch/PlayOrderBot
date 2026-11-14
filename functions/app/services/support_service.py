@@ -140,7 +140,14 @@ class SupportService:
         return True
 
     def create_dispute(
-        self, order_id: int, user_id: int, reason: str
+        self,
+        order_id: int,
+        user_id: int,
+        reason: str,
+        order_code: Optional[str] = None,
+        order_id_normalized: Optional[str] = None,
+        telegram_id: Optional[int] = None,
+        username: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         dispute_code = f"DSP-{uuid.uuid4().hex[:8].upper()}"
         dispute_dict = {
@@ -150,14 +157,18 @@ class SupportService:
             "user_id": user_id,
             "reason": reason.strip(),
             "status": "OPEN",
+            "order_code": order_code or f"ORD-{order_id}",
+            "order_id_normalized": order_id_normalized,
+            "telegram_id": telegram_id,
+            "username": username,
             "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         }
         self._runtime_disputes.append(dispute_dict)
         if self.firestore_repo is not None:
             try:
                 self.firestore_repo.create_dispute(dispute_dict)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Firestore create_dispute error: %s", exc)
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
@@ -170,10 +181,48 @@ class SupportService:
                     )
                     new_id = cursor.lastrowid
                     row = conn.execute("SELECT * FROM disputes WHERE id = ?;", (new_id,)).fetchone()
-                    return True, "SUCCESS", dict(row)
+                    res = dict(row)
+                    res["order_code"] = dispute_dict["order_code"]
+                    res["telegram_id"] = dispute_dict["telegram_id"]
+                    res["username"] = dispute_dict["username"]
+                    return True, "SUCCESS", res
+            except Exception as exc:
+                logger.warning("DB create_dispute error: %s", exc)
+        return True, "SUCCESS", dispute_dict
+
+    def get_dispute_by_order(self, order_id_or_code: Any) -> Optional[Dict[str, Any]]:
+        """Checks if an active/open dispute exists for the given order_id or order_code."""
+        if self.firestore_repo is not None:
+            try:
+                d = self.firestore_repo.get_dispute_by_order(order_id_or_code)
+                if d:
+                    return d
             except Exception:
                 pass
-        return True, "SUCCESS", dispute_dict
+        s_val = str(order_id_or_code).strip()
+        for d in self._runtime_disputes:
+            if (str(d.get("order_id")) == s_val or str(d.get("order_code")) == s_val) and d.get("status") == "OPEN":
+                return d
+        if self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        """
+                        SELECT d.*, o.order_code
+                        FROM disputes d
+                        LEFT JOIN orders o ON d.order_id = o.id
+                        WHERE (d.order_id = ? OR o.order_code = ?) AND d.status = 'OPEN'
+                        ORDER BY d.created_at DESC
+                        LIMIT 1;
+                        """,
+                        (s_val, s_val),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        return dict(row)
+            except Exception:
+                pass
+        return None
 
     def list_open_disputes(self, limit: int = 20) -> List[Dict[str, Any]]:
         if self.firestore_repo is not None:

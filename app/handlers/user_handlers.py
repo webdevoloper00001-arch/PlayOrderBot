@@ -27,12 +27,14 @@ from app.handlers.keyboards import (
     get_payment_method_keyboard,
     get_payment_history_keyboard,
     get_help_tutorial_keyboard,
+    get_file_dispute_keyboard,
 )
 from app.services.user_service import UserService
 from app.services.order_service import OrderService
 from app.services.ledger_service import LedgerService
 from app.services.payout_service import PayoutService
 from app.services.settings_service import SettingsService
+from app.services.support_service import SupportService
 from app.services.pdf_service import PdfService, get_bd_time_str
 
 logger = logging.getLogger("PlayOrderBot.Handlers.User")
@@ -780,6 +782,7 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         raw_order_id=order_id,
         reward_amount_paisa=reward_paisa,
         auto_verify=auto_verify,
+        require_price_info=True,
     )
 
     if not success:
@@ -811,12 +814,28 @@ async def order_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     lang = get_user_lang(update, context)
+    context.user_data["awaiting_dispute_reason"] = False
+    context.user_data["awaiting_broadcast_message"] = False
+    context.user_data.pop("pending_broadcast_text", None)
+    if update.effective_message and update.effective_message.text:
+        msg_text = update.effective_message.text.strip()
+        if any(msg_text.startswith(icon) for icon in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
+            # User tapped a reference menu button while inside a conversation.
+            # End conversation and immediately dispatch to reference text message router!
+            await ref_handle_menu_text_message(update, context)
+            return ConversationHandler.END
+
     text = get_message("action_cancelled", lang)
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_reference_reply_keyboard(lang)
 
     if update.callback_query:
         await update.callback_query.answer()
-        await update.callback_query.edit_message_text(text, reply_markup=reply_markup)
+        await update.callback_query.edit_message_text(text)
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                get_message("menu_header", lang),
+                reply_markup=reply_markup,
+            )
     elif update.effective_message:
         await update.effective_message.reply_text(text, reply_markup=reply_markup)
     return ConversationHandler.END
@@ -1063,6 +1082,7 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
     ok, status_tag, order_data = os.submit_order_by_id(
         user_id=profile["id"],
         raw_order_id=raw_text,
+        require_price_info=True,
     )
 
     if not ok:
@@ -1070,7 +1090,9 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
             p_date = order_data.get("purchase_date") if (order_data and isinstance(order_data, dict)) else "N/A"
             e_date = (order_data.get("expiration_date") or order_data.get("expire_at")) if (order_data and isinstance(order_data, dict)) else "N/A"
             expired_msg = get_message("order_expired", lang, purchase_date=p_date, expiration_date=e_date)
-            await update.effective_message.reply_text(expired_msg, reply_markup=get_reference_reply_keyboard(lang))
+            order_code = order_data.get("order_code") if order_data else None
+            reply_markup = get_file_dispute_keyboard(order_code, lang) if order_code else get_reference_reply_keyboard(lang)
+            await update.effective_message.reply_text(expired_msg, reply_markup=reply_markup)
             return
 
         if "DUPLICATE_FOUND" in status_tag or "DUPLICATE_TOKEN_FOUND" in status_tag:
@@ -1122,9 +1144,11 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
     elif status_tag == "REJECTED_BY_API":
         reason = order_data.get("review_note") if order_data else "Order reported canceled or refunded on Google Play."
         rej_msg = get_message("ref_submit_order_rejected", lang, reason=reason)
+        order_code = order_data.get("order_code") if order_data else None
+        reply_markup = get_file_dispute_keyboard(order_code, lang) if order_code else get_reference_reply_keyboard(lang)
         await update.effective_message.reply_text(
             rej_msg,
-            reply_markup=get_reference_reply_keyboard(lang),
+            reply_markup=reply_markup,
             parse_mode="Markdown",
         )
     else:
@@ -1132,6 +1156,166 @@ async def ref_handle_order_id_input(update: Update, context: ContextTypes.DEFAUL
             f"Order status: {status_tag}",
             reply_markup=get_reference_reply_keyboard(lang),
         )
+
+
+async def ref_dispute_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles click on '⚖️ File Dispute' button for a rejected or expired order."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+
+    user = update.effective_user
+    if not user:
+        return
+
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    os: OrderService = context.bot_data["order_service"]
+    sup: SupportService = context.bot_data["support_service"]
+
+    if await _reject_if_suspended(update, context, lang, reply_markup=get_reference_reply_keyboard(lang)):
+        return
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    order_code = query.data.split("dispute:order:")[1].strip()
+
+    order = os.search_order(order_code)
+    if not order or order.get("user_id") != profile["id"]:
+        if query.message:
+            await query.message.reply_text(
+                get_message("dispute_not_found", lang),
+                reply_markup=get_reference_reply_keyboard(lang),
+            )
+        return
+
+    # Check for duplicate dispute (Requirement 4: Prevent duplicate disputes for the same order)
+    existing = sup.get_dispute_by_order(order_code) or sup.get_dispute_by_order(order.get("id"))
+    if existing and existing.get("status") == "OPEN":
+        dup_msg = get_message(
+            "dispute_already_exists",
+            lang,
+            order_code=order_code,
+            dispute_code=existing.get("dispute_code", "PENDING"),
+        )
+        if query.message:
+            await query.message.reply_text(
+                dup_msg,
+                reply_markup=get_reference_reply_keyboard(lang),
+                parse_mode="Markdown",
+            )
+        return
+
+    context.user_data["awaiting_dispute_reason"] = order_code
+    context.user_data["awaiting_order_id"] = False
+    context.user_data["awaiting_search_order_id"] = False
+
+    oid = order.get("order_id_normalized") or order.get("order_code")
+    prompt = get_message("dispute_prompt_reason", lang, order_code=order_code, order_id=oid)
+    if query.message:
+        await query.message.reply_text(
+            prompt,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+
+
+async def ref_handle_dispute_reason_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Processes user-submitted explanation for an order dispute."""
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+
+    lang = get_user_lang(update, context)
+    us: UserService = context.bot_data["user_service"]
+    os: OrderService = context.bot_data["order_service"]
+    sup: SupportService = context.bot_data["support_service"]
+    firestore_repo = context.bot_data.get("firestore_repo")
+
+    order_code = context.user_data.pop("awaiting_dispute_reason", None)
+    if not order_code:
+        return
+
+    reason_text = (update.effective_message.text or "").strip()
+    if reason_text == "/cancel" or any(reason_text.startswith(e) for e in ("🧾", "💰", "📄", "🔎", "👤", "💳", "💸", "✏️", "ℹ️")):
+        await update.effective_message.reply_text(
+            get_message("action_cancelled", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    profile = us.get_or_create_user(user.id, user.username, user.first_name)
+    order = os.search_order(order_code)
+    if not order or order.get("user_id") != profile["id"]:
+        await update.effective_message.reply_text(
+            get_message("dispute_not_found", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    # Check for duplicate dispute again
+    existing = sup.get_dispute_by_order(order_code) or sup.get_dispute_by_order(order.get("id"))
+    if existing and existing.get("status") == "OPEN":
+        dup_msg = get_message(
+            "dispute_already_exists",
+            lang,
+            order_code=order_code,
+            dispute_code=existing.get("dispute_code", "PENDING"),
+        )
+        await update.effective_message.reply_text(
+            dup_msg,
+            reply_markup=get_reference_reply_keyboard(lang),
+            parse_mode="Markdown",
+        )
+        return
+
+    ok, msg_tag, dispute = sup.create_dispute(
+        order_id=order["id"],
+        user_id=profile["id"],
+        reason=reason_text,
+        order_code=order.get("order_code") or order_code,
+        order_id_normalized=order.get("order_id_normalized"),
+        telegram_id=user.id,
+        username=user.username,
+    )
+
+    if not ok or not dispute:
+        await update.effective_message.reply_text(
+            get_message("error_generic", lang),
+            reply_markup=get_reference_reply_keyboard(lang),
+        )
+        return
+
+    # Persist dispute reference on the order document in Firestore (Requirement 6)
+    if firestore_repo:
+        try:
+            firestore_repo.update_order(
+                order_code,
+                has_dispute=True,
+                dispute_code=dispute["dispute_code"],
+                dispute_status="OPEN",
+            )
+            firestore_repo.log_audit_event(
+                action="DISPUTE_FILED",
+                actor_id=user.id,
+                target_type="ORDER",
+                target_id=order_code,
+                details={"dispute_code": dispute["dispute_code"], "reason": reason_text[:200]},
+            )
+        except Exception as exc:
+            logger.warning("Firestore update_order dispute link error: %s", exc)
+
+    success_msg = get_message(
+        "dispute_submitted_success",
+        lang,
+        dispute_code=dispute["dispute_code"],
+        order_code=order_code,
+    )
+    await update.effective_message.reply_text(
+        success_msg,
+        reply_markup=get_reference_reply_keyboard(lang),
+        parse_mode="Markdown",
+    )
 
 
 async def ref_handle_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1375,9 +1559,20 @@ async def ref_handle_search_order_input(update: Update, context: ContextTypes.DE
             category=cat,
             date_time=dt_str,
         )
+        is_rejected_or_expired = (
+            str(status).upper() in ("REJECTED", "ORDER_EXPIRED", "EXPIRED")
+            or str(order.get("verification_status")).upper() in ("ORDER_EXPIRED", "PURCHASE_CANCELED", "REJECTED_BY_API")
+            or str(order.get("financial_status")).upper() == "NOT_ELIGIBLE"
+        )
+        order_code = order.get("order_code")
+        search_reply_markup = (
+            get_file_dispute_keyboard(order_code, lang)
+            if (is_rejected_or_expired and order_code and order.get("user_id") == profile["id"])
+            else get_reference_reply_keyboard(lang)
+        )
         await update.effective_message.reply_text(
             res_text,
-            reply_markup=get_reference_reply_keyboard(lang),
+            reply_markup=search_reply_markup,
             parse_mode="Markdown",
         )
     else:
@@ -1714,6 +1909,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_submit_order(update, context)
         return
 
@@ -1722,6 +1919,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_withdraw(update, context)
         return
 
@@ -1730,6 +1929,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_my_all_orders(update, context)
         return
 
@@ -1738,6 +1939,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_search_order(update, context)
         return
 
@@ -1746,6 +1949,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_my_profile(update, context)
         return
 
@@ -1754,6 +1959,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_payment_method(update, context)
         return
 
@@ -1762,6 +1969,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_payment_history(update, context)
         return
 
@@ -1770,6 +1979,8 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_change_name(update, context)
         return
 
@@ -1778,10 +1989,21 @@ async def ref_handle_menu_text_message(update: Update, context: ContextTypes.DEF
         context.user_data["awaiting_search_order_id"] = False
         context.user_data["awaiting_payment_method"] = None
         context.user_data["awaiting_name_change"] = False
+        context.user_data["awaiting_dispute_reason"] = False
+        context.user_data["awaiting_broadcast_message"] = False
         await ref_handle_help(update, context)
         return
 
     # Priority 2: Check active input state
+    if context.user_data.get("awaiting_dispute_reason"):
+        await ref_handle_dispute_reason_input(update, context)
+        return
+
+    if context.user_data.get("awaiting_broadcast_message"):
+        from app.handlers.admin_handlers import admin_broadcast_message_input
+        await admin_broadcast_message_input(update, context)
+        return
+
     if context.user_data.get("awaiting_order_id"):
         await ref_handle_order_id_input(update, context)
         return

@@ -40,6 +40,7 @@ from app.handlers.user_handlers import (
     ref_payment_method_callback,
     ref_payment_history_callback,
     ref_help_tutorial_callback,
+    ref_dispute_button_callback,
 )
 from app.handlers.admin_handlers import (
     admin_dashboard,
@@ -58,6 +59,9 @@ from app.handlers.admin_handlers import (
     admin_reports,
     admin_announcements,
     admin_broadcast,
+    admin_broadcast_compose,
+    admin_broadcast_confirm,
+    admin_broadcast_cancel,
     admin_support_tickets,
     admin_disputes,
     admin_order_decision,
@@ -121,7 +125,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         reply_markup = get_language_keyboard(current_lang=lang, is_onboarding=True)
     else:
         welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
-        reply_markup = get_main_menu_keyboard(lang)
+        reply_markup = get_reference_reply_keyboard(lang)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -167,7 +171,7 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     """Handles /cancel command."""
     lang = get_user_lang(update, context)
     cancel_text = get_message("action_cancelled", lang)
-    reply_markup = get_back_to_menu_keyboard(lang)
+    reply_markup = get_reference_reply_keyboard(lang)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -204,9 +208,15 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ack_text = get_message("language_changed", lang)
             await query.edit_message_text(
                 text=f"{ack_text}\n\n{get_message('menu_header', lang)}",
-                reply_markup=get_main_menu_keyboard(lang),
                 parse_mode="Markdown",
             )
+            msg = query.message if getattr(query, "message", None) else update.effective_message
+            if msg:
+                await msg.reply_text(
+                    text=get_message("welcome", lang, name=user.first_name or "Friend"),
+                    reply_markup=get_reference_reply_keyboard(lang),
+                    parse_mode="Markdown",
+                )
         return
 
     # 2. Main Navigation
@@ -217,6 +227,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=get_main_menu_keyboard(lang),
             parse_mode="Markdown",
         )
+        msg = query.message if getattr(query, "message", None) else update.effective_message
+        if msg:
+            await msg.reply_text(
+                text=get_message("welcome", lang, name=user.first_name or "Friend"),
+                reply_markup=get_reference_reply_keyboard(lang),
+                parse_mode="Markdown",
+            )
         return
 
     if data == "menu:change_language":
@@ -298,6 +315,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if data in admin_map:
             await admin_map[data](update, context)
             return
+
+        if data.startswith("admin:broadcast:"):
+            sub = data.split("admin:broadcast:")[1]
+            if sub == "compose":
+                await admin_broadcast_compose(update, context)
+                return
+            elif sub == "confirm":
+                await admin_broadcast_confirm(update, context)
+                return
+            elif sub == "cancel":
+                await admin_broadcast_cancel(update, context)
+                return
+
+    if data.startswith("dispute:order:"):
+        await ref_dispute_button_callback(update, context)
+        return
 
     if data.startswith("adm_appr_ord:") or data.startswith("adm_rej_ord:") or data.startswith("adm_ref_ord:"):
         await admin_order_decision(update, context)

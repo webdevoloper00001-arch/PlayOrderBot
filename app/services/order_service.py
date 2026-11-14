@@ -602,13 +602,112 @@ class OrderService:
                     logger.warning("DB inconclusive order fallback to in-memory: %s", exc)
             return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
 
+    def _create_manual_review_order(
+        self,
+        order_code: str,
+        user_id: int,
+        verify_res: VerificationResult,
+        normalized_id: str,
+        tok_hash: Optional[str],
+        v_data: Optional[str],
+        purchase_date_str: Optional[str],
+        expiration_date_str: Optional[str],
+        expire_at_str: Optional[str],
+        review_note: str,
+        list_price: Optional[Decimal] = None,
+        total_price: Optional[Decimal] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        order_dict = {
+            "id": len(self._runtime_orders) + 1,
+            "order_code": order_code,
+            "user_id": user_id,
+            "application_package": verify_res.package_name,
+            "developer_reference": "GooglePlay",
+            "order_id_normalized": normalized_id,
+            "product_id": verify_res.product_id,
+            "purchase_token_hash": tok_hash,
+            "product_description": f"Product: {verify_res.product_id or 'Unknown'}",
+            "purchase_date": purchase_date_str,
+            "expiration_date": expiration_date_str,
+            "expire_at": expire_at_str,
+            "is_expired": False,
+            "item_type": None,
+            "list_price": float(list_price) if list_price is not None else None,
+            "total_price": float(total_price) if total_price is not None else None,
+            "rounded_amount": None,
+            "category_rate": None,
+            "submission_status": "PENDING_REVIEW",
+            "verification_status": "NOT_CHECKED",
+            "financial_status": "NOT_ELIGIBLE",
+            "reward_amount_minor": 0,
+            "review_note": review_note,
+            "verification_data": v_data,
+            "verified_at": now_str,
+            "created_at": now_str,
+            "updated_at": now_str,
+        }
+        self._runtime_orders[order_code] = order_dict
+
+        if self.firestore_repo is not None:
+            try:
+                self.firestore_repo.create_order(order_dict)
+                logger.info("Order %s (%s) held in PENDING_REVIEW: %s", order_code, normalized_id, review_note)
+                return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
+            except Exception as exc:
+                logger.error("Firestore create_order fallback: %s", exc)
+                return False, f"PERSISTENCE_ERROR: {exc}", None
+
+        if self.db is not None:
+            try:
+                with self.db.transaction() as conn:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO orders (
+                            order_code, user_id, application_package, developer_reference,
+                            order_id_normalized, product_id, purchase_token_hash,
+                            product_description, purchase_date,
+                            submission_status, verification_status, financial_status,
+                            reward_amount_minor, review_note, verification_data, verified_at
+                        ) VALUES (
+                            ?, ?, ?, 'GooglePlay',
+                            ?, ?, ?,
+                            ?, ?,
+                            'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
+                            0, ?, ?, CURRENT_TIMESTAMP
+                        );
+                        """,
+                        (
+                            order_code,
+                            user_id,
+                            verify_res.package_name,
+                            normalized_id,
+                            verify_res.product_id,
+                            tok_hash,
+                            f"Product: {verify_res.product_id or 'Unknown'}",
+                            purchase_date_str,
+                            review_note,
+                            v_data,
+                        ),
+                    )
+                    order_db_id = cursor.lastrowid
+                    order_dict["id"] = order_db_id
+                    row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
+                    logger.info("Order %s (%s) held in PENDING_REVIEW: %s", order_code, normalized_id, review_note)
+                    return True, "MANUAL_REVIEW_QUEUED", dict(row)
+            except Exception as exc:
+                logger.warning("DB manual review order fallback to in-memory: %s", exc)
+
+        logger.info("Order %s (%s) held in PENDING_REVIEW: %s (in-memory)", order_code, normalized_id, review_note)
+        return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
+
     def submit_order_by_id(
         self,
         user_id: int,
         raw_order_id: str,
         reward_amount_paisa: int = 6000,
         auto_verify: bool = True,
-        require_price_info: bool = False,
+        require_price_info: bool = True,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Validates and records an order submission using solely the Google Play Order ID.
@@ -898,177 +997,132 @@ class OrderService:
 
             list_price = verify_res.list_price
             total_price = verify_res.total_price
-            detected_category = None
-            rounded_amount = None
-            category_rate = None
-            paisa_to_credit = reward_amount_paisa
 
-            if list_price is not None and total_price is not None:
-                detected_category, diff = self.gpc_coupon_service.detect_order_category(list_price, total_price)
-                if detected_category:
-                    rounded_amount = self.gpc_coupon_service.round_reward_amount(list_price)
-                    category_rate = self.gpc_coupon_service.get_category_rate(detected_category)
-                    reward_bdt = self.gpc_coupon_service.calculate_reward_bdt(rounded_amount, detected_category, category_rate)
-                    paisa_to_credit = int(reward_bdt * Decimal("100"))
-                else:
-                    # Unclassifiable prices: safely route to manual review queue
-                    order_dict = {
-                        "id": len(self._runtime_orders) + 1,
-                        "order_code": order_code,
-                        "user_id": user_id,
-                        "application_package": verify_res.package_name,
-                        "developer_reference": "GooglePlay",
-                        "order_id_normalized": normalized_id,
-                        "product_id": verify_res.product_id,
-                        "purchase_token_hash": tok_hash,
-                        "product_description": f"Product: {verify_res.product_id or 'Unknown'}",
-                        "purchase_date": purchase_date_str,
-                        "expiration_date": expiration_date_str,
-                        "expire_at": expire_at_str,
-                        "is_expired": False,
-                        "submission_status": "PENDING_REVIEW",
-                        "verification_status": "NOT_CHECKED",
-                        "financial_status": "NOT_ELIGIBLE",
-                        "review_note": "Order prices unclassifiable; queued for manual classification",
-                        "verification_data": v_data,
-                        "verified_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                        "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                        "updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    self._runtime_orders[order_code] = order_dict
+            # Strict Financial Safety Guard 1: Missing or unparseable List Price
+            if list_price is None:
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Google Play order missing price details; queued for manual classification",
+                    list_price=None,
+                    total_price=total_price,
+                )
 
-                    if self.firestore_repo is not None:
-                        try:
-                            self.firestore_repo.create_order(order_dict)
-                            logger.info("Order %s (%s) held in PENDING_REVIEW: prices unclassifiable.", order_code, normalized_id)
-                            return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
-                        except Exception as exc:
-                            logger.error("Firestore create_order fallback: %s", exc)
-                            return False, f"PERSISTENCE_ERROR: {exc}", None
+            # Strict Financial Safety Guard 2: Zero or negative List Price
+            if list_price <= Decimal("0"):
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Google Play order list price is zero or non-positive; queued for manual classification",
+                    list_price=list_price,
+                    total_price=total_price,
+                )
 
-                    if self.db is not None:
-                        try:
-                            with self.db.transaction() as conn:
-                                cursor = conn.execute(
-                                    """
-                                    INSERT INTO orders (
-                                        order_code, user_id, application_package, developer_reference,
-                                        order_id_normalized, product_id, purchase_token_hash,
-                                        product_description, purchase_date,
-                                        submission_status, verification_status, financial_status,
-                                        review_note, verification_data, verified_at
-                                    ) VALUES (
-                                        ?, ?, ?, 'GooglePlay',
-                                        ?, ?, ?,
-                                        ?, ?,
-                                        'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
-                                        'Order prices unclassifiable; queued for manual classification',
-                                        ?, CURRENT_TIMESTAMP
-                                    );
-                                    """,
-                                    (
-                                        order_code,
-                                        user_id,
-                                        verify_res.package_name,
-                                        normalized_id,
-                                        verify_res.product_id,
-                                        tok_hash,
-                                        f"Product: {verify_res.product_id or 'Unknown'}",
-                                        purchase_date_str,
-                                        v_data,
-                                    ),
-                                )
-                                order_db_id = cursor.lastrowid
-                                order_dict["id"] = order_db_id
-                                row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
-                                logger.info("Order %s (%s) held in PENDING_REVIEW: prices unclassifiable.", order_code, normalized_id)
-                                return True, "MANUAL_REVIEW_QUEUED", dict(row)
-                        except Exception as exc:
-                            logger.warning("DB unclassifiable order fallback to in-memory: %s", exc)
+            # Strict Financial Safety Guard 3: Missing or negative Total Price
+            if total_price is None or total_price < Decimal("0"):
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Google Play order missing total price; queued for manual classification",
+                    list_price=list_price,
+                    total_price=None,
+                )
 
-                    logger.info("Order %s (%s) held in PENDING_REVIEW: prices unclassifiable (in-memory).", order_code, normalized_id)
-                    return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
+            # Strict Financial Safety Guard 4: Category Classification
+            detected_category, diff = self.gpc_coupon_service.detect_order_category(list_price, total_price)
+            if not detected_category or detected_category not in ("GPC", "Coupon"):
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Google Play order prices unclassifiable; queued for manual classification",
+                    list_price=list_price,
+                    total_price=total_price,
+                )
 
-            elif require_price_info:
-                # Safe failure handling when price info is missing and strictly required
-                order_dict = {
-                    "id": len(self._runtime_orders) + 1,
-                    "order_code": order_code,
-                    "user_id": user_id,
-                    "application_package": verify_res.package_name,
-                    "developer_reference": "GooglePlay",
-                    "order_id_normalized": normalized_id,
-                    "product_id": verify_res.product_id,
-                    "purchase_token_hash": tok_hash,
-                    "product_description": f"Product: {verify_res.product_id or 'Unknown'}",
-                    "purchase_date": purchase_date_str,
-                    "expiration_date": expiration_date_str,
-                    "expire_at": expire_at_str,
-                    "is_expired": False,
-                    "submission_status": "PENDING_REVIEW",
-                    "verification_status": "NOT_CHECKED",
-                    "financial_status": "NOT_ELIGIBLE",
-                    "review_note": "Google Play order missing price details; queued for manual classification",
-                    "verification_data": v_data,
-                    "verified_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                    "created_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                    "updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-                self._runtime_orders[order_code] = order_dict
+            # Strict Financial Safety Guard 5: Rounding and Reward Calculation
+            try:
+                rounded_amount = self.gpc_coupon_service.round_reward_amount(list_price)
+            except Exception as exc:
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note=f"Failed to round list price: {exc}; queued for manual review",
+                    list_price=list_price,
+                    total_price=total_price,
+                )
 
-                if self.firestore_repo is not None:
-                    try:
-                        self.firestore_repo.create_order(order_dict)
-                        logger.info("Order %s (%s) verified but missing price details; queued for manual review.", order_code, normalized_id)
-                        return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
-                    except Exception as exc:
-                        logger.error("Firestore create_order fallback: %s", exc)
-                        return False, f"PERSISTENCE_ERROR: {exc}", None
+            if rounded_amount <= Decimal("0"):
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Order rounded amount is zero; queued for manual review",
+                    list_price=list_price,
+                    total_price=total_price,
+                )
 
-                if self.db is not None:
-                    try:
-                        with self.db.transaction() as conn:
-                            cursor = conn.execute(
-                                """
-                                INSERT INTO orders (
-                                    order_code, user_id, application_package, developer_reference,
-                                    order_id_normalized, product_id, purchase_token_hash,
-                                    product_description, purchase_date,
-                                    submission_status, verification_status, financial_status,
-                                    review_note, verification_data, verified_at
-                                ) VALUES (
-                                    ?, ?, ?, 'GooglePlay',
-                                    ?, ?, ?,
-                                    ?, ?,
-                                    'PENDING_REVIEW', 'NOT_CHECKED', 'NOT_ELIGIBLE',
-                                    'Google Play order missing price details; queued for manual classification',
-                                    ?, CURRENT_TIMESTAMP
-                                );
-                                """,
-                                (
-                                    order_code,
-                                    user_id,
-                                    verify_res.package_name,
-                                    normalized_id,
-                                    verify_res.product_id,
-                                    tok_hash,
-                                    f"Product: {verify_res.product_id or 'Unknown'}",
-                                    purchase_date_str,
-                                    v_data,
-                                ),
-                            )
-                            order_db_id = cursor.lastrowid
-                            order_dict["id"] = order_db_id
-                            row = conn.execute("SELECT * FROM orders WHERE id = ?;", (order_db_id,)).fetchone()
-                            logger.info("Order %s (%s) verified but missing price details; queued for manual review.", order_code, normalized_id)
-                            return True, "MANUAL_REVIEW_QUEUED", dict(row)
-                    except Exception as exc:
-                        logger.warning("DB missing price order fallback to in-memory: %s", exc)
+            category_rate = self.gpc_coupon_service.get_category_rate(detected_category)
+            reward_bdt = self.gpc_coupon_service.calculate_reward_bdt(rounded_amount, detected_category, category_rate)
+            paisa_to_credit = int(reward_bdt * Decimal("100"))
 
-                logger.info("Order %s (%s) verified but missing price details (in-memory).", order_code, normalized_id)
-                return True, "MANUAL_REVIEW_QUEUED", dict(order_dict)
+            if paisa_to_credit <= 0:
+                return self._create_manual_review_order(
+                    order_code=order_code,
+                    user_id=user_id,
+                    verify_res=verify_res,
+                    normalized_id=normalized_id,
+                    tok_hash=tok_hash,
+                    v_data=v_data,
+                    purchase_date_str=purchase_date_str,
+                    expiration_date_str=expiration_date_str,
+                    expire_at_str=expire_at_str,
+                    review_note="Calculated reward is zero; queued for manual review",
+                    list_price=list_price,
+                    total_price=total_price,
+                )
 
-            item_type = detected_category or "GPC"
+            item_type = detected_category
 
             now_verified_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
             approval_fields = {
@@ -1078,7 +1132,7 @@ class OrderService:
                 "reward_amount_minor": paisa_to_credit,
                 "reviewed_by": 0,
                 "reviewed_at": now_verified_str,
-                "review_note": "Auto-verified by Google Play Developer API orders.get",
+                "review_note": f"Auto-verified by Google Play Developer API orders.get ({item_type}: List={list_price}, Total={total_price}, Rounded={rounded_amount})",
                 "verification_data": v_data,
                 "verified_at": now_verified_str,
                 "updated_at": now_verified_str,
@@ -1108,7 +1162,7 @@ class OrderService:
                 "reward_amount_minor": 0,
                 "reviewed_by": 0,
                 "reviewed_at": now_verified_str,
-                "review_note": "Auto-verified by Google Play Developer API orders.get",
+                "review_note": f"Auto-verified by Google Play Developer API orders.get ({item_type}: List={list_price}, Total={total_price}, Rounded={rounded_amount})",
                 "verification_data": v_data,
                 "verified_at": now_verified_str,
                 "created_at": now_verified_str,
@@ -1584,7 +1638,8 @@ class OrderService:
         norm_id = self.normalize_order_id(q)
         if self.firestore_repo is not None:
             try:
-                o = self.firestore_repo.get_order_by_code(q) or self.firestore_repo.check_duplicate_order_id(norm_id)
+                fn_norm = getattr(self.firestore_repo, "get_order_by_normalized_id", None)
+                o = self.firestore_repo.get_order_by_code(q) or (fn_norm(norm_id) if fn_norm else None) or self.firestore_repo.check_duplicate_order_id(norm_id)
                 if o:
                     return o
             except Exception:

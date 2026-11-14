@@ -668,3 +668,92 @@ class TestReferenceUIClone(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("MIN_PAYOUT_ERROR: Minimum payout is 300.00 BDT", msg)
         self.assertIsNone(p)
+
+    def test_23_start_command_displays_reference_reply_keyboard(self):
+        """23. /start displays the 9-button reference Reply Keyboard for users with language set."""
+        for test_lang in ("en", "bn"):
+            mock_msg = AsyncMock()
+            mock_user = MagicMock(id=2001, username="test_start_user", first_name="Rahim")
+            mock_update = MagicMock(effective_user=mock_user, effective_message=mock_msg)
+            ctx = self._get_context()
+            ctx.args = []
+            ctx.user_data = {"lang": test_lang}
+            self.user_service.get_or_create_user(2001, "test_start_user", "Rahim")
+            self.user_service.update_language(2001, test_lang)
+
+            run_async(start_handler(mock_update, ctx))
+
+            mock_msg.reply_text.assert_awaited_once()
+            _, kwargs = mock_msg.reply_text.call_args
+            reply_markup = kwargs.get("reply_markup")
+            self.assertIsNotNone(reply_markup)
+            self.assertTrue(hasattr(reply_markup, "keyboard"))
+            self.assertEqual(len(reply_markup.keyboard), 5)
+            self.assertEqual(sum(len(r) for r in reply_markup.keyboard), 9)
+            self.assertIn("🧾", reply_markup.keyboard[0][0].text)
+
+    def test_24_language_selection_mounts_reference_keyboard_bn_and_en(self):
+        """24. Selecting Bengali or English via callback mounts the 9-button reference Reply Keyboard."""
+        for lang_code in ("bn", "en"):
+            mock_query = AsyncMock()
+            mock_query.data = f"lang:set:{lang_code}"
+            mock_user = MagicMock(id=2002, username="lang_tester", first_name="Karim")
+            mock_update = MagicMock(callback_query=mock_query, effective_user=mock_user)
+            ctx = self._get_context()
+            self.user_service.get_or_create_user(2002, "lang_tester", "Karim")
+
+            run_async(callback_router(mock_update, ctx))
+
+            mock_query.answer.assert_awaited()
+            mock_query.edit_message_text.assert_awaited()
+            mock_query.message.reply_text.assert_awaited()
+            _, reply_kwargs = mock_query.message.reply_text.call_args
+            kb = reply_kwargs.get("reply_markup")
+            self.assertIsNotNone(kb)
+            self.assertTrue(hasattr(kb, "keyboard"))
+            self.assertEqual(len(kb.keyboard), 5)
+            self.assertEqual(sum(len(r) for r in kb.keyboard), 9)
+            self.assertEqual(self.user_service.get_user_by_telegram_id(2002)["language"], lang_code)
+
+    def test_25_all_nine_reference_menu_routes_via_text_message(self):
+        """25. All 9 reference menu buttons are correctly routed by ref_handle_menu_text_message."""
+        button_routes = [
+            ("🧾 Submit Order ID", "awaiting_order_id", True),
+            ("💰 Withdraw Balance", None, False),
+            ("📄 My All Orders", None, False),
+            ("🔎 Search Order ID", "awaiting_search_order_id", True),
+            ("👤 My Profile", None, False),
+            ("💳 Payment Method", None, False),
+            ("💸 Payment History", None, False),
+            ("✏️ Change Name", "awaiting_name_change", True),
+            ("ℹ️ Help", None, False),
+        ]
+
+        for btn_text, state_key, expected_val in button_routes:
+            mock_msg = AsyncMock()
+            mock_msg.text = btn_text
+            mock_user = MagicMock(id=1001, username="noman_trader", first_name="Noman")
+            mock_update = MagicMock(callback_query=None, effective_user=mock_user, effective_message=mock_msg)
+            ctx = self._get_context()
+            ctx.user_data = {"awaiting_order_id": False, "awaiting_search_order_id": False, "awaiting_name_change": False}
+
+            run_async(ref_handle_menu_text_message(mock_update, ctx))
+            mock_msg.reply_text.assert_awaited()
+            if state_key:
+                self.assertEqual(ctx.user_data.get(state_key), expected_val, f"Failed state for {btn_text}")
+
+    def test_26_cancel_conversation_with_menu_button_dispatches_directly(self):
+        """26. Tapping a reference menu button during a conversation cancels and dispatches immediately."""
+        from app.handlers.user_handlers import cancel_conversation
+        mock_msg = AsyncMock()
+        mock_msg.text = "💰 Withdraw Balance"
+        mock_user = MagicMock(id=1001, username="noman_trader", first_name="Noman")
+        mock_update = MagicMock(effective_user=mock_user, effective_message=mock_msg)
+        ctx = self._get_context()
+        ctx.user_data = {"awaiting_order_id": True}
+
+        res = run_async(cancel_conversation(mock_update, ctx))
+        from telegram.ext import ConversationHandler
+        self.assertEqual(res, ConversationHandler.END)
+        # Should have routed to withdraw screen
+        mock_msg.reply_text.assert_awaited()

@@ -1342,6 +1342,20 @@ class FirestoreRepository:
             return doc.to_dict() if doc.exists else None
         return self._mock_data["orders"].get(order_code)
 
+    def get_order_by_normalized_id(self, normalized_order_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves an order by its normalized Google Play Order ID (e.g. GPA.xxxx) regardless of status."""
+        norm_id = str(normalized_order_id).strip().upper()
+        if not norm_id:
+            return None
+        if not self.use_mock and self.client is not None:
+            query = self.client.collection("orders").where("order_id_normalized", "==", norm_id).limit(1)
+            docs = list(query.stream())
+            return docs[0].to_dict() if docs else None
+        for o in self._mock_data["orders"].values():
+            if str(o.get("order_id_normalized")).strip().upper() == norm_id:
+                return dict(o)
+        return None
+
     def check_duplicate_order_id(self, normalized_order_id: str) -> Optional[Dict[str, Any]]:
         """Checks if a normalized order ID is already approved or pending."""
         norm_id = str(normalized_order_id).strip().upper()
@@ -1550,6 +1564,24 @@ class FirestoreRepository:
             return
         self._mock_data["audit_logs"][log_id] = payload
 
+    def log_audit_event(
+        self,
+        action: str,
+        actor_id: int,
+        target_type: str,
+        target_id: Optional[str] = None,
+        details: Optional[Any] = None,
+    ) -> None:
+        """Alias for record_audit."""
+        det_str = str(details) if isinstance(details, (dict, list)) else details
+        self.record_audit(
+            actor_telegram_id=actor_id,
+            action=action,
+            entity_type=target_type,
+            entity_id=target_id,
+            details=det_str,
+        )
+
     # -------------------------------------------------------------------------
     # SUPPORT TICKETS & DISPUTES
     # -------------------------------------------------------------------------
@@ -1641,6 +1673,31 @@ class FirestoreRepository:
             return [d.to_dict() for d in query.stream()]
         disputes = [d for d in self._mock_data.get("disputes", {}).values() if d.get("status") == "OPEN"]
         return disputes[:limit]
+
+    def get_dispute_by_order(self, order_id_or_code: Any) -> Optional[Dict[str, Any]]:
+        """Retrieves an open dispute for a given order by order_code or order_id."""
+        s_val = str(order_id_or_code).strip()
+        if not self.use_mock and self.client is not None:
+            try:
+                query = self.client.collection("disputes").where("order_code", "==", s_val).where("status", "==", "OPEN").limit(1)
+                results = [d.to_dict() for d in query.stream()]
+                if results:
+                    return results[0]
+            except Exception:
+                pass
+            try:
+                int_id = int(s_val)
+                query2 = self.client.collection("disputes").where("order_id", "==", int_id).where("status", "==", "OPEN").limit(1)
+                results2 = [d.to_dict() for d in query2.stream()]
+                if results2:
+                    return results2[0]
+            except (ValueError, Exception):
+                pass
+            return None
+        for d in self._mock_data.get("disputes", {}).values():
+            if (str(d.get("order_code")) == s_val or str(d.get("order_id")) == s_val) and d.get("status") == "OPEN":
+                return d
+        return None
 
     def resolve_dispute(self, dispute_code: str, admin_id: int, decision: str, notes: str) -> bool:
         """Resolves an open dispute."""

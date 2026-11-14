@@ -11,7 +11,7 @@ Enforces:
 6. Safe failure handling on missing or invalid price data.
 """
 
-from decimal import Decimal, ROUND_FLOOR, InvalidOperation
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import logging
 import re
 from typing import Any, Dict, Optional, Tuple
@@ -75,6 +75,16 @@ class GpcCouponService:
         return DEFAULT_GPC_RATE if cat == "GPC" else DEFAULT_COUPON_RATE
 
     @staticmethod
+    def extract_currency(val: Any) -> Optional[str]:
+        """Extracts and normalizes currency code from dict or string representation."""
+        if not val or not isinstance(val, dict):
+            return None
+        curr = val.get("currency") or val.get("currencyCode") or val.get("currency_code")
+        if curr is not None and str(curr).strip():
+            return str(curr).strip().upper()
+        return None
+
+    @staticmethod
     def parse_price(val: Any) -> Optional[Decimal]:
         """Safely parses raw price representations (Decimal, int, float, str, dict) into Decimal."""
         if val is None:
@@ -92,6 +102,21 @@ class GpcCouponService:
             except (InvalidOperation, ValueError):
                 return None
         if isinstance(val, dict):
+            # Check currency inside dict if present
+            curr = GpcCouponService.extract_currency(val)
+            if curr is not None and curr != "USD":
+                logger.warning("Non-USD currency encountered in price object: %s", curr)
+                return None
+
+            # Check Google Play units and nanos (e.g. Money or Price protos)
+            if "units" in val or "nanos" in val:
+                try:
+                    units_val = Decimal(str(val.get("units", 0) or 0))
+                    nanos_val = Decimal(str(val.get("nanos", 0) or 0)) / Decimal("1000000000")
+                    return (units_val + nanos_val).quantize(Decimal("0.01"))
+                except (InvalidOperation, ValueError):
+                    pass
+
             # Check Google Play priceMicros or priceAmountMicros
             for micro_key in ("priceMicros", "priceAmountMicros"):
                 if micro_key in val and val[micro_key] is not None:
@@ -99,7 +124,8 @@ class GpcCouponService:
                         return (Decimal(str(val[micro_key])) / Decimal("1000000")).quantize(Decimal("0.01"))
                     except (InvalidOperation, ValueError):
                         pass
-            for val_key in ("value", "amount", "price"):
+
+            for val_key in ("value", "amount", "price", "formattedPrice"):
                 if val_key in val and val[val_key] is not None:
                     parsed = GpcCouponService.parse_price(val[val_key])
                     if parsed is not None:
@@ -110,49 +136,136 @@ class GpcCouponService:
         """
         Extracts list_price and total_price from a Google Play orders.get or purchases.products.get response dict.
         Returns (list_price: Decimal | None, total_price: Decimal | None).
+        Enforces:
+        - Google Play orders.get schema: lineItems[0].listingPrice and lineItems[0].total.
+        - Preserves currencyCode, units, nanos, priceMicros.
+        - Currency mismatch or non-USD currency returns (None, None) safely.
         """
         if not order_dict or not isinstance(order_dict, dict):
             return None, None
 
+        # Check top-level currency if present
+        order_currency = self.extract_currency(order_dict)
+        if order_currency and order_currency != "USD":
+            logger.warning("Order-level non-USD currency detected: %s", order_currency)
+            return None, None
+
         list_price: Optional[Decimal] = None
         total_price: Optional[Decimal] = None
+        list_curr: Optional[str] = None
+        total_curr: Optional[str] = None
 
-        # 1. Check top-level fields
-        for lp_key in ("list_price", "listPrice", "originalPrice", "original_price"):
-            if lp_key in order_dict and order_dict[lp_key] is not None:
-                list_price = self.parse_price(order_dict[lp_key])
-                if list_price is not None:
-                    break
-
-        for tp_key in ("total_price", "totalPrice", "total", "chargedPrice", "charged_price"):
-            if tp_key in order_dict and order_dict[tp_key] is not None:
-                total_price = self.parse_price(order_dict[tp_key])
-                if total_price is not None:
-                    break
-
-        # 2. Check lineItems array if list_price or total_price not found
+        # 1. Check lineItems array FIRST (authoritative Google Play orders.get resource)
         line_items = order_dict.get("lineItems")
         if isinstance(line_items, list) and line_items:
             first_item = line_items[0]
             if isinstance(first_item, dict):
-                if list_price is None:
-                    for lp_key in ("listPrice", "price", "originalPrice"):
-                        if lp_key in first_item and first_item[lp_key] is not None:
-                            list_price = self.parse_price(first_item[lp_key])
-                            if list_price is not None:
-                                break
-                if total_price is None:
-                    for tp_key in ("totalPrice", "chargedPrice", "price"):
-                        if tp_key in first_item and first_item[tp_key] is not None:
-                            total_price = self.parse_price(first_item[tp_key])
-                            if total_price is not None:
-                                break
+                item_currency = self.extract_currency(first_item)
+                if item_currency and item_currency != "USD":
+                    logger.warning("Line item non-USD currency detected: %s", item_currency)
+                    return None, None
 
-        # 3. Fallback: if only top-level 'price' or 'priceAmountMicros' is present
-        if list_price is None and "price" in order_dict:
-            list_price = self.parse_price(order_dict["price"])
-        if total_price is None and "price" in order_dict:
-            total_price = self.parse_price(order_dict["price"])
+                # Extract list price from lineItem
+                for lp_key in (
+                    "listingPrice",
+                    "listing_price",
+                    "listPrice",
+                    "list_price",
+                    "originalPrice",
+                    "original_price",
+                    "price",
+                ):
+                    if lp_key in first_item and first_item[lp_key] is not None:
+                        lp_raw = first_item[lp_key]
+                        list_curr = self.extract_currency(lp_raw) or item_currency or order_currency
+                        list_price = self.parse_price(lp_raw)
+                        if list_price is not None:
+                            break
+
+                # Extract total price from lineItem
+                for tp_key in (
+                    "total",
+                    "totalPrice",
+                    "total_price",
+                    "chargedPrice",
+                    "charged_price",
+                ):
+                    if tp_key in first_item and first_item[tp_key] is not None:
+                        tp_raw = first_item[tp_key]
+                        total_curr = self.extract_currency(tp_raw) or item_currency or order_currency
+                        total_price = self.parse_price(tp_raw)
+                        if total_price is not None:
+                            break
+
+                # Support nested lineItem details or oneTimePurchaseDetails
+                for sub_key in ("oneTimePurchaseDetails", "lineItemDetails"):
+                    sub_dict = first_item.get(sub_key)
+                    if isinstance(sub_dict, dict):
+                        if list_price is None:
+                            for lp_key in ("listingPrice", "listing_price", "listPrice", "list_price", "originalPrice"):
+                                if lp_key in sub_dict and sub_dict[lp_key] is not None:
+                                    list_curr = self.extract_currency(sub_dict[lp_key]) or list_curr
+                                    list_price = self.parse_price(sub_dict[lp_key])
+                                    if list_price is not None:
+                                        break
+                        if total_price is None:
+                            for tp_key in ("total", "totalPrice", "total_price", "price"):
+                                if tp_key in sub_dict and sub_dict[tp_key] is not None:
+                                    total_curr = self.extract_currency(sub_dict[tp_key]) or total_curr
+                                    total_price = self.parse_price(sub_dict[tp_key])
+                                    if total_price is not None:
+                                        break
+
+        # 2. Check top-level fields if list_price or total_price not yet found
+        if list_price is None:
+            for lp_key in (
+                "listingPrice",
+                "listing_price",
+                "list_price",
+                "listPrice",
+                "originalPrice",
+                "original_price",
+            ):
+                if lp_key in order_dict and order_dict[lp_key] is not None:
+                    lp_raw = order_dict[lp_key]
+                    list_curr = self.extract_currency(lp_raw) or list_curr or order_currency
+                    list_price = self.parse_price(lp_raw)
+                    if list_price is not None:
+                        break
+
+        if total_price is None:
+            for tp_key in (
+                "total",
+                "total_price",
+                "totalPrice",
+                "chargedPrice",
+                "charged_price",
+                "orderAmount",
+                "totalAmount",
+            ):
+                if tp_key in order_dict and order_dict[tp_key] is not None:
+                    tp_raw = order_dict[tp_key]
+                    total_curr = self.extract_currency(tp_raw) or total_curr or order_currency
+                    total_price = self.parse_price(tp_raw)
+                    if total_price is not None:
+                        break
+
+        # 3. Currency mismatch validation
+        if list_curr and total_curr and list_curr != total_curr:
+            logger.warning(
+                "Currency mismatch between list_price currency (%s) and total_price currency (%s)",
+                list_curr,
+                total_curr,
+            )
+            return None, None
+
+        if list_curr and list_curr != "USD":
+            logger.warning("Non-USD list_price currency: %s", list_curr)
+            return None, None
+
+        if total_curr and total_curr != "USD":
+            logger.warning("Non-USD total_price currency: %s", total_curr)
+            return None, None
 
         return list_price, total_price
 
@@ -168,7 +281,7 @@ class GpcCouponService:
         - Coupon if abs(list_price - total_price) > threshold
 
         Returns: (category: str | None, difference: Decimal | None).
-        Returns: (None, None) safely if either price is missing or invalid.
+        Returns: (None, None) safely if either price is missing, invalid, or negative.
         """
         if list_price is None or total_price is None:
             return None, None
@@ -176,7 +289,7 @@ class GpcCouponService:
         lp = self.parse_price(list_price)
         tp = self.parse_price(total_price)
 
-        if lp is None or tp is None:
+        if lp is None or tp is None or lp <= Decimal("0") or tp < Decimal("0"):
             logger.warning(
                 "Invalid price values provided for category detection: list_price=%s, total_price=%s",
                 list_price,
@@ -199,19 +312,21 @@ class GpcCouponService:
     @staticmethod
     def round_reward_amount(list_price: Any) -> Decimal:
         """
-        Rounds List Price to the nearest 0.50 increment using exact formula:
-        floor((list_price * 2) + 0.5) / 2
+        Rounds List Price to the nearest 0.50 increment using Decimal ROUND_HALF_UP on half-dollar units:
+        doubled = list_price * Decimal("2")
+        rounded_units = doubled.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return (rounded_units / Decimal("2")).quantize(Decimal("0.01"))
         """
         if list_price is None:
             raise ValueError("list_price cannot be None")
 
         lp = GpcCouponService.parse_price(list_price)
-        if lp is None:
+        if lp is None or lp < Decimal("0"):
             raise ValueError(f"Invalid list_price: {list_price}")
 
-        doubled = (lp * Decimal("2")) + Decimal("0.5")
-        floored = doubled.quantize(Decimal("1"), rounding=ROUND_FLOOR)
-        rounded = (floored / Decimal("2")).quantize(Decimal("0.01"))
+        doubled = lp * Decimal("2")
+        rounded_units = doubled.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        rounded = (rounded_units / Decimal("2")).quantize(Decimal("0.01"))
         return rounded
 
     def calculate_reward_bdt(

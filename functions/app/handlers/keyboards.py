@@ -317,3 +317,29 @@ def get_admin_back_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
         ],
     ]
     return InlineKeyboardMarkup(buttons)
+
+
+def get_file_dispute_keyboard(order_code: str, lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds inline keyboard allowing a user to file a dispute on a rejected or expired order."""
+    btn_text = get_message("btn_file_dispute", lang)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(btn_text, callback_data=f"dispute:order:{order_code}")],
+    ])
+
+
+def get_broadcast_preview_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Builds confirmation inline keyboard for admin broadcast."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(get_message("btn_admin_broadcast_confirm", lang), callback_data="admin:broadcast:confirm"),
+            InlineKeyboardButton(get_message("btn_admin_broadcast_cancel", lang), callback_data="admin:broadcast:cancel"),
+        ]
+    ])
+
+
+def get_broadcast_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+    """Builds entrypoint keyboard for admin broadcast dashboard."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(get_message("btn_admin_broadcast_compose", lang), callback_data="admin:broadcast:compose")],
+        [InlineKeyboardButton("⬅️ " + get_message("btn_admin_dashboard", lang), callback_data="admin:dashboard")],
+    ])
