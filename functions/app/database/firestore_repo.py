@@ -1419,6 +1419,22 @@ class FirestoreRepository:
         user_orders.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return user_orders[:limit]
 
+    def get_lifetime_orders_for_user(self, user_id: int) -> List[Dict[str, Any]]:
+        """
+        Retrieves all historical order records for a user without limit.
+        Used for calculating lifetime user order statistics.
+        """
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            try:
+                query = self.client.collection("orders").where("user_id", "==", uid)
+                return [d.to_dict() for d in query.stream()]
+            except Exception as exc:
+                logger.error("Firestore get_lifetime_orders_for_user error: %s", exc)
+                return []
+
+        return [dict(o) for o in self._mock_data["orders"].values() if int(o.get("user_id", -1)) == uid]
+
     def cleanup_expired_orders(self, now_dt: Optional[datetime] = None) -> int:
         """
         Cleans up expired orders whose 2-month expiration deadline has passed.

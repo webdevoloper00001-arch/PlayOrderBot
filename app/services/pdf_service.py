@@ -8,13 +8,17 @@ Supports:
 - Safe text encoding for standard Type 1 fonts (Helvetica, Helvetica-Bold)
 """
 
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 import io
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-BD_TZ = ZoneInfo("Asia/Dhaka")
+try:
+    BD_TZ = ZoneInfo("Asia/Dhaka")
+except Exception:
+    BD_TZ = timezone(timedelta(hours=6), name="BST")
 
 
 def get_bd_time_str(dt: Optional[Any] = None) -> str:
@@ -165,6 +169,7 @@ class PdfService:
         headers: List[str],
         col_widths: List[float],
         rows: List[List[str]],
+        footer_section: Optional[Dict[str, Any]] = None,
     ) -> bytes:
         """Generic table-based PDF report generator with automatic pagination."""
         builder = SimplePDFBuilder()
@@ -230,7 +235,54 @@ class PdfService:
 
             curr_y -= row_height
 
+        if footer_section:
+            # Bottom section (e.g. LIFETIME ORDER STATISTICS)
+            sec_title = escape_pdf_text(footer_section.get("title", ""))
+            lines = footer_section.get("lines", [])
+            card_h = 24.0 + len(lines) * 14.0
+            sec_height = card_h + 20.0
+
+            if curr_y - sec_height < builder.margin_bottom + 20:
+                page_ops = []
+                builder.pages_ops.append(page_ops)
+                curr_y = draw_page_header(page_ops, is_first=False)
+
+            curr_y -= 16
+            page_ops.append(f"0.94 0.95 0.97 rg {start_x:.2f} {curr_y - card_h + 14:.2f} {usable_w:.2f} {card_h:.2f} re f")
+            page_ops.append(f"0.78 0.82 0.88 RG 0.75 w {start_x:.2f} {curr_y - card_h + 14:.2f} {usable_w:.2f} {card_h:.2f} re S")
+
+            page_ops.append(f"BT /F2 10 Tf 0.12 0.20 0.35 rg {start_x + 8:.2f} {curr_y:.2f} Td ({sec_title}) Tj ET")
+            curr_y -= 15
+
+            for idx, l_text in enumerate(lines):
+                escaped_l = escape_pdf_text(l_text)
+                font_tag = "/F2" if idx == len(lines) - 1 else "/F1"
+                font_size = "9.5" if idx == len(lines) - 1 else "9"
+                page_ops.append(f"BT {font_tag} {font_size} Tf 0.15 0.15 0.15 rg {start_x + 8:.2f} {curr_y:.2f} Td ({escaped_l}) Tj ET")
+                curr_y -= 13
+
         return builder.build()
+
+    @classmethod
+    def filter_submitted_orders(cls, orders: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Filters submitted orders for the All Submitted Orders PDF:
+        - Completely excludes pure REJECTED orders
+        - Keeps ORDER_EXPIRED orders visible in the detail table
+        """
+        def _is_expired(o: Dict[str, Any]) -> bool:
+            vs = (o.get("verification_status") or "").strip().upper()
+            ss = (o.get("submission_status") or "").strip().upper()
+            return vs == "ORDER_EXPIRED" or ss == "EXPIRED" or bool(o.get("is_expired"))
+
+        def _is_rejected(o: Dict[str, Any]) -> bool:
+            if _is_expired(o):
+                return False
+            vs = (o.get("verification_status") or "").strip().upper()
+            ss = (o.get("submission_status") or "").strip().upper()
+            return ss == "REJECTED" or vs == "REJECTED" or bool(o.get("is_rejected"))
+
+        return [o for o in orders if not _is_rejected(o)]
 
     @classmethod
     def generate_all_orders_pdf(
@@ -238,36 +290,187 @@ class PdfService:
         user_name: str,
         telegram_id: int,
         orders: List[Dict[str, Any]],
+        lifetime_stats: Optional[Dict[str, int]] = None,
     ) -> bytes:
         """
         Generates All Submitted Orders PDF Report:
         - User name & Telegram ID
         - Report generation date/time (Bangladesh Time)
-        - Total order count
-        - Columns: #, Order ID, Submitted (BD Time), Amount, Category, Status
+        - Summary block distinguishing:
+          1. Total displayed orders
+          2. Approved/eligible GPC orders
+          3. Approved/eligible Coupon orders
+          4. Expired order count
+          5. GPC reward total
+          6. Coupon reward total
+          7. Combined verified reward total
+        - Columns: #, Order ID, Submitted Date (BD), Amount, Category, Reward (BDT), Status
+        - Financial safety:
+          - REJECTED orders: completely excluded from PDF and summaries
+          - ORDER_EXPIRED orders: displayed in table, status 'EXPIRED', stored category shown only if verified, reward strictly 0.00 BDT, excluded from reward totals and eligible category counts
+          - Zero/missing amount approved orders: marked '(Unverified)', strictly 0.00 BDT reward, excluded from reward totals
+        - Permanent bottom section: "LIFETIME ORDER STATISTICS"
+          - Total Lifetime GPC Orders
+          - Total Lifetime Coupon Orders
+          - Total Lifetime Eligible Orders (GPC + Coupon)
         """
         title = "ALL SUBMITTED ORDERS REPORT"
         now_bd = get_bd_time_str()
+
+        def _is_expired(o: Dict[str, Any]) -> bool:
+            vs = (o.get("verification_status") or "").strip().upper()
+            ss = (o.get("submission_status") or "").strip().upper()
+            return vs == "ORDER_EXPIRED" or ss == "EXPIRED" or bool(o.get("is_expired"))
+
+        def _is_category_verified(o: Dict[str, Any]) -> bool:
+            if "category_verified" in o:
+                return bool(o["category_verified"])
+            if "is_category_verified" in o:
+                return bool(o["is_category_verified"])
+            vs = (o.get("verification_status") or "").strip().upper()
+            if vs in ("GOOGLE_API_CONFIRMED", "VERIFIED"):
+                return True
+            list_p = o.get("list_price")
+            tot_p = o.get("total_price")
+            cat_rate = o.get("category_rate")
+            if list_p is not None and tot_p is not None and cat_rate is not None:
+                try:
+                    if Decimal(str(list_p)) > Decimal("0") and Decimal(str(tot_p)) >= Decimal("0"):
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        # Exclude REJECTED orders only; keep ORDER_EXPIRED orders in detail table
+        displayed_orders = cls.filter_submitted_orders(orders)
+
+        total_displayed = len(displayed_orders)
+        total_eligible_gpc = 0
+        total_eligible_coupon = 0
+        total_expired = 0
+        total_gpc_reward = Decimal("0.00")
+        total_coupon_reward = Decimal("0.00")
+
+        rows = []
+        headers = ["#", "Order ID", "Submitted Date (BD)", "Amount", "Category", "Reward (BDT)", "Status"]
+        col_widths = [18.0, 130.0, 115.0, 42.0, 48.0, 64.0, 98.0]
+
+        for idx, o in enumerate(displayed_orders, 1):
+            oid = o.get("order_id_normalized") or o.get("order_code") or "N/A"
+            sub_date = get_bd_time_str(o.get("created_at") or o.get("purchase_date"))
+
+            # Extract amount (USD)
+            amt_val = o.get("rounded_amount") if o.get("rounded_amount") is not None else o.get("list_price")
+            try:
+                amt = Decimal(str(amt_val)) if amt_val is not None else Decimal("0")
+            except Exception:
+                amt = Decimal("0")
+            amt_str = f"{amt:.2f}"
+
+            # Category classification
+            cat_raw = (o.get("item_type") or o.get("category") or "GPC").strip()
+            cat_clean = "Coupon" if cat_raw.lower() == "coupon" else "GPC"
+
+            if _is_expired(o):
+                total_expired += 1
+                # Expired orders strictly yield 0.00 BDT reward and do NOT inflate eligible counts or reward totals
+                order_reward = Decimal("0.00")
+                status_display = "EXPIRED"
+                # Display stored category only if verified
+                cat_display = cat_clean if _is_category_verified(o) else "N/A"
+            else:
+                # Active / approved orders
+                status_raw = (o.get("submission_status") or "APPROVED").strip()
+                is_financially_unverified = (
+                    amt <= Decimal("0")
+                    or o.get("financial_status") == "NOT_ELIGIBLE"
+                )
+
+                if is_financially_unverified:
+                    order_reward = Decimal("0.00")
+                    status_display = f"{status_raw} (Unverified)" if status_raw else "UNVERIFIED"
+                else:
+                    if o.get("reward_amount_minor") is not None and int(o.get("reward_amount_minor", 0)) > 0:
+                        order_reward = Decimal(str(o["reward_amount_minor"])) / Decimal("100")
+                    else:
+                        rate = Decimal("75") if cat_clean == "Coupon" else Decimal("85")
+                        order_reward = amt * rate
+
+                    if cat_clean == "GPC":
+                        total_gpc_reward += order_reward
+                    else:
+                        total_coupon_reward += order_reward
+                    status_display = status_raw
+
+                # Only non-expired eligible orders count towards eligible GPC/Coupon totals
+                if cat_clean == "GPC":
+                    total_eligible_gpc += 1
+                else:
+                    total_eligible_coupon += 1
+
+                cat_display = cat_clean
+
+            reward_str = f"{order_reward:.2f}"
+            rows.append([str(idx), str(oid), str(sub_date), amt_str, cat_display, reward_str, status_display])
+
+        combined_reward = total_gpc_reward + total_coupon_reward
+        total_eligible = total_eligible_gpc + total_eligible_coupon
+
         meta = [
             f"User Name: {user_name}  |  Telegram ID: {telegram_id}",
             f"Report Generated: {now_bd}",
-            f"Total Orders: {len(orders)}",
+            f"Total Displayed Orders: {total_displayed}",
+            f"Total Eligible Orders: {total_eligible}",
+            f"Approved/Eligible GPC Orders: {total_eligible_gpc}",
+            f"Approved/Eligible Coupon Orders: {total_eligible_coupon}",
+            f"Expired Order Count: {total_expired}",
+            f"Total GPC Reward (BDT): {total_gpc_reward:.2f} BDT",
+            f"Total Coupon Reward (BDT): {total_coupon_reward:.2f} BDT",
+            f"Combined Verified Reward (BDT): {combined_reward:.2f} BDT",
         ]
-        headers = ["#", "Order ID", "Submitted Date (BD)", "Amount", "Category", "Status"]
-        # Usable width: 515.28 -> [25, 170, 140, 60, 55, 65] = 515
-        col_widths = [25.0, 170.0, 140.0, 60.0, 55.0, 65.0]
 
-        rows = []
-        for idx, o in enumerate(orders, 1):
-            oid = o.get("order_id_normalized") or o.get("order_code") or "N/A"
-            sub_date = get_bd_time_str(o.get("created_at") or o.get("purchase_date"))
-            cat = o.get("item_type") or "GPC"
-            amt_val = o.get("rounded_amount") or o.get("list_price") or "0.00"
-            amt_str = f"{float(amt_val):.2f}" if isinstance(amt_val, (int, float)) else str(amt_val)
-            status = o.get("submission_status") or "PENDING"
-            rows.append([str(idx), str(oid), str(sub_date), amt_str, str(cat), str(status)])
+        # Lifetime Order Statistics
+        if lifetime_stats is not None:
+            lt_gpc = int(lifetime_stats.get("gpc", 0))
+            lt_coupon = int(lifetime_stats.get("coupon", 0))
+            lt_eligible = int(lifetime_stats.get("eligible", lt_gpc + lt_coupon))
+        else:
+            seen_ids = set()
+            lt_gpc = 0
+            lt_coupon = 0
+            for o in orders:
+                oid_k = (o.get("order_id_normalized") or o.get("order_code") or "").strip()
+                if not oid_k or oid_k in seen_ids:
+                    continue
+                seen_ids.add(oid_k)
+                st = (o.get("submission_status") or "").strip().upper()
+                vs = (o.get("verification_status") or "").strip().upper()
+                fs = (o.get("financial_status") or "").strip().upper()
+                if (
+                    st in ("REJECTED", "REFUNDED")
+                    or vs in ("REJECTED", "ORDER_EXPIRED")
+                    or fs in ("REVERSED", "NOT_ELIGIBLE")
+                    or o.get("is_rejected")
+                    or o.get("is_expired")
+                ):
+                    continue
+                ct = (o.get("item_type") or o.get("category") or "").strip().upper()
+                if ct == "GPC":
+                    lt_gpc += 1
+                elif ct == "COUPON":
+                    lt_coupon += 1
+            lt_eligible = lt_gpc + lt_coupon
 
-        return cls._create_report(title, meta, headers, col_widths, rows)
+        footer_section = {
+            "title": "LIFETIME ORDER STATISTICS",
+            "lines": [
+                f"Total Lifetime GPC Orders: {lt_gpc}",
+                f"Total Lifetime Coupon Orders: {lt_coupon}",
+                f"Total Lifetime Eligible Orders (GPC + Coupon): {lt_eligible}",
+            ],
+        }
+
+        return cls._create_report(title, meta, headers, col_widths, rows, footer_section=footer_section)
 
     @classmethod
     def generate_refunded_orders_pdf(

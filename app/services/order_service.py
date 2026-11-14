@@ -1701,6 +1701,88 @@ class OrderService:
         user_orders.sort(key=lambda x: x.get("created_at") or "", reverse=True)
         return user_orders
 
+    def get_lifetime_order_stats(self, user_id: int) -> Dict[str, int]:
+        """
+        Calculates lifetime GPC, Coupon, and Eligible order statistics for a user:
+        - Retrieves the user's complete historical Firestore order records
+        - Enforces strict user ownership filtering
+        - Excludes REJECTED and ORDER_EXPIRED orders
+        - Excludes REFUNDED and REVERSED orders
+        - Deduplicates by unique normalized order ID / order code
+        - Only counts classified GPC and Coupon orders (no invalid or unclassified)
+        - Safe aggregation with integer counts; returns 0 if no orders exist
+        Returns: {"gpc": int, "coupon": int, "eligible": int}
+        """
+        uid = int(user_id)
+        all_orders: List[Dict[str, Any]] = []
+
+        if self.firestore_repo is not None:
+            try:
+                all_orders = self.firestore_repo.get_lifetime_orders_for_user(uid)
+            except Exception as exc:
+                logger.error("Error retrieving lifetime orders from Firestore: %s", exc)
+                all_orders = []
+
+        if not all_orders and self.db is not None:
+            try:
+                with self.db.get_connection() as conn:
+                    cursor = conn.execute(
+                        "SELECT * FROM orders WHERE user_id = ?;",
+                        (uid,),
+                    )
+                    all_orders = [dict(r) for r in cursor.fetchall()]
+            except Exception as exc:
+                logger.error("Error retrieving lifetime orders from DB: %s", exc)
+
+        if not all_orders:
+            all_orders = [
+                dict(o) for o in self._runtime_orders.values()
+                if int(o.get("user_id", -1)) == uid
+            ]
+
+        seen_order_ids = set()
+        gpc_count = 0
+        coupon_count = 0
+
+        for o in all_orders:
+            # 1. Enforce strict user ownership filtering
+            if int(o.get("user_id", -1)) != uid:
+                continue
+
+            # 2. Prevent duplicate counting by unique order ID
+            oid = (o.get("order_id_normalized") or o.get("order_code") or "").strip()
+            if not oid or oid in seen_order_ids:
+                continue
+            seen_order_ids.add(oid)
+
+            # 3. Exclude REJECTED and ORDER_EXPIRED orders
+            sub_status = (o.get("submission_status") or "").strip().upper()
+            verif_status = (o.get("verification_status") or "").strip().upper()
+            fin_status = (o.get("financial_status") or "").strip().upper()
+
+            if sub_status in ("REJECTED", "REFUNDED"):
+                continue
+            if verif_status in ("REJECTED", "ORDER_EXPIRED"):
+                continue
+            if fin_status in ("REVERSED", "NOT_ELIGIBLE"):
+                continue
+            if o.get("is_rejected") or o.get("is_expired"):
+                continue
+
+            # 4. Strict classification: only count valid GPC or Coupon
+            cat_raw = (o.get("item_type") or o.get("category") or "").strip().upper()
+            if cat_raw == "GPC":
+                gpc_count += 1
+            elif cat_raw == "COUPON":
+                coupon_count += 1
+            # Invalid or unclassified orders are NOT counted as GPC or Coupon
+
+        return {
+            "gpc": gpc_count,
+            "coupon": coupon_count,
+            "eligible": gpc_count + coupon_count,
+        }
+
     def get_refunded_orders(self, user_id: int) -> List[Dict[str, Any]]:
         """Retrieves all refunded/reversed orders for a user."""
         if self.firestore_repo is not None:

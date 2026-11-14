@@ -1462,17 +1462,24 @@ async def ref_orders_pdf_callback(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "orders_pdf:all":
         orders = os.get_all_submitted_orders(uid)
-        if not orders:
+        displayed_orders = PdfService.filter_submitted_orders(orders)
+        if not displayed_orders:
             await query.edit_message_text(get_message("ref_orders_none_submitted", lang))
             return
-        pdf_bytes = PdfService.generate_all_orders_pdf(user_name, user.id, orders)
+        lifetime_stats = os.get_lifetime_order_stats(uid)
+        pdf_bytes = PdfService.generate_all_orders_pdf(
+            user_name,
+            user.id,
+            displayed_orders,
+            lifetime_stats=lifetime_stats,
+        )
         doc_io = io.BytesIO(pdf_bytes)
         doc_io.name = f"All_Orders_{user.id}.pdf"
         if update.effective_message:
             await update.effective_message.reply_document(
                 document=doc_io,
                 filename=f"All_Orders_{user.id}.pdf",
-                caption=f"📄 All Submitted Orders ({len(orders)} total)",
+                caption=f"📄 All Submitted Orders ({len(displayed_orders)} total)",
             )
 
     elif data == "orders_pdf:refunded":
