@@ -1,0 +1,179 @@
+name: Sync to Client A (Sheikh Ibrahim)
+
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Minimal permissions required on the source repository
+permissions:
+  contents: read
+
+jobs:
+  sync-client-a:
+    name: Synchronize to Client Repository
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check Synchronization Toggle
+        id: check_toggle
+        env:
+          CLIENT_A_SYNC_ENABLED: ${{ vars.CLIENT_A_SYNC_ENABLED }}
+        run: |
+          set +x
+          RAW_ENABLED="$CLIENT_A_SYNC_ENABLED"
+          # Normalize to lowercase and strip whitespace
+          NORM_ENABLED=$(echo "$RAW_ENABLED" | tr '[:upper:]' '[:lower:]' | xargs)
+
+          if [ "$NORM_ENABLED" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Synchronization is ENABLED (CLIENT_A_SYNC_ENABLED='${RAW_ENABLED}')."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "⏭️ Synchronization is SKIPPED (CLIENT_A_SYNC_ENABLED is '${RAW_ENABLED:-not set}')."
+          fi
+
+      - name: Validate Destination Token
+        id: validate_token
+        if: steps.check_toggle.outputs.enabled == 'true'
+        env:
+          SYNC_TOKEN: ${{ secrets.CLIENT_A_SYNC_TOKEN }}
+        run: |
+          set +x
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::CLIENT_A_SYNC_TOKEN secret is empty or missing. Please add CLIENT_A_SYNC_TOKEN under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          echo "::add-mask::$SYNC_TOKEN"
+          echo "✅ Authentication secret CLIENT_A_SYNC_TOKEN is present."
+
+      - name: Push to Client Repository
+        id: sync
+        if: steps.check_toggle.outputs.enabled == 'true'
+        env:
+          CLIENT_A_SYNC_TOKEN: ${{ secrets.CLIENT_A_SYNC_TOKEN }}
+        run: |
+          set +x
+          echo "::add-mask::$CLIENT_A_SYNC_TOKEN"
+
+          # Derive and mask base64 authentication payload
+          AUTH_TOKEN_B64="$(printf "x-access-token:%s" "$CLIENT_A_SYNC_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$AUTH_TOKEN_B64"
+
+          # Clear any extraheaders persisted by checkout or prior steps
+          git config --local --unset-all "http.https://github.com/.extraheader" 2>/dev/null || true
+
+          TARGET_REPO="webdevoloper00001-arch/Sheikh-Ibrahim-PlayOrderBot-Client"
+          TARGET_BRANCH="main"
+          # Use canonical repository URL without embedded credentials
+          TARGET_URL="https://github.com/${TARGET_REPO}.git"
+
+          # Guarantee destination remote cleanup on exit
+          cleanup() {
+            git remote remove destination 2>/dev/null || true
+            git config --local --unset-all "http.https://github.com/.extraheader" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "Configuring destination remote..."
+          git remote add destination "$TARGET_URL"
+
+          CURRENT_COMMIT="$(git rev-parse HEAD)"
+          CURRENT_SHORT="$(git rev-parse --short HEAD)"
+          echo "Initiating non-destructive push of commit ${CURRENT_SHORT} (${CURRENT_COMMIT}) to ${TARGET_REPO} (${TARGET_BRANCH})..."
+
+          # Strict fast-forward push: NEVER use --force, --force-with-lease, or +ref
+          # Authenticate via transient command-line header so credentials never touch the remote URL, disk config, or logs
+          if git -c http.extraheader="AUTHORIZATION: basic ${AUTH_TOKEN_B64}" push destination HEAD:refs/heads/${TARGET_BRANCH}; then
+            echo "✅ Successfully synchronized commit ${CURRENT_SHORT} to ${TARGET_REPO}:${TARGET_BRANCH}."
+          else
+            echo "::error::Push to ${TARGET_REPO} was rejected. Client branch has diverged or permissions are insufficient. No client commits were modified."
+            exit 1
+          fi
+
+      - name: Write Workflow Summary
+        if: always()
+        env:
+          CLIENT_A_SYNC_ENABLED: ${{ vars.CLIENT_A_SYNC_ENABLED }}
+          ENABLED_STATUS: ${{ steps.check_toggle.outputs.enabled }}
+          SYNC_OUTCOME: ${{ steps.sync.outcome }}
+          TOKEN_OUTCOME: ${{ steps.validate_token.outcome }}
+        run: |
+          set +x
+          COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo 'N/A')"
+          COMMIT_SHORT="$(git rev-parse --short HEAD 2>/dev/null || echo 'N/A')"
+          COMMIT_MSG="$(git log -1 --pretty=%B 2>/dev/null | head -n 1 | sed 's/[|`\\]/ /g' || echo 'N/A')"
+          CURRENT_SETTING="${CLIENT_A_SYNC_ENABLED:-'(not set / empty)'}"
+
+          if [ "$ENABLED_STATUS" != "true" ]; then
+            cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          ## ⏭️ Client Synchronization Skipped
+
+          Synchronization to **Sheikh-Ibrahim-PlayOrderBot-Client** was **skipped** because repository variable \`CLIENT_A_SYNC_ENABLED\` is not set to \`"true"\`.
+
+          | Parameter | Value |
+          |---|---|
+          | **Repository Variable** | \`CLIENT_A_SYNC_ENABLED\` |
+          | **Current Setting** | \`${CURRENT_SETTING}\` |
+          | **Destination Repository** | \`webdevoloper00001-arch/Sheikh-Ibrahim-PlayOrderBot-Client\` |
+          | **Destination Branch** | \`main\` |
+          | **Action Taken** | None (Client repository untouched) |
+
+          > ℹ️ *To enable automatic synchronization on push to \`main\`, navigate to **Settings → Secrets and variables → Actions → Variables** and set \`CLIENT_A_SYNC_ENABLED\` to \`true\`.*
+          EOF
+          elif [ "$TOKEN_OUTCOME" == "failure" ]; then
+            cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          ## ❌ Client Synchronization Failed (Missing Token)
+
+          Synchronization was enabled, but secret \`CLIENT_A_SYNC_TOKEN\` is missing or empty.
+
+          | Parameter | Value |
+          |---|---|
+          | **Destination Repository** | \`webdevoloper00001-arch/Sheikh-Ibrahim-PlayOrderBot-Client\` |
+          | **Required Secret** | \`CLIENT_A_SYNC_TOKEN\` |
+          | **Status** | Failed — Authentication token missing |
+
+          > ⚠️ *Please configure \`CLIENT_A_SYNC_TOKEN\` under **Settings → Secrets and variables → Actions → Secrets** with a GitHub Personal Access Token (PAT) having \`repo\` / \`contents:write\` permissions to the destination repository.*
+          EOF
+          elif [ "$SYNC_OUTCOME" == "success" ]; then
+            cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          ## ✅ Client Synchronization Succeeded
+
+          Successfully synchronized commit \`${COMMIT_SHORT}\` to **Sheikh-Ibrahim-PlayOrderBot-Client:main**.
+
+          | Parameter | Value |
+          |---|---|
+          | **Source Repository** | \`webdevoloper00001-arch/PlayOrderBot\` |
+          | **Source Branch** | \`main\` |
+          | **Commit SHA** | \`${COMMIT_SHA}\` |
+          | **Commit Subject** | ${COMMIT_MSG} |
+          | **Destination Repository** | \`webdevoloper00001-arch/Sheikh-Ibrahim-PlayOrderBot-Client\` |
+          | **Destination Branch** | \`main\` |
+          | **Sync Type** | Fast-Forward (Commit History Preserved) |
+          | **Force Push** | ❌ No (Strictly prohibited) |
+          | **Status** | Complete |
+          EOF
+          else
+            cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          ## ❌ Client Synchronization Failed (Push Rejected)
+
+          Push to **Sheikh-Ibrahim-PlayOrderBot-Client:main** was rejected.
+
+          | Parameter | Value |
+          |---|---|
+          | **Source Repository** | \`webdevoloper00001-arch/PlayOrderBot\` |
+          | **Destination Repository** | \`webdevoloper00001-arch/Sheikh-Ibrahim-PlayOrderBot-Client\` |
+          | **Destination Branch** | \`main\` |
+          | **Safety Guarantee** | **Zero overwrite**: Force-push is strictly disabled. No client history was lost or rewritten. |
+          | **Probable Cause** | Client repository \`main\` branch contains new commits that diverged from this repository, or insufficient token permissions. |
+
+          > ⚠️ *Review the step logs for raw Git rejection details.*
+          EOF
+          fi
