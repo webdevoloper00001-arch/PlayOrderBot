@@ -1,0 +1,549 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  Wallet,
+  CheckCircle,
+  XCircle,
+  Clock,
+  Search,
+  RefreshCw,
+  Eye,
+  AlertCircle,
+  ArrowUpRight,
+  ShieldAlert,
+  ChevronLeft,
+  ChevronRight,
+  Send,
+} from 'lucide-react';
+import { Card } from '../components/common/Card';
+import { Table, TableHead, TableBody, TableRow, TableCell } from '../components/common/Table';
+import { Badge } from '../components/common/Badge';
+import { Button } from '../components/common/Button';
+import { Input } from '../components/common/Input';
+import { Modal } from '../components/common/Modal';
+import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { EmptyState } from '../components/common/EmptyState';
+import { AlertBanner } from '../components/common/AlertBanner';
+import { withdrawalsApi } from '../api/client';
+
+const STATUS_TABS = [
+  { key: 'ALL', label: 'All Payouts' },
+  { key: 'REQUESTED', label: 'Pending Review' },
+  { key: 'APPROVED', label: 'Approved (Awaiting Disbursal)' },
+  { key: 'PAID', label: 'Paid (Completed)' },
+  { key: 'REJECTED', label: 'Rejected' },
+];
+
+export function WithdrawalsPage() {
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [searchInput, setSearchInput] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
+
+  const [withdrawals, setWithdrawals] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const limit = 20;
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [actionSuccess, setActionSuccess] = useState(null);
+
+  // Detail & Action Modal state
+  const [selectedPayout, setSelectedPayout] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewNote, setReviewNote] = useState('');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [actionError, setActionError] = useState(null);
+
+  const fetchWithdrawals = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await withdrawalsApi.list({
+        status: statusFilter,
+        search: searchTerm,
+        limit,
+        offset,
+      });
+
+      if (res.ok) {
+        setWithdrawals(res.withdrawals || []);
+        setTotal(res.total || 0);
+      } else {
+        setError(res.message || 'Failed to retrieve withdrawals.');
+      }
+    } catch (err) {
+      setError(err?.message || 'Error querying withdrawals from database.');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter, searchTerm, offset]);
+
+  useEffect(() => {
+    fetchWithdrawals();
+  }, [fetchWithdrawals]);
+
+  const handleSearchSubmit = (e) => {
+    e.preventDefault();
+    setOffset(0);
+    setSearchTerm(searchInput.trim());
+  };
+
+  const handleOpenDetail = async (payoutCode) => {
+    setSelectedPayout(null);
+    setActionError(null);
+    setReviewNote('');
+    setPaymentRef('');
+    try {
+      const res = await withdrawalsApi.get(payoutCode);
+      if (res.ok && res.withdrawal) {
+        setSelectedPayout(res.withdrawal);
+      } else {
+        setError(res.message || 'Failed to load withdrawal detail.');
+      }
+    } catch (err) {
+      setError(err?.message || 'Error loading withdrawal detail.');
+    }
+  };
+
+  const handleApprove = async () => {
+    if (!selectedPayout) return;
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      const res = await withdrawalsApi.approve(selectedPayout.payout_code, {
+        review_note: reviewNote.trim(),
+      });
+
+      if (res.ok) {
+        setActionSuccess(`Payout ${selectedPayout.payout_code} approved for disbursal.`);
+        setSelectedPayout(null);
+        fetchWithdrawals();
+      } else {
+        setActionError(res.message || 'Failed to approve withdrawal.');
+      }
+    } catch (err) {
+      setActionError(err?.message || 'Error approving withdrawal.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReject = async () => {
+    if (!selectedPayout) return;
+    if (!reviewNote.trim()) {
+      setActionError('A rejection reason note is required to explain why funds are refunded.');
+      return;
+    }
+
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      const res = await withdrawalsApi.reject(selectedPayout.payout_code, {
+        review_note: reviewNote.trim(),
+      });
+
+      if (res.ok) {
+        setActionSuccess(`Payout ${selectedPayout.payout_code} rejected. Reserved funds refunded to user vault.`);
+        setSelectedPayout(null);
+        fetchWithdrawals();
+      } else {
+        setActionError(res.message || 'Failed to reject withdrawal.');
+      }
+    } catch (err) {
+      setActionError(err?.message || 'Error rejecting withdrawal.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleMarkPaid = async () => {
+    if (!selectedPayout) return;
+    if (!paymentRef.trim()) {
+      setActionError('MFS Transaction ID / Reference (e.g. TrxID) is required to mark as paid.');
+      return;
+    }
+
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      const res = await withdrawalsApi.markPaid(selectedPayout.payout_code, {
+        payment_reference: paymentRef.trim(),
+        review_note: reviewNote.trim(),
+      });
+
+      if (res.ok) {
+        setActionSuccess(`Payout ${selectedPayout.payout_code} marked as PAID. Reference: ${paymentRef.trim()}.`);
+        setSelectedPayout(null);
+        fetchWithdrawals();
+      } else {
+        setActionError(res.message || 'Failed to mark withdrawal as paid.');
+      }
+    } catch (err) {
+      setActionError(err?.message || 'Error confirming disbursement.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const getStatusBadge = (status) => {
+    switch (status) {
+      case 'PAID':
+        return <Badge variant="success" dot>Paid</Badge>;
+      case 'APPROVED':
+        return <Badge variant="primary" dot>Approved</Badge>;
+      case 'REQUESTED':
+      case 'UNDER_REVIEW':
+        return <Badge variant="warning" dot>Pending Review</Badge>;
+      case 'REJECTED':
+        return <Badge variant="danger" dot>Rejected</Badge>;
+      default:
+        return <Badge variant="neutral">{status}</Badge>;
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 tracking-tight">Withdrawal Requests</h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Strict FIFO queue ordering, atomic double-entry balance releases, and MFS disbursement tracking.
+          </p>
+        </div>
+        <Button size="sm" variant="outline" onClick={fetchWithdrawals} disabled={loading}>
+          <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </Button>
+      </div>
+
+      {actionSuccess && (
+        <AlertBanner
+          variant="success"
+          title="Withdrawal Updated"
+          message={actionSuccess}
+          onDismiss={() => setActionSuccess(null)}
+        />
+      )}
+
+      {error && (
+        <AlertBanner
+          variant="error"
+          title="Withdrawals Query Notice"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
+
+      <Card>
+        {/* Filters and Search Bar */}
+        <div className="p-4 border-b border-slate-100 flex flex-col md:flex-row gap-3 items-center justify-between">
+          <div className="flex flex-wrap gap-1 bg-slate-100 p-1 rounded-lg w-full md:w-auto">
+            {STATUS_TABS.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => {
+                  setOffset(0);
+                  setStatusFilter(tab.key);
+                }}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  statusFilter === tab.key
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <form onSubmit={handleSearchSubmit} className="w-full md:w-72 flex gap-2">
+            <Input
+              icon={Search}
+              placeholder="Payout Code, User, or Phone..."
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+            <Button size="sm" type="submit" variant="primary">
+              Filter
+            </Button>
+          </form>
+        </div>
+
+        {/* Withdrawals Table */}
+        {loading ? (
+          <div className="py-16 flex justify-center">
+            <LoadingSpinner size="lg" text="Retrieving payout requests from database..." />
+          </div>
+        ) : withdrawals.length === 0 ? (
+          <EmptyState
+            title="No withdrawals found"
+            description={searchTerm ? `No withdrawals matched "${searchTerm}".` : 'No payout requests in this queue.'}
+            actionLabel="Reset Filters"
+            onAction={() => {
+              setStatusFilter('ALL');
+              setSearchInput('');
+              setSearchTerm('');
+              setOffset(0);
+            }}
+          />
+        ) : (
+          <>
+            <Table>
+              <TableHead>
+                <tr>
+                  <TableCell isHeader>FIFO Queue</TableCell>
+                  <TableCell isHeader>Payout Code</TableCell>
+                  <TableCell isHeader>User ID</TableCell>
+                  <TableCell isHeader>MFS Channel & Account</TableCell>
+                  <TableCell isHeader>Amount (BDT)</TableCell>
+                  <TableCell isHeader>Status</TableCell>
+                  <TableCell isHeader>Requested At</TableCell>
+                  <TableCell isHeader className="text-right">Actions</TableCell>
+                </tr>
+              </TableHead>
+              <TableBody>
+                {withdrawals.map((w, index) => {
+                  const amtBdt = ((w.amount_minor || 0) / 100);
+                  const isPending = w.status === 'REQUESTED' || w.status === 'UNDER_REVIEW';
+                  return (
+                    <TableRow key={w.payout_code}>
+                      <TableCell>
+                        {isPending ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                            #{offset + index + 1}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="font-mono font-medium text-slate-900">
+                        {w.payout_code}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-brand-600">
+                        {w.user_id}
+                      </TableCell>
+                      <TableCell>
+                        <div className="font-medium text-slate-800">{w.method}</div>
+                        <div className="text-xs font-mono text-slate-400">
+                          {w.account_number_masked || w.account_number}
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-bold text-slate-900">
+                        ৳{amtBdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </TableCell>
+                      <TableCell>{getStatusBadge(w.status)}</TableCell>
+                      <TableCell className="text-xs text-slate-500">
+                        {w.created_at ? w.created_at.replace('T', ' ').substring(0, 16) : 'N/A'}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => handleOpenDetail(w.payout_code)}
+                        >
+                          <Eye className="w-3.5 h-3.5 mr-1" />
+                          Process
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+
+            {/* Pagination Controls */}
+            <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+              <div>
+                Showing <span className="font-semibold text-slate-800">{offset + 1}</span> to{' '}
+                <span className="font-semibold text-slate-800">{Math.min(offset + limit, total)}</span> of{' '}
+                <span className="font-semibold text-slate-800">{total}</span> payout requests
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset === 0}
+                  onClick={() => setOffset((prev) => Math.max(0, prev - limit))}
+                >
+                  <ChevronLeft className="w-3.5 h-3.5 mr-1" />
+                  Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset + limit >= total}
+                  onClick={() => setOffset((prev) => prev + limit)}
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
+      </Card>
+
+      {/* Payout Detail & Processing Modal */}
+      {selectedPayout && (
+        <Modal
+          isOpen={true}
+          onClose={() => setSelectedPayout(null)}
+          title={`Process Withdrawal: ${selectedPayout.payout_code}`}
+          maxWidth="max-w-lg"
+        >
+          <div className="space-y-4">
+            {actionError && (
+              <AlertBanner
+                variant="error"
+                title="Action Error"
+                message={actionError}
+                onDismiss={() => setActionError(null)}
+              />
+            )}
+
+            {/* Payout Metadata Grid */}
+            <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+              <div>
+                <span className="text-slate-400 block">User Telegram ID</span>
+                <span className="font-mono font-semibold text-slate-900">{selectedPayout.user_id}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Current Status</span>
+                <div>{getStatusBadge(selectedPayout.status)}</div>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Channel / Provider</span>
+                <span className="font-semibold text-slate-800">{selectedPayout.method}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Account Number</span>
+                <span className="font-mono font-semibold text-slate-900">
+                  {selectedPayout.account_number_masked || selectedPayout.account_number}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Payout Amount</span>
+                <span className="font-bold text-base text-slate-900">
+                  ৳{((selectedPayout.amount_minor || 0) / 100).toFixed(2)} BDT
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Requested At</span>
+                <span className="text-slate-600">{selectedPayout.created_at || 'N/A'}</span>
+              </div>
+            </div>
+
+            {/* Status-specific action controls */}
+            {selectedPayout.status === 'REQUESTED' || selectedPayout.status === 'UNDER_REVIEW' ? (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="text-xs text-slate-600">
+                  <strong>Decision Required:</strong> You may approve this payout for queue disbursal, or reject it to immediately refund reserved funds back to the user vault.
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Administrative Note (Audited)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="Mandatory if rejecting..."
+                    value={reviewNote}
+                    onChange={(e) => setReviewNote(e.target.value)}
+                    className="w-full text-xs rounded-xl border border-slate-200 p-2.5 focus:ring-2 focus:ring-brand-500 outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="text-rose-600 hover:bg-rose-50 border-rose-200"
+                    onClick={handleReject}
+                    disabled={submitting}
+                  >
+                    <XCircle className="w-4 h-4 mr-1.5" />
+                    Reject & Refund
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={handleApprove}
+                    disabled={submitting}
+                  >
+                    <CheckCircle className="w-4 h-4 mr-1.5" />
+                    {submitting ? 'Approving...' : 'Approve for Payment'}
+                  </Button>
+                </div>
+              </div>
+            ) : selectedPayout.status === 'APPROVED' ? (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="p-2.5 bg-brand-50 border border-brand-200 rounded-xl text-xs text-brand-900">
+                  <strong>Ready for Disbursal:</strong> Disburse ৳{((selectedPayout.amount_minor || 0) / 100).toFixed(2)} BDT to <code>{selectedPayout.account_number_masked || selectedPayout.account_number}</code> via {selectedPayout.method}, then enter the transaction ID below.
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    MFS Transaction ID / Reference (Mandatory)
+                  </label>
+                  <Input
+                    placeholder="e.g. TrxID 9K28A1M84"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Completion Note
+                  </label>
+                  <Input
+                    placeholder="Optional disbursal details..."
+                    value={reviewNote}
+                    onChange={(e) => setReviewNote(e.target.value)}
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="text-rose-600 hover:bg-rose-50 border-rose-200"
+                    onClick={handleReject}
+                    disabled={submitting}
+                  >
+                    Reject & Refund
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={handleMarkPaid}
+                    disabled={submitting || !paymentRef.trim()}
+                  >
+                    <Send className="w-3.5 h-3.5 mr-1.5" />
+                    {submitting ? 'Confirming...' : 'Mark as PAID'}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 bg-slate-50 rounded-xl text-xs text-slate-600 space-y-1">
+                <span className="font-semibold block text-slate-700">Disbursement Record:</span>
+                <div>Status: <strong>{selectedPayout.status}</strong></div>
+                {selectedPayout.payment_reference && (
+                  <div>Transaction Reference: <strong className="font-mono">{selectedPayout.payment_reference}</strong></div>
+                )}
+                {selectedPayout.review_note && (
+                  <div>Note: <em>"{selectedPayout.review_note}"</em></div>
+                )}
+                {selectedPayout.reviewed_by && (
+                  <div>Processed by: <span className="font-mono">{selectedPayout.reviewed_by}</span></div>
+                )}
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

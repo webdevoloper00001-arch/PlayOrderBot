@@ -186,8 +186,9 @@ class TestWithdrawNavigation(unittest.TestCase):
         update.effective_message.reply_text.assert_called_once()
         sent_text = update.effective_message.reply_text.call_args[0][0]
         self.assertIn("500.00", sent_text)
-        self.assertIn("bKash", sent_text)
-        self.assertIn("01712345678", sent_text)
+        reply_markup = update.effective_message.reply_text.call_args[1].get("reply_markup")
+        buttons = [btn.text for row in reply_markup.inline_keyboard for btn in row]
+        self.assertIn("bKash", buttons)
         self.assertNotIn("unexpected error", sent_text.lower())
 
     def test_06_active_payout_in_queue_retrieval_no_keyerror(self):
@@ -198,12 +199,14 @@ class TestWithdrawNavigation(unittest.TestCase):
             method_type="bKash",
             account_value="01712345678",
         )
+        self.payout_service.request_payout(
+            user_id=987654321,
+            amount_paisa=40000,
+            payment_method="bKash",
+            recipient_wallet="01712345678",
+        )
 
-        # First request puts it in queue
-        update, context = self._create_update_and_context("💰 Withdraw Balance")
-        asyncio.run(ref_handle_withdraw(update, context))
-
-        # Second request checks active queue position
+        # Check active queue position
         update2, context2 = self._create_update_and_context("💰 Withdraw Balance")
         asyncio.run(ref_handle_withdraw(update2, context2))
 
@@ -213,33 +216,35 @@ class TestWithdrawNavigation(unittest.TestCase):
         self.assertEqual(sent_text, expected_in_queue)
 
     # -------------------------------------------------------------------------
-    # Criteria 6: All payment methods functional (bKash, Nagad, CellFin, Binance, Bank)
+    # Criteria 6: All active payment methods functional (bKash, Nagad, Binance, Bank)
     # -------------------------------------------------------------------------
     def test_07_all_payment_methods_functional(self):
-        """Verify bKash, Nagad, CellFin, Binance, and Bank withdrawal routing."""
+        """Verify bKash, Nagad, Binance withdrawal method selection."""
         test_cases = [
-            ("bkash", "01711111111", "bKash", "01711111111"),
-            ("nagad", "01822222222", "Nagad", "01822222222"),
-            ("cellfin", "01933333333", "CellFin", "01933333333"),
-            ("binance_uid", "12345678", "Binance", "UID: 12345678"),
+            ("bkash", "01711111111", "bKash"),
+            ("nagad", "01822222222", "Nagad"),
+            ("binance_uid", "12345678", "Binance"),
         ]
 
-        for idx, (method_key, wallet_val, expected_meth, expected_wallet) in enumerate(test_cases, start=1):
+        for idx, (method_key, wallet_val, expected_meth) in enumerate(test_cases, start=1):
             tid = 9000000 + idx
             self.user_service.get_or_create_user(telegram_id=tid, username=f"user_{tid}", first_name="U")
             self.user_service.update_language(tid, "en")
             self._credit_balance(tid, 35000)
-            self.user_service.set_user_payment_method(telegram_id=tid, method_type=method_key, account_value=wallet_val)
+            if method_key == "binance_uid":
+                self.user_service.update_binance_details(tid, binance_uid=wallet_val)
+            else:
+                self.user_service.set_user_payment_method(telegram_id=tid, method_type=method_key, account_value=wallet_val)
 
             update, context = self._create_update_and_context("💰 Withdraw Balance", user_id=tid)
             asyncio.run(ref_handle_withdraw(update, context))
 
-            sent_text = update.effective_message.reply_text.call_args[0][0]
-            self.assertIn(expected_meth, sent_text)
-            self.assertIn(expected_wallet, sent_text)
+            reply_markup = update.effective_message.reply_text.call_args[1].get("reply_markup")
+            buttons = [btn.text for row in reply_markup.inline_keyboard for btn in row]
+            self.assertIn(expected_meth, buttons)
 
     def test_08_structured_bank_payment_method_functional(self):
-        """Verify structured Bank details route cleanly to withdrawal."""
+        """Verify structured Bank details route cleanly to withdrawal selection."""
         tid = 9111222
         self.user_service.get_or_create_user(telegram_id=tid, username="bank_user", first_name="Bank")
         self.user_service.update_language(tid, "en")
@@ -254,17 +259,15 @@ class TestWithdrawNavigation(unittest.TestCase):
         update, context = self._create_update_and_context("💰 Withdraw Balance", user_id=tid)
         asyncio.run(ref_handle_withdraw(update, context))
 
-        sent_text = update.effective_message.reply_text.call_args[0][0]
-        self.assertIn("Bank", sent_text)
-        self.assertIn("Islami Bank Bangladesh", sent_text)
-        self.assertIn("20501234567890", sent_text)
-        self.assertIn("John Doe", sent_text)
+        reply_markup = update.effective_message.reply_text.call_args[1].get("reply_markup")
+        buttons = [btn.text for row in reply_markup.inline_keyboard for btn in row]
+        self.assertIn("Bank", buttons)
 
     # -------------------------------------------------------------------------
     # Criteria 7: Missing payment method produces clear prompt
     # -------------------------------------------------------------------------
     def test_09_missing_payment_method_clear_error(self):
-        """User with balance but no payment method receives ref_withdraw_need_method."""
+        """User with balance but no payment method receives ref_withdraw_no_saved_methods."""
         tid = 9999000
         self.user_service.get_or_create_user(telegram_id=tid, username="no_method", first_name="No Method")
         self.user_service.update_language(tid, "en")
@@ -275,7 +278,7 @@ class TestWithdrawNavigation(unittest.TestCase):
 
         update.effective_message.reply_text.assert_called_once()
         sent_text = update.effective_message.reply_text.call_args[0][0]
-        self.assertEqual(sent_text, get_message("ref_withdraw_need_method", "en"))
+        self.assertEqual(sent_text, get_message("ref_withdraw_no_saved_methods", "en"))
 
     # -------------------------------------------------------------------------
     # Criteria 8: Conversation state reset across menu navigations

@@ -37,6 +37,7 @@ from app.handlers.user_handlers import (
     ref_handle_help,
     ref_orders_pdf_callback,
     ref_payment_method_callback,
+    ref_withdraw_callback,
     ref_payment_history_callback,
     ref_help_tutorial_callback,
     ref_dispute_button_callback,
@@ -47,14 +48,17 @@ logger = logging.getLogger("PlayOrderBot.Handlers.Common")
 
 def get_user_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
     user = update.effective_user
-    if user and "user_service" in context.bot_data:
+    if user and context.bot_data and "user_service" in context.bot_data:
         us: UserService = context.bot_data["user_service"]
         u = us.get_user_by_telegram_id(user.id)
         if u and u.get("language"):
             return str(u["language"])
     if context.user_data and "lang" in context.user_data:
         return str(context.user_data["lang"])
-    return "bn"
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+    if cfg and getattr(cfg, "default_language", None):
+        return str(cfg.default_language)
+    return "en"
 
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -84,11 +88,11 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         is_new = profile.get("is_new", False)
         language_selected = bool(profile.get("language_selected", 0))
-        lang = profile.get("language", "bn")
+        lang = profile.get("language") or "en"
     else:
         is_new = True
         language_selected = False
-        lang = "bn"
+        lang = "en"
 
     context.user_data["lang"] = lang
 
@@ -97,21 +101,18 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if channel_service:
         is_member, _ = await channel_service.check_membership(context.bot, user.id, use_cache=False)
         if not is_member:
-            from app.handlers.keyboards import get_channel_join_keyboard
-            keyboard = get_channel_join_keyboard(channel_url=channel_service.channel_url, lang=lang)
-            join_text = get_message(
-                "channel_join_required",
-                lang,
-                channel_username=channel_service.channel_username,
-                channel_url=channel_service.channel_url,
-            )
+            from app.handlers.channel_guard import send_channel_join_prompt
             if update.effective_message:
-                await update.effective_message.reply_text(
-                    join_text,
-                    reply_markup=keyboard,
-                    parse_mode="Markdown",
+                await send_channel_join_prompt(
+                    target=update.effective_message,
+                    channel_url=channel_service.channel_url,
+                    lang=lang,
+                    bot=context.bot,
+                    chat_id=update.effective_chat.id if update.effective_chat else None,
                 )
             return
+
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
 
     # If first time user OR user has not selected a language yet:
     if is_new or not language_selected:
@@ -119,14 +120,37 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         reply_markup = get_language_keyboard(current_lang=lang, is_onboarding=True)
     else:
         welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
-        reply_markup = get_reference_reply_keyboard(lang)
+        reply_markup = get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None)
+
+    admin_kb = None
+    if cfg and user and hasattr(cfg, "is_admin") and cfg.is_admin(user.id) and getattr(cfg, "enable_admin_panel", True):
+        from app.handlers.keyboards import get_admin_control_center_inline_keyboard
+        admin_kb = get_admin_control_center_inline_keyboard(getattr(cfg, "admin_webapp_url", None), lang)
 
     if update.effective_message:
-        await update.effective_message.reply_text(
-            welcome_text,
-            reply_markup=reply_markup,
-            parse_mode="Markdown",
-        )
+        try:
+            await update.effective_message.reply_text(
+                welcome_text,
+                reply_markup=reply_markup,
+                parse_mode="Markdown",
+            )
+            if admin_kb:
+                await update.effective_message.reply_text(
+                    "📊 **Admin Control Center:**",
+                    reply_markup=admin_kb,
+                    parse_mode="Markdown",
+                )
+        except Exception as exc:
+            logger.warning("start_handler welcome Markdown failed (%s); retrying in plain text", exc)
+            await update.effective_message.reply_text(
+                welcome_text.replace("**", "").replace("*", ""),
+                reply_markup=reply_markup,
+            )
+            if admin_kb:
+                await update.effective_message.reply_text(
+                    "Admin Control Center",
+                    reply_markup=admin_kb,
+                )
 
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -138,7 +162,14 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handles /menu command to present the reference Reply Keyboard."""
     lang = get_user_lang(update, context)
     menu_text = get_message("menu_header", lang)
-    reply_markup = get_reference_reply_keyboard(lang)
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+    user = update.effective_user
+    reply_markup = get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None)
+
+    admin_kb = None
+    if cfg and user and hasattr(cfg, "is_admin") and cfg.is_admin(user.id) and getattr(cfg, "enable_admin_panel", True):
+        from app.handlers.keyboards import get_admin_control_center_inline_keyboard
+        admin_kb = get_admin_control_center_inline_keyboard(getattr(cfg, "admin_webapp_url", None), lang)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -146,6 +177,12 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             reply_markup=reply_markup,
             parse_mode="Markdown",
         )
+        if admin_kb:
+            await update.effective_message.reply_text(
+                "📊 **Admin Control Center:**",
+                reply_markup=admin_kb,
+                parse_mode="Markdown",
+            )
 
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -165,7 +202,8 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     """Handles /cancel command."""
     lang = get_user_lang(update, context)
     cancel_text = get_message("action_cancelled", lang)
-    reply_markup = get_reference_reply_keyboard(lang)
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+    reply_markup = get_reference_reply_keyboard(lang, cfg)
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -183,6 +221,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data
     user = update.effective_user
     lang = get_user_lang(update, context)
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
 
     # 1. Channel Membership Verification Callback
     if data == "verify_channel_join":
@@ -209,7 +248,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if msg:
                 await msg.reply_text(
                     text=get_message("welcome", lang, name=user.first_name or "Friend"),
-                    reply_markup=get_reference_reply_keyboard(lang),
+                    reply_markup=get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None),
                     parse_mode="Markdown",
                 )
         return
@@ -219,14 +258,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.edit_message_text(
             text=get_message("menu_header", lang),
-            reply_markup=get_main_menu_keyboard(lang),
+            reply_markup=get_main_menu_keyboard(lang, cfg, user_id=user.id if user else None),
             parse_mode="Markdown",
         )
         msg = query.message if getattr(query, "message", None) else update.effective_message
         if msg:
             await msg.reply_text(
                 text=get_message("welcome", lang, name=user.first_name or "Friend"),
-                reply_markup=get_reference_reply_keyboard(lang),
+                reply_markup=get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None),
                 parse_mode="Markdown",
             )
         return
@@ -245,7 +284,21 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data.startswith("pay_method:") or data.startswith("bank:"):
+        if cfg and not getattr(cfg, "enable_payment_methods", True):
+            await query.answer("Payment method management is currently disabled.", show_alert=True)
+            return
         await ref_payment_method_callback(update, context)
+        return
+
+    if data == "menu:withdraw" or data.startswith("withdraw_select:") or data in ("withdraw_confirm", "withdraw_cancel"):
+        if cfg and not getattr(cfg, "enable_withdrawals", True):
+            await query.answer("Withdrawals are currently disabled.", show_alert=True)
+            return
+        if data == "menu:withdraw":
+            from app.handlers.user_handlers import start_withdrawal
+            await start_withdrawal(update, context)
+            return
+        await ref_withdraw_callback(update, context)
         return
 
     if data.startswith("pay_history:"):
@@ -256,7 +309,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await ref_help_tutorial_callback(update, context)
         return
 
-    # 3. User Feature Screens (All User features mapped)
+    # 3. User Feature Screens (All User features mapped with feature-flag gates)
     user_screen_map = {
         "menu:my_profile": show_profile,
         "menu:my_balance": show_balance,
@@ -279,6 +332,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     }
 
     if data in user_screen_map:
+        if (data == "menu:withdraw" or data == "menu:withdraw_methods" or data == "menu:withdrawal_history") and cfg and not getattr(cfg, "enable_withdrawals", True):
+            await query.answer("Withdrawals are currently disabled.", show_alert=True)
+            return
+        if data == "menu:refer_earn" and cfg and not getattr(cfg, "enable_referral", True):
+            await query.answer("Referral system is currently disabled.", show_alert=True)
+            return
+        if data == "menu:rewards_rates" and cfg and not getattr(cfg, "enable_rewards", True):
+            await query.answer("Rewards & rates are currently disabled.", show_alert=True)
+            return
+        if data == "menu:payment_method" and cfg and not getattr(cfg, "enable_payment_methods", True):
+            await query.answer("Payment method management is currently disabled.", show_alert=True)
+            return
+
         await query.answer()
         await user_screen_map[data](update, context)
         return

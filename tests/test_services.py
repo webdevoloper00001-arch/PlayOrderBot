@@ -156,7 +156,7 @@ class TestServices(unittest.TestCase):
             min_payout_paisa=20000,
         )
         self.assertFalse(ok_ds)
-        self.assertIn("INSUFFICIENT_BALANCE", msg_ds)
+        self.assertTrue("INSUFFICIENT_BALANCE" in msg_ds or "ACTIVE_PAYOUT_EXISTS" in msg_ds)
 
         # Admin marks payout as PAID
         ok_paid, res_paid = self.payout_service.admin_process_payout(

@@ -483,6 +483,7 @@ class FirestoreRepository:
             "bank_account_number": None,
             "binance_uid": None,
             "binance_username": None,
+            "preferred_method": None,
         }
         if not self.use_mock and self.client is not None:
             doc = self.client.collection("payment_methods").document(doc_id).get()
@@ -543,23 +544,50 @@ class FirestoreRepository:
             self._mock_data["payment_methods"][doc_id] = {}
         self._mock_data["payment_methods"][doc_id].update(payload)
 
-    def delete_user_bank_account(self, telegram_id: int) -> None:
-        """Deletes user's saved bank account details."""
+    def set_user_preferred_method(self, telegram_id: int, method: Optional[str]) -> None:
+        """Persists the user's preferred withdrawal payment method."""
         doc_id = str(int(telegram_id))
+        now_str = _get_utc_now_str()
+        payload = {"preferred_method": method, "updated_at": now_str}
+        user_payload = {"preferred_withdrawal_method": method, "updated_at": now_str}
+        if not self.use_mock and self.client is not None:
+            self.client.collection("payment_methods").document(doc_id).set(payload, merge=True)
+            self.client.collection("users").document(doc_id).set(user_payload, merge=True)
+            return
+
+        if doc_id not in self._mock_data["payment_methods"]:
+            self._mock_data["payment_methods"][doc_id] = {}
+        self._mock_data["payment_methods"][doc_id]["preferred_method"] = method
+        if doc_id in self._mock_data["users"]:
+            self._mock_data["users"][doc_id]["preferred_withdrawal_method"] = method
+
+    def delete_user_bank_account(self, telegram_id: int) -> None:
+        """Deletes user's saved bank account details and resets preferred method if Bank."""
+        doc_id = str(int(telegram_id))
+        now_str = _get_utc_now_str()
         payload = {
             "bank": None,
             "bank_account_holder": None,
             "bank_name": None,
             "bank_account_number": None,
-            "updated_at": _get_utc_now_str(),
+            "updated_at": now_str,
         }
         if not self.use_mock and self.client is not None:
+            doc = self.client.collection("payment_methods").document(doc_id).get()
+            if doc.exists and (doc.to_dict() or {}).get("preferred_method") in ("bank", "Bank"):
+                payload["preferred_method"] = None
+                self.client.collection("users").document(doc_id).set({"preferred_withdrawal_method": None, "updated_at": now_str}, merge=True)
             self.client.collection("payment_methods").document(doc_id).set(payload, merge=True)
             return
 
         if doc_id in self._mock_data["payment_methods"]:
             for k in ("bank", "bank_account_holder", "bank_name", "bank_account_number"):
                 self._mock_data["payment_methods"][doc_id][k] = None
+            if self._mock_data["payment_methods"][doc_id].get("preferred_method") in ("bank", "Bank"):
+                self._mock_data["payment_methods"][doc_id]["preferred_method"] = None
+        if doc_id in self._mock_data["users"]:
+            if self._mock_data["users"][doc_id].get("preferred_withdrawal_method") in ("bank", "Bank"):
+                self._mock_data["users"][doc_id]["preferred_withdrawal_method"] = None
 
     def count_users(self) -> int:
         """Counts total registered users."""
@@ -850,6 +878,7 @@ class FirestoreRepository:
         payment_method: str,
         recipient_wallet: str,
         idempotency_key: Optional[str] = None,
+        preferred_method: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """
         Atomically validates balance, enforces idempotency per payout/confirmation key,
@@ -895,6 +924,15 @@ class FirestoreRepository:
                 if avail < amount_minor:
                     return False, "INSUFFICIENT_FUNDS"
 
+                active_code = b_data.get("active_payout_code")
+                if active_code and active_code != payout_code:
+                    active_ref = self.client.collection("withdrawals").document(active_code)
+                    a_snap = active_ref.get(transaction=txn)
+                    if a_snap.exists:
+                        a_data = a_snap.to_dict() or {}
+                        if a_data.get("status") in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
+                            return False, "ACTIVE_PAYOUT_EXISTS"
+
                 cur_reserved = int(b_data.get("reserved_paisa", 0))
                 new_avail = avail - amount_minor
                 new_reserved = cur_reserved + amount_minor
@@ -902,6 +940,7 @@ class FirestoreRepository:
                 txn.update(balance_ref, {
                     "available_paisa": new_avail,
                     "reserved_paisa": new_reserved,
+                    "active_payout_code": payout_code,
                     "updated_at": now_str,
                 })
 
@@ -913,6 +952,7 @@ class FirestoreRepository:
                     "currency": "BDT",
                     "payment_method": payment_method,
                     "recipient_wallet": recipient_wallet,
+                    "preferred_method": preferred_method or "Not selected",
                     "status": "REQUESTED",
                     "idempotency_key": clean_idem,
                     "reviewed_by": None,
@@ -968,12 +1008,27 @@ class FirestoreRepository:
                 "refunded_coupon": 0,
                 "updated_at": now_str,
             })
+            # Enforce one active withdrawal request per user
+            active_code = b.get("active_payout_code")
+            if active_code and active_code != payout_code:
+                a_payout = self._mock_data["withdrawals"].get(active_code)
+                if a_payout and a_payout.get("status") in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
+                    return False, "ACTIVE_PAYOUT_EXISTS"
+            for w in self._mock_data["withdrawals"].values():
+                if (
+                    w.get("user_id") == uid
+                    and w.get("status") in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING")
+                    and w.get("payout_code") != payout_code
+                ):
+                    return False, "ACTIVE_PAYOUT_EXISTS"
+
             avail = int(b.get("available_paisa", 0))
             if avail < amount_minor:
                 return False, "INSUFFICIENT_FUNDS"
 
             b["available_paisa"] = avail - amount_minor
             b["reserved_paisa"] = int(b.get("reserved_paisa", 0)) + amount_minor
+            b["active_payout_code"] = payout_code
             b["updated_at"] = now_str
 
             self._mock_data["withdrawals"][payout_code] = {
@@ -984,6 +1039,7 @@ class FirestoreRepository:
                 "currency": "BDT",
                 "payment_method": payment_method,
                 "recipient_wallet": recipient_wallet,
+                "preferred_method": preferred_method or "Not selected",
                 "status": "REQUESTED",
                 "idempotency_key": clean_idem,
                 "reviewed_by": None,
@@ -1052,6 +1108,7 @@ class FirestoreRepository:
                 txn.update(balance_ref, {
                     "reserved_paisa": new_reserved,
                     "lifetime_paid_paisa": new_paid,
+                    "active_payout_code": None,
                     "updated_at": now_str,
                 })
 
@@ -1100,6 +1157,7 @@ class FirestoreRepository:
 
         b["reserved_paisa"] = max(0, cur_reserved - amount_minor)
         b["lifetime_paid_paisa"] = cur_paid + amount_minor
+        b["active_payout_code"] = None
         b["updated_at"] = now_str
 
         p["status"] = "PAID"
@@ -1166,6 +1224,7 @@ class FirestoreRepository:
                 txn.update(balance_ref, {
                     "reserved_paisa": new_reserved,
                     "available_paisa": new_avail,
+                    "active_payout_code": None,
                     "updated_at": now_str,
                 })
 
@@ -1213,6 +1272,7 @@ class FirestoreRepository:
 
         b["reserved_paisa"] = max(0, cur_reserved - amount_minor)
         b["available_paisa"] = cur_avail + amount_minor
+        b["active_payout_code"] = None
         b["updated_at"] = now_str
 
         p["status"] = "REJECTED"
@@ -1846,6 +1906,30 @@ class FirestoreRepository:
         if order_code in self._mock_data["orders"]:
             self._mock_data["orders"][order_code].update(fields)
 
+    def update_payout(self, payout_code: str, **fields: Any) -> None:
+        """Updates payout fields."""
+        fields["updated_at"] = _get_utc_now_str()
+        if not self.use_mock and self.client is not None:
+            self.client.collection("withdrawals").document(payout_code).update(fields)
+            return
+        if payout_code in self._mock_data["withdrawals"]:
+            self._mock_data["withdrawals"][payout_code].update(fields)
+
+    def list_ledger_transactions_for_user(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists ledger transactions for a user."""
+        uid = int(user_id)
+        if not self.use_mock and self.client is not None:
+            query = (
+                self.client.collection("ledger_transactions")
+                .where("user_id", "==", uid)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        txs = [t for t in self._mock_data["ledger_transactions"].values() if t.get("user_id") == uid]
+        txs.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return txs[:limit]
+
     def count_orders_for_user(self, user_id: int) -> int:
         """Counts total orders submitted by a user."""
         uid = int(user_id)
@@ -1920,7 +2004,7 @@ class FirestoreRepository:
     def get_user_active_payout(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Finds active payout for user in queue."""
         uid = int(user_id)
-        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        active_statuses = ["REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"]
         if not self.use_mock and self.client is not None:
             query = (
                 self.client.collection("withdrawals")
@@ -1946,37 +2030,207 @@ class FirestoreRepository:
     def get_payout_queue_position(self, payout_identifier: Any) -> int:
         """Calculates 1-based FIFO position for payout."""
         p_code = str(payout_identifier)
-        p = self.get_payout_by_code(p_code)
-        if not p:
-            for item in self._mock_data["withdrawals"].values():
-                if str(item.get("id")) == p_code or item.get("payout_code") == p_code:
-                    p = item
-                    break
-        if not p:
-            return 1
-        t_time = p.get("created_at", "")
-        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        active_statuses = ["REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"]
         if not self.use_mock and self.client is not None:
+            p = self.get_payout_by_code(p_code)
+            if not p:
+                return 1
+            t_time = p.get("created_at", "")
             query = (
                 self.client.collection("withdrawals")
                 .where("status", "in", active_statuses)
                 .where("created_at", "<=", t_time)
             )
             return len(list(query.stream())) or 1
-        pos = sum(
-            1 for w in self._mock_data["withdrawals"].values()
-            if w.get("status") in active_statuses and w.get("created_at", "") <= t_time
-        )
+
+        pos = 0
+        for w in self._mock_data["withdrawals"].values():
+            if w.get("status") in active_statuses:
+                pos += 1
+                if str(w.get("payout_code")) == p_code or str(w.get("id")) == p_code:
+                    return pos
         return max(1, pos)
 
     def count_pending_payouts(self) -> int:
         """Counts pending payouts in the queue."""
-        active_statuses = ["REQUESTED", "UNDER_REVIEW"]
+        active_statuses = ["REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"]
         if not self.use_mock and self.client is not None:
             query = self.client.collection("withdrawals").where("status", "in", active_statuses).count()
             results = query.get()
             return int(results[0][0].value) if results else 0
         return sum(1 for w in self._mock_data["withdrawals"].values() if w.get("status") in active_statuses)
+
+    def list_orders_paginated(
+        self,
+        status: Optional[str] = None,
+        item_type: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Lists orders with server-side filtering, searching, and pagination."""
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
+
+        if not self.use_mock and self.client is not None:
+            coll = self.client.collection("orders")
+            query = coll
+            if status and status.upper() not in ("ALL", ""):
+                query = query.where("submission_status", "==", status.upper())
+            if item_type and item_type.upper() not in ("ALL", ""):
+                query = query.where("item_type", "==", item_type.upper())
+
+            all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+            if search and search.strip():
+                s_term = search.strip().lower()
+                all_docs = [
+                    d for d in all_docs
+                    if s_term in str(d.get("order_code", "")).lower()
+                    or s_term in str(d.get("user_id", "")).lower()
+                    or s_term in str(d.get("developer_reference", "")).lower()
+                ]
+            total = len(all_docs)
+            return all_docs[offset : offset + limit], total
+
+        orders = list(self._mock_data["orders"].values())
+        if status and status.upper() not in ("ALL", ""):
+            orders = [o for o in orders if str(o.get("submission_status", "")).upper() == status.upper()]
+        if item_type and item_type.upper() not in ("ALL", ""):
+            orders = [o for o in orders if str(o.get("item_type", "")).upper() == item_type.upper()]
+        if search and search.strip():
+            s_term = search.strip().lower()
+            orders = [
+                o for o in orders
+                if s_term in str(o.get("order_code", "")).lower()
+                or s_term in str(o.get("user_id", "")).lower()
+                or s_term in str(o.get("developer_reference", "")).lower()
+            ]
+        orders.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        total = len(orders)
+        return orders[offset : offset + limit], total
+
+    def list_withdrawals_paginated(
+        self,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Lists withdrawals with server-side filtering, searching, and pagination. Enforces FIFO for pending."""
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
+        active_statuses = {"REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"}
+
+        if not self.use_mock and self.client is not None:
+            coll = self.client.collection("withdrawals")
+            query = coll
+            is_pending_filter = status and status.upper() in ("PENDING", "REQUESTED")
+            if is_pending_filter:
+                query = query.where("status", "in", list(active_statuses))
+            elif status and status.upper() not in ("ALL", ""):
+                query = query.where("status", "==", status.upper())
+
+            if is_pending_filter:
+                all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.ASCENDING).stream()]
+            else:
+                all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+
+            if search and search.strip():
+                s_term = search.strip().lower()
+                all_docs = [
+                    d for d in all_docs
+                    if s_term in str(d.get("payout_code", "")).lower()
+                    or s_term in str(d.get("user_id", "")).lower()
+                    or s_term in str(d.get("wallet_details", "")).lower()
+                ]
+            total = len(all_docs)
+            return all_docs[offset : offset + limit], total
+
+        withdrawals = list(self._mock_data["withdrawals"].values())
+        is_pending_filter = status and status.upper() in ("PENDING", "REQUESTED")
+        if is_pending_filter:
+            withdrawals = [w for w in withdrawals if str(w.get("status", "")).upper() in active_statuses]
+        elif status and status.upper() not in ("ALL", ""):
+            withdrawals = [w for w in withdrawals if str(w.get("status", "")).upper() == status.upper()]
+
+        if search and search.strip():
+            s_term = search.strip().lower()
+            withdrawals = [
+                w for w in withdrawals
+                if s_term in str(w.get("payout_code", "")).lower()
+                or s_term in str(w.get("user_id", "")).lower()
+                or s_term in str(w.get("wallet_details", "")).lower()
+            ]
+
+        if is_pending_filter:
+            withdrawals.sort(key=lambda x: str(x.get("created_at", "")))
+        else:
+            withdrawals.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+
+        total = len(withdrawals)
+        return withdrawals[offset : offset + limit], total
+
+    def list_users_paginated(
+        self,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Lists users with server-side filtering, searching, and pagination."""
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
+
+        if not self.use_mock and self.client is not None:
+            coll = self.client.collection("users")
+            query = coll
+            if status and status.upper() not in ("ALL", ""):
+                query = query.where("account_status", "==", status.upper())
+
+            all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+            if search and search.strip():
+                s_term = search.strip().lower()
+                all_docs = [
+                    d for d in all_docs
+                    if s_term in str(d.get("user_id", "")).lower()
+                    or s_term in str(d.get("telegram_id", "")).lower()
+                    or s_term in str(d.get("username", "")).lower()
+                    or s_term in str(d.get("first_name", "")).lower()
+                    or s_term in str(d.get("display_name", "")).lower()
+                ]
+            total = len(all_docs)
+            paged = all_docs[offset : offset + limit]
+            for u in paged:
+                uid = int(u.get("user_id") or u.get("telegram_id") or 0)
+                bal = self.get_user_balance(uid)
+                u["available_bdt"] = float(Decimal(str(bal.get("available_paisa", 0))) / Decimal("100"))
+                u["reserved_bdt"] = float(Decimal(str(bal.get("reserved_paisa", 0))) / Decimal("100"))
+                u["total_orders"] = self.count_orders_for_user(uid)
+            return paged, total
+
+        users = list(self._mock_data["users"].values())
+        if status and status.upper() not in ("ALL", ""):
+            users = [u for u in users if str(u.get("account_status", "ACTIVE")).upper() == status.upper()]
+        if search and search.strip():
+            s_term = search.strip().lower()
+            users = [
+                u for u in users
+                if s_term in str(u.get("user_id", "")).lower()
+                or s_term in str(u.get("telegram_id", "")).lower()
+                or s_term in str(u.get("username", "")).lower()
+                or s_term in str(u.get("first_name", "")).lower()
+                or s_term in str(u.get("display_name", "")).lower()
+            ]
+        users.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        total = len(users)
+        paged = users[offset : offset + limit]
+        for u in paged:
+            uid = int(u.get("user_id") or u.get("telegram_id") or 0)
+            bal = self.get_user_balance(uid)
+            u["available_bdt"] = float(Decimal(str(bal.get("available_paisa", 0))) / Decimal("100"))
+            u["reserved_bdt"] = float(Decimal(str(bal.get("reserved_paisa", 0))) / Decimal("100"))
+            u["total_orders"] = self.count_orders_for_user(uid)
+        return paged, total
 
     # -------------------------------------------------------------------------
     # LEDGER CONVENIENCE OPERATIONS

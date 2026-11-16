@@ -43,6 +43,7 @@ class PayoutService:
         recipient_wallet: str,
         min_payout_paisa: int = 30000,
         idempotency_key: Optional[str] = None,
+        preferred_method: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Creates a payout request and reserves the amount transactionally in the ledger.
@@ -53,6 +54,13 @@ class PayoutService:
             return (
                 False,
                 "ACCOUNT_SUSPENDED: Account is suspended and cannot request withdrawals.",
+                None,
+            )
+
+        if str(payment_method).strip().lower() == "cellfin":
+            return (
+                False,
+                "INVALID_PAYMENT_METHOD: CellFin is no longer supported as an active payment method.",
                 None,
             )
 
@@ -93,6 +101,7 @@ class PayoutService:
                     payment_method=payment_method,
                     recipient_wallet=recipient_wallet.strip(),
                     idempotency_key=clean_idem,
+                    preferred_method=preferred_method,
                 )
                 if ok:
                     target_code = (
@@ -111,6 +120,12 @@ class PayoutService:
                         f"INSUFFICIENT_BALANCE: Available balance is {b.get('available_paisa', 0) / 100:.2f} BDT.",
                         None,
                     )
+                elif reason == "ACTIVE_PAYOUT_EXISTS":
+                    return (
+                        False,
+                        "ACTIVE_PAYOUT_EXISTS: You already have an active withdrawal request in the queue.",
+                        None,
+                    )
                 else:
                     return False, reason, None
             except Exception as exc:
@@ -120,6 +135,22 @@ class PayoutService:
         if self.db is not None:
             try:
                 with self.db.transaction() as conn:
+                    # Check if user already has an active payout request under transaction lock
+                    active_row = conn.execute(
+                        """
+                        SELECT id, payout_code FROM payout_requests
+                        WHERE user_id = ? AND status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING')
+                        LIMIT 1;
+                        """,
+                        (user_id,),
+                    ).fetchone()
+                    if active_row:
+                        return (
+                            False,
+                            "ACTIVE_PAYOUT_EXISTS: You already have an active withdrawal request in the queue.",
+                            None,
+                        )
+
                     # Check available balance under active transaction lock
                     balance = self.ledger_service.get_user_balance(user_id) if self.ledger_service else {"available_paisa": 0}
                     if balance["available_paisa"] < amount_paisa:
@@ -130,14 +161,15 @@ class PayoutService:
                         )
 
                     # Insert payout request
+                    pref_val = str(preferred_method).strip() if preferred_method else "Not selected"
                     cursor = conn.execute(
                         """
                         INSERT INTO payout_requests (
                             payout_code, user_id, amount_minor, payment_method,
-                            recipient_wallet, status
-                        ) VALUES (?, ?, ?, ?, ?, 'REQUESTED');
+                            recipient_wallet, status, preferred_method
+                        ) VALUES (?, ?, ?, ?, ?, 'REQUESTED', ?);
                         """,
-                        (payout_code, user_id, amount_paisa, payment_method, recipient_wallet.strip()),
+                        (payout_code, user_id, amount_paisa, payment_method, recipient_wallet.strip(), pref_val),
                     )
                     payout_id = cursor.lastrowid
 
@@ -159,10 +191,25 @@ class PayoutService:
                     res = dict(row)
                     self._runtime_payouts.append(res)
                     return True, "SUCCESS", res
+            except sqlite3.IntegrityError as exc:
+                logger.warning("DB IntegrityError in request_payout for user %s: %s", user_id, exc)
+                return (
+                    False,
+                    "ACTIVE_PAYOUT_EXISTS: You already have an active withdrawal request in the queue.",
+                    None,
+                )
             except Exception as exc:
                 logger.warning("DB request_payout fallback to in-memory: %s", exc)
 
         # In-Memory execution
+        for p in self._runtime_payouts:
+            if p["user_id"] == user_id and p["status"] in ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING'):
+                return (
+                    False,
+                    "ACTIVE_PAYOUT_EXISTS: You already have an active withdrawal request in the queue.",
+                    None,
+                )
+
         balance = self.ledger_service.get_user_balance(user_id) if self.ledger_service else {"available_paisa": 0}
         if balance["available_paisa"] < amount_paisa:
             return (
@@ -171,6 +218,7 @@ class PayoutService:
                 None,
             )
 
+        pref_val = str(preferred_method).strip() if preferred_method else "Not selected"
         payout_dict = {
             "id": len(self._runtime_payouts) + 1,
             "payout_code": payout_code,
@@ -184,6 +232,7 @@ class PayoutService:
             "reviewed_by": None,
             "reviewed_at": None,
             "review_note": None,
+            "preferred_method": pref_val,
         }
         self._runtime_payouts.append(payout_dict)
 
@@ -198,6 +247,36 @@ class PayoutService:
                 idempotency_key=f"payout_reservation_{payout_dict['id']}",
             )
         return True, "SUCCESS", payout_dict
+
+    def format_admin_payout_details(self, payout: Dict[str, Any]) -> str:
+        """
+        Formats withdrawal details for admin review.
+        """
+        payout_code = str(payout.get("payout_code") or payout.get("id") or "")
+        amt = f"{payout.get('amount_minor', 0) / 100:.2f}"
+        status = payout.get("status", "REQUESTED")
+        user_name = payout.get("user_name") or payout.get("first_name") or "N/A"
+        tg_id = payout.get("telegram_id") or payout.get("user_id") or ""
+        created_at = payout.get("created_at") or "N/A"
+
+        lines = [
+            f"📋 **Withdrawal Request {payout_code}**",
+            f"• **User Name:** {user_name}",
+            f"• **Telegram ID:** `{tg_id}`",
+            f"• **Amount:** {amt} BDT",
+            f"• **Payment Method:** {payout.get('payment_method', '')}",
+            f"• **Wallet/Account:** `{payout.get('recipient_wallet', '')}`",
+            f"• **Request Date:** {created_at}",
+            f"• **Status:** {status}",
+        ]
+        if status in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
+            try:
+                pos = self.get_queue_position(payout_code)
+                lines.append(f"• **Queue Position:** #{pos}")
+            except Exception:
+                pass
+
+        return "\n".join(lines)
 
     def list_user_payouts(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         if self.firestore_repo is not None:
@@ -242,7 +321,7 @@ class PayoutService:
                     cursor = conn.execute(
                         """
                         SELECT * FROM payout_requests
-                        WHERE user_id = ? AND status IN ('REQUESTED', 'UNDER_REVIEW')
+                        WHERE user_id = ? AND status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING')
                         ORDER BY created_at ASC
                         LIMIT 1;
                         """,
@@ -254,7 +333,7 @@ class PayoutService:
             except Exception:
                 pass
         for p in self._runtime_payouts:
-            if p["user_id"] == user_id and p["status"] in ('REQUESTED', 'UNDER_REVIEW'):
+            if p["user_id"] == user_id and p["status"] in ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING'):
                 return dict(p)
         return None
 
@@ -279,7 +358,7 @@ class PayoutService:
                         cursor = conn.execute(
                             """
                             SELECT COUNT(*) as pos FROM payout_requests
-                            WHERE status IN ('REQUESTED', 'UNDER_REVIEW')
+                            WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING')
                               AND (created_at < ? OR (created_at = ? AND id <= ?));
                             """,
                             (target_time, target_time, target_id),
@@ -290,21 +369,12 @@ class PayoutService:
                 pass
 
         # In-Memory position calculation
-        target = None
-        for p in self._runtime_payouts:
-            if p.get("id") == payout_id or str(p.get("payout_code")) == str(payout_id):
-                target = p
-                break
-        if not target:
-            return 1
-
-        t_time = target["created_at"]
-        t_id = target.get("id", 0)
         pos = 0
         for p in self._runtime_payouts:
-            if p["status"] in ('REQUESTED', 'UNDER_REVIEW'):
-                if p["created_at"] < t_time or (p["created_at"] == t_time and p.get("id", 0) <= t_id):
-                    pos += 1
+            if p["status"] in ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING'):
+                pos += 1
+                if p.get("id") == payout_id or str(p.get("payout_code")) == str(payout_id):
+                    return pos
         return max(1, pos)
 
     def list_completed_payouts(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:

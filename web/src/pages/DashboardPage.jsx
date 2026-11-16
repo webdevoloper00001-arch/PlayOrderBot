@@ -1,0 +1,439 @@
+import React, { useEffect, useState, useCallback } from 'react';
+import {
+  Users,
+  ShoppingCart,
+  Wallet,
+  TrendingUp,
+  ArrowUpRight,
+  Clock,
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw,
+  Activity,
+  Layers,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  Filler,
+} from 'chart.js';
+import { Line } from 'react-chartjs-2';
+
+import { Card, CardHeader, CardBody } from '../components/common/Card';
+import { Badge } from '../components/common/Badge';
+import { Button } from '../components/common/Button';
+import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { AlertBanner } from '../components/common/AlertBanner';
+import { dashboardApi } from '../api/client';
+
+ChartJS.register(
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  Filler
+);
+
+const PERIODS = [
+  { key: 'today', label: 'Today' },
+  { key: 'yesterday', label: 'Yesterday' },
+  { key: '7d', label: 'Last 7 Days' },
+  { key: '30d', label: 'Last 30 Days' },
+  { key: 'this_month', label: 'This Month' },
+];
+
+export function DashboardPage({ onNavigate }) {
+  const [period, setPeriod] = useState('today');
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState(null);
+
+  const [overview, setOverview] = useState({
+    dau: 0,
+    wau: 0,
+    total_users: 0,
+    active_users: 0,
+    pending_orders: 0,
+    orders_approved: 0,
+    orders_rejected: 0,
+    total_orders: 0,
+    approval_rate: 0,
+    total_volume_bdt: 0,
+    confirmed_volume_bdt: 0,
+    total_withdrawn_bdt: 0,
+    pending_payouts_bdt: 0,
+    pending_payouts_count: 0,
+    total_user_balances_bdt: 0,
+    system_status: 'healthy',
+  });
+
+  const [charts, setCharts] = useState({
+    labels: [],
+    datasets: {
+      order_volume_bdt: [],
+      orders_count: [],
+      completed_orders_count: [],
+      payout_volume_bdt: [],
+    },
+  });
+
+  const [activities, setActivities] = useState([]);
+
+  const loadData = useCallback(async (isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+
+    try {
+      const [ovRes, chRes, actRes] = await Promise.all([
+        dashboardApi.getOverview(period),
+        dashboardApi.getCharts(period === '30d' || period === 'this_month' ? 30 : 7),
+        dashboardApi.getRecentActivity(15),
+      ]);
+
+      if (ovRes.ok && ovRes.overview) {
+        setOverview(ovRes.overview);
+      } else if (!ovRes.ok) {
+        setError(ovRes.message || 'Failed to load dashboard overview.');
+      }
+
+      if (chRes.ok && chRes.charts) {
+        setCharts(chRes.charts);
+      }
+
+      if (actRes.ok && Array.isArray(actRes.activities)) {
+        setActivities(actRes.activities);
+      }
+    } catch (err) {
+      setError(err?.message || 'Unexpected error while loading dashboard metrics.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [period]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const chartConfig = {
+    labels: charts.labels.length > 0 ? charts.labels : ['No data'],
+    datasets: [
+      {
+        fill: true,
+        label: 'Confirmed Volume (BDT)',
+        data: charts.datasets.order_volume_bdt.length > 0 ? charts.datasets.order_volume_bdt : [0],
+        borderColor: '#4f46e5',
+        backgroundColor: 'rgba(79, 70, 229, 0.08)',
+        tension: 0.35,
+        pointBackgroundColor: '#4f46e5',
+        pointBorderColor: '#ffffff',
+        pointBorderWidth: 2,
+        pointRadius: 4,
+        pointHoverRadius: 6,
+        yAxisID: 'y',
+      },
+      {
+        fill: false,
+        label: 'Orders Count',
+        data: charts.datasets.orders_count.length > 0 ? charts.datasets.orders_count : [0],
+        borderColor: '#10b981',
+        tension: 0.2,
+        pointBackgroundColor: '#10b981',
+        pointBorderColor: '#ffffff',
+        pointBorderWidth: 2,
+        pointRadius: 3,
+        yAxisID: 'y1',
+      },
+    ],
+  };
+
+  const chartOptions = {
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: {
+      legend: {
+        display: true,
+        position: 'top',
+        labels: { boxWidth: 12, font: { size: 11 } },
+      },
+      tooltip: {
+        backgroundColor: '#0f172a',
+        titleFont: { size: 12 },
+        bodyFont: { size: 12 },
+        padding: 10,
+        cornerRadius: 8,
+      },
+    },
+    scales: {
+      x: {
+        grid: { display: false },
+        ticks: { font: { size: 11 }, color: '#94a3b8' },
+      },
+      y: {
+        type: 'linear',
+        display: true,
+        position: 'left',
+        grid: { color: '#f1f5f9' },
+        ticks: {
+          font: { size: 11 },
+          color: '#94a3b8',
+          callback: (value) => `৳${Number(value).toLocaleString()}`,
+        },
+      },
+      y1: {
+        type: 'linear',
+        display: true,
+        position: 'right',
+        grid: { drawOnChartArea: false },
+        ticks: {
+          font: { size: 11 },
+          color: '#10b981',
+          stepSize: 1,
+        },
+      },
+    },
+  };
+
+  const statCards = [
+    {
+      title: 'Confirmed Order Volume',
+      value: `৳${(overview.confirmed_volume_bdt || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BDT`,
+      subtext: `Total: ৳${(overview.total_volume_bdt || 0).toLocaleString()} BDT`,
+      icon: TrendingUp,
+      color: 'text-indigo-600',
+      bg: 'bg-indigo-50',
+    },
+    {
+      title: 'Pending Orders Queue',
+      value: overview.pending_orders || 0,
+      subtext: `${overview.orders_approved || 0} approved (${overview.approval_rate || 0}%)`,
+      icon: ShoppingCart,
+      color: 'text-amber-600',
+      bg: 'bg-amber-50',
+      action: () => onNavigate?.('orders'),
+    },
+    {
+      title: 'Pending Withdrawals (FIFO)',
+      value: overview.pending_payouts_count || 0,
+      subtext: `৳${(overview.pending_payouts_bdt || 0).toLocaleString()} BDT pending`,
+      icon: Wallet,
+      color: 'text-rose-600',
+      bg: 'bg-rose-50',
+      action: () => onNavigate?.('withdrawals'),
+    },
+    {
+      title: 'Active Users (DAU / WAU)',
+      value: `${overview.dau || 0} DAU`,
+      subtext: `${overview.wau || 0} WAU • ${(overview.total_users || 0).toLocaleString()} Total`,
+      icon: Users,
+      color: 'text-emerald-600',
+      bg: 'bg-emerald-50',
+      action: () => onNavigate?.('users'),
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      {/* Top Banner / Welcome & Controls */}
+      <div className="bg-gradient-to-r from-brand-700 via-indigo-600 to-indigo-800 rounded-2xl p-6 text-white shadow-elevated relative overflow-hidden">
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="max-w-2xl">
+            <div className="flex items-center gap-2 mb-3">
+              <Badge variant="neutral" size="sm" className="bg-white/20 text-white border-white/20">
+                <ShieldCheck className="w-3.5 h-3.5 mr-1" />
+                System: {overview.system_status || 'healthy'}
+              </Badge>
+              <Badge variant="neutral" size="sm" className="bg-white/10 text-white border-white/10">
+                Asia/Dhaka (UTC+6)
+              </Badge>
+            </div>
+            <h2 className="text-xl sm:text-2xl font-bold tracking-tight">
+              PlayOrderBot Admin Control Center
+            </h2>
+            <p className="mt-1 text-indigo-100 text-xs sm:text-sm">
+              Live automated order verification, double-entry ledger settlement, and FIFO withdrawal processing.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 self-start md:self-auto">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => loadData(true)}
+              disabled={refreshing || loading}
+              className="bg-white/10 text-white border-white/20 hover:bg-white/20"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${refreshing ? 'animate-spin' : ''}`} />
+              {refreshing ? 'Syncing...' : 'Refresh'}
+            </Button>
+          </div>
+        </div>
+        <div className="absolute -right-8 -bottom-10 opacity-10 pointer-events-none">
+          <TrendingUp className="w-64 h-64 text-white" />
+        </div>
+      </div>
+
+      {/* Period Selector Tabs */}
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div className="flex gap-1 bg-slate-100 p-1 rounded-xl">
+          {PERIODS.map((p) => (
+            <button
+              key={p.key}
+              type="button"
+              onClick={() => setPeriod(p.key)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${period === p.key
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+                }`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        <div className="text-xs text-slate-500">
+          User Balances in Vault: <span className="font-semibold text-slate-800">৳{(overview.total_user_balances_bdt || 0).toLocaleString()} BDT</span>
+        </div>
+      </div>
+
+      {error && (
+        <AlertBanner
+          variant="error"
+          title="Data Synchronization Notice"
+          message={error}
+          onDismiss={() => setError(null)}
+        />
+      )}
+
+      {/* Metric Stat Cards */}
+      {loading ? (
+        <div className="py-12 flex justify-center">
+          <LoadingSpinner size="lg" text="Loading live metrics from Firestore..." />
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {statCards.map((card, i) => {
+              const Icon = card.icon;
+              return (
+                <Card
+                  key={i}
+                  className={`hover:border-slate-300 transition-all ${card.action ? 'cursor-pointer' : ''}`}
+                  onClick={card.action}
+                >
+                  <CardBody className="p-5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-slate-500">{card.title}</span>
+                      <div className={`p-2 rounded-xl ${card.bg} ${card.color}`}>
+                        <Icon className="w-5 h-5" />
+                      </div>
+                    </div>
+                    <div className="mt-3">
+                      <div className="text-2xl font-bold text-slate-900 tracking-tight">
+                        {card.value}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {card.subtext}
+                      </div>
+                    </div>
+                  </CardBody>
+                </Card>
+              );
+            })}
+          </div>
+
+          {/* Main Grid: Chart + Recent Activity */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Chart Column (2 cols) */}
+            <div className="lg:col-span-2">
+              <Card className="h-full flex flex-col">
+                <CardHeader
+                  title="Daily Volume & Order Velocity"
+                  subtitle="Asia/Dhaka calendar day boundary aggregation"
+                  action={
+                    <Badge variant="primary" size="sm">
+                      Live Ledger Data
+                    </Badge>
+                  }
+                />
+                <CardBody className="p-5 flex-1 min-h-[300px]">
+                  <div className="h-72 w-full">
+                    <Line data={chartConfig} options={chartOptions} />
+                  </div>
+                </CardBody>
+              </Card>
+            </div>
+
+            {/* Recent Activity Column (1 col) */}
+            <div>
+              <Card className="h-full flex flex-col">
+                <CardHeader
+                  title="Recent Activity"
+                  subtitle="Live audit trail of operations"
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.('audit-trail')}
+                      className="text-xs font-semibold text-brand-600 hover:text-brand-700"
+                    >
+                      Audit Trail
+                    </button>
+                  }
+                />
+                <CardBody className="p-4 flex-1 overflow-y-auto max-h-[380px]">
+                  <div className="space-y-3">
+                    {activities.length > 0 ? (
+                      activities.map((act) => (
+                        <div
+                          key={act.id}
+                          className="flex items-start gap-3 p-2.5 rounded-lg hover:bg-slate-50 transition-colors border border-transparent hover:border-slate-100"
+                        >
+                          <div className="p-1.5 rounded-lg bg-slate-100 text-slate-600 shrink-0 mt-0.5">
+                            <Clock className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-slate-800 leading-snug break-words">
+                              {act.title}
+                            </p>
+                            <p className="text-[10px] text-slate-400 mt-0.5">{act.time}</p>
+                          </div>
+                          <Badge
+                            variant={
+                              act.status === 'APPROVED' || act.status === 'PAID'
+                                ? 'success'
+                                : act.status === 'REJECTED'
+                                  ? 'danger'
+                                  : 'warning'
+                            }
+                            size="sm"
+                            className="capitalize text-[10px] shrink-0"
+                          >
+                            {act.status}
+                          </Badge>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="text-center py-8 text-xs text-slate-400">
+                        No recent activity recorded.
+                      </div>
+                    )}
+                  </div>
+                </CardBody>
+              </Card>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

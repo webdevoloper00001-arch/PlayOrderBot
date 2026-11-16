@@ -53,11 +53,13 @@ class TestPaymentMethodScreenKeyboard(unittest.TestCase):
             self.assertNotIn("cellfin", text.lower())
         self.assertNotIn("pay_method:cellfin", callback_datas)
 
-        # Confirm the other 4 expected buttons are present
+        # Confirm the other 4 expected buttons are present (Preferred Method button is removed)
         self.assertIn("✏️ Edit bKash", button_texts)
         self.assertIn("➕ Add Nagad", button_texts)
         self.assertIn("➕ Add Bank", button_texts)
         self.assertIn("✏️ Edit Binance", button_texts)
+        self.assertNotIn("⭐ Choose preferred method", button_texts)
+        self.assertNotIn("pay_pref:choose", callback_datas)
         self.assertEqual(len(all_buttons), 4)
 
     def test_02_cellfin_button_removed_when_user_has_no_cellfin(self):
@@ -82,14 +84,15 @@ class TestPaymentMethodScreenKeyboard(unittest.TestCase):
         self.assertIn("✏️ Edit Nagad", button_texts)
         self.assertIn("✏️ Edit Bank", button_texts)
         self.assertIn("✏️ Edit Binance", button_texts)
+        self.assertNotIn("⭐ Choose preferred method", button_texts)
+        self.assertNotIn("pay_pref:choose", callback_datas)
         self.assertEqual(len(all_buttons), 4)
 
     def test_03_ref_handle_payment_method_screen_render(self):
-        """Verify the full screen render uses the updated keyboard without CellFin."""
+        """Verify the full screen render uses the updated keyboard without CellFin or Preferred Method."""
         user_id = 888777
         self.user_service.get_or_create_user(telegram_id=user_id, username="pm_user", first_name="PM")
         self.user_service.set_user_payment_method(telegram_id=user_id, method_type="bkash", account_value="01712345678")
-        self.user_service.set_user_payment_method(telegram_id=user_id, method_type="cellfin", account_value="01912345678")
 
         update = MagicMock(spec=Update)
         tg_user = MagicMock(spec=User)
@@ -132,18 +135,22 @@ class TestPaymentMethodScreenKeyboard(unittest.TestCase):
             self.assertNotIn("CellFin", text)
         self.assertNotIn("pay_method:cellfin", callback_datas)
 
-        # Verify the 4 active buttons
+        # Verify the 4 active buttons without Choose preferred method
         self.assertIn("✏️ Edit bKash", button_texts)
         self.assertIn("➕ Add Nagad", button_texts)
         self.assertIn("➕ Add Bank", button_texts)
         self.assertIn("✏️ Edit Binance", button_texts)
+        self.assertNotIn("⭐ Choose preferred method", button_texts)
+        self.assertNotIn("pay_pref:choose", callback_datas)
         self.assertEqual(len(all_rendered_buttons), 4)
 
     def test_04_cellfin_backend_data_retrieval_preserved(self):
-        """Verify that CellFin backend user data storage and retrieval is untouched."""
+        """Verify that CellFin backend user data storage and retrieval is untouched for historical data."""
         user_id = 999888
         self.user_service.get_or_create_user(telegram_id=user_id, username="cellfin_user", first_name="CU")
-        self.user_service.set_user_payment_method(telegram_id=user_id, method_type="cellfin", account_value="01511223344")
+        # Direct repository insertion simulating legacy / historical CellFin data
+        self.repo.set_user_payment_method(user_id, "cellfin", "01511223344")
+        self.user_service._runtime_payment_methods.pop(user_id, None)
 
         methods = self.user_service.get_user_payment_methods(user_id)
         self.assertEqual(methods.get("cellfin"), "01511223344")

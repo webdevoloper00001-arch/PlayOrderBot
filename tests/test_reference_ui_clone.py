@@ -305,7 +305,7 @@ class TestReferenceUIClone(unittest.TestCase):
         self.assertIn("Additional Needed", resp)
 
     def test_07_withdraw_balance_joins_fifo_queue(self):
-        """7. User with available balance meeting 300 BDT minimum joins FIFO queue with position #1."""
+        """7. User with available balance meeting 300 BDT minimum completes withdrawal and joins FIFO queue with position #1."""
         # Credit user1 300 BDT (30,000 paisa)
         self.ledger_service.append_entry(
             user_id=self.user1["id"],
@@ -320,11 +320,39 @@ class TestReferenceUIClone(unittest.TestCase):
         mock_update = MagicMock(effective_user=MagicMock(id=1001, username="noman_trader", first_name="Noman"), effective_message=mock_msg)
         ctx = self._get_context()
 
+        # Step 1: ref_handle_withdraw displays method selection
         run_async(ref_handle_withdraw(mock_update, ctx))
         resp = mock_msg.reply_text.call_args[0][0]
-        self.assertIn("Withdrawal Request Placed", resp)
-        self.assertIn("Your position: **#1**", resp)
-        self.assertIn("`300.00` BDT", resp)
+        self.assertIn("Withdraw Balance", resp)
+
+        # Step 2: Select Binance
+        mock_query = MagicMock()
+        mock_query.data = "withdraw_select:binance"
+        mock_query.answer = AsyncMock()
+        mock_query.edit_message_text = AsyncMock()
+        mock_cb_update = MagicMock(effective_user=MagicMock(id=1001), callback_query=mock_query)
+        from app.handlers.user_handlers import ref_withdraw_callback, ref_handle_withdraw_amount_input
+        run_async(ref_withdraw_callback(mock_cb_update, ctx))
+
+        # Step 3: Enter amount
+        mock_amt_msg = AsyncMock()
+        mock_amt_msg.text = "300"
+        mock_amt_update = MagicMock(effective_user=MagicMock(id=1001), effective_message=mock_amt_msg)
+        run_async(ref_handle_withdraw_amount_input(mock_amt_update, ctx))
+
+        # Step 4: Confirm withdrawal
+        mock_confirm_query = MagicMock()
+        mock_confirm_query.id = "cq_confirm_1"
+        mock_confirm_query.data = "withdraw_confirm"
+        mock_confirm_query.answer = AsyncMock()
+        mock_confirm_query.edit_message_text = AsyncMock()
+        mock_confirm_update = MagicMock(effective_user=MagicMock(id=1001), callback_query=mock_confirm_query)
+        run_async(ref_withdraw_callback(mock_confirm_update, ctx))
+
+        confirm_resp = mock_confirm_query.edit_message_text.call_args[0][0]
+        self.assertIn("Withdrawal Request Placed", confirm_resp)
+        self.assertIn("Your position: **#1**", confirm_resp)
+        self.assertIn("`300.00` BDT", confirm_resp)
 
     def test_08_duplicate_withdrawal_queue_prevention(self):
         """8. User already in the queue cannot place another request; reports active queue position."""

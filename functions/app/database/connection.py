@@ -79,6 +79,8 @@ class Database:
                 "ALTER TABLE orders ADD COLUMN total_price REAL;",
                 "ALTER TABLE orders ADD COLUMN rounded_amount REAL;",
                 "ALTER TABLE orders ADD COLUMN category_rate REAL;",
+                "ALTER TABLE users ADD COLUMN preferred_withdrawal_method TEXT;",
+                "ALTER TABLE payout_requests ADD COLUMN preferred_method TEXT;",
             ]
             for mig in migrations:
                 try:
@@ -88,6 +90,14 @@ class Database:
             # Create partial unique index if it doesn't already exist
             try:
                 conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_token_hash ON orders(purchase_token_hash) WHERE purchase_token_hash IS NOT NULL;")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_payout_per_user "
+                    "ON payout_requests(user_id) "
+                    "WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING');"
+                )
             except sqlite3.OperationalError:
                 pass
             conn.commit()

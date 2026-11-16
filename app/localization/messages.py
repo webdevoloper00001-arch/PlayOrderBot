@@ -53,11 +53,9 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_joined_verify": "✅ I've Joined",
 
         "channel_join_required": (
-            "👋 **PlayOrderBot-এ আপনাকে স্বাগতম!**\n\n"
-            "⚠️ **অফিশিয়াল চ্যানেলে যুক্ত হওয়া বাধ্যতামূলক**\n\n"
-            "PlayOrderBot ব্যবহার করতে হলে আপনাকে প্রথমে আমাদের অফিশিয়াল টেলিগ্রাম চ্যানেলে যুক্ত হতে হবে:\n"
-            "👉 {channel_username}\n\n"
-            "নিচের **📢 Join Official Channel** বাটনে ক্লিক করে চ্যানেলে জয়েন করুন, তারপর অ্যাক্সেস আনলক করতে **✅ I've Joined** বাটনে চাপুন।"
+            "📢 **Join Our Official Channel**\n\n"
+            "Please join our official Telegram channel to use this bot.\n\n"
+            "(বটটি ব্যবহার করতে অনুগ্রহ করে আমাদের অফিসিয়াল টেলিগ্রাম চ্যানেলে যুক্ত হোন।)"
         ),
         "channel_not_joined_alert": "❌ আপনি এখনো {channel_username} চ্যানেলে যুক্ত হননি!\n\nদয়া করে প্রথমে অফিশিয়াল চ্যানেলে জয়েন করুন, তারপর '✅ I\'ve Joined' চাপুন।",
         "channel_joined_success_alert": "✅ চ্যানেল মেম্বারশিপ সফলভাবে যাচাই করা হয়েছে! PlayOrderBot-এ স্বাগতম।",
@@ -72,6 +70,46 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "select_language": "🌐 অনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:\nPlease select your preferred language:",
         "language_changed": "✅ ভাষা সফলভাবে বাংলায় পরিবর্তন করা হয়েছে।",
+
+        "btn_admin_control_center": "📊 অ্যাডমিন কন্ট্রোল সেন্টার",
+        "btn_admin_dashboard": "📊 ড্যাশবোর্ড",
+        "btn_admin_review_orders": "🔎 অর্ডার রিভিউ",
+        "btn_admin_manage_users": "👥 ইউজার ব্যবস্থাপনা",
+        "btn_admin_manage_payouts": "💸 পে-আউট ব্যবস্থাপনা",
+        "btn_admin_rates_rewards": "⚙️ রেট ও রিওয়ার্ড",
+        "btn_admin_reports": "📈 রিপোর্ট ও পরিসংখ্যান",
+        "btn_admin_audit_logs": "📜 অডিট লগস",
+        "btn_admin_bot_settings": "🛠️ বট সেটিংস",
+        "btn_admin_pending_queue": "⏳ পেন্ডিং কিউ",
+        "btn_admin_block_user": "🚫 ইউজার ব্লক/আনব্লক",
+        "btn_admin_maintenance_mode": "🚧 মেইনটেন্যান্স মোড",
+        "btn_admin_announcements": "📢 নোটিশ তৈরি",
+        "btn_admin_seller_stats": "📊 সেলার পরিসংখ্যান",
+        "btn_admin_export_reports": "📥 রিপোর্ট এক্সপোর্ট",
+        "btn_admin_broadcast": "📨 সার্বজনীন বার্তা",
+        "btn_admin_support_tickets": "🎫 সাপোর্ট টিকিট",
+        "btn_admin_disputes": "⚖️ বিরোধ নিষ্পত্তি",
+        "btn_admin_verify_user": "🛡️ ইউজার ভেরিফাই",
+        "btn_admin_commissions": "💰 কমিশন ও ফি",
+        "btn_admin_system_health": "🩺 সিস্টেম স্বাস্থ্য",
+        "btn_admin_exit": "🚪 অ্যাডমিন প্যানেল বন্ধ",
+        "btn_admin_broadcast_compose": "✍️ নতুন বার্তা লিখুন",
+        "btn_admin_broadcast_confirm": "✅ নিশ্চিত করে পাঠান",
+        "btn_admin_broadcast_cancel": "❌ বাতিল করুন",
+        "admin_dashboard_text": (
+            "🛡️ **অ্যাডমিন কন্ট্রোল সেন্টার (Admin Dashboard)**\n\n"
+            "• মোট নিবন্ধিত ইউজার: **{total_users}**\n"
+            "• রিভিউয়ের জন্য পেন্ডিং অর্ডার: **{pending_orders}** টি\n"
+            "• পেন্ডিং পে-আউট রিকোয়েস্ট: **{pending_payouts}** টি\n"
+            "• সিস্টেম মোট প্রদত্ত রিওয়ার্ড: {total_credited_bdt} টাকা\n"
+            "• সিস্টেম মোট পরিশোধিত ক্যাশ: {total_paid_bdt} টাকা\n"
+            "• মেইনটেন্যান্স মোড: **{maintenance}**"
+        ),
+        "admin_access_denied": "⛔ দুঃখিত, এই প্যানেলটি শুধুমাত্র অনুমোদিত অ্যাডমিনিস্ট্রেটরদের জন্য সংরক্ষিত।",
+        "admin_broadcast_prompt": "📢 **অ্যাডমিন ব্রডকাস্ট কম্পোজ**\n\nসব নিবন্ধিত ব্যবহারকারীদের কাছে যে বার্তা পাঠাতে চান তা লিখুন।\n\nবাতিল করতে /cancel লিখুন।",
+        "admin_broadcast_preview": "📢 **ব্রডকাস্ট বার্তার প্রিভিউ:**\n\n---\n{text}\n---\n\n👥 **প্রাপক:** সকল সক্রিয় ব্যবহারকারী\n⚠️ **নিশ্চিতকরণ:** আপনি কি এই বার্তাটি সবাইকে পাঠাতে চান?",
+        "admin_broadcast_sent": "✅ **ব্রডকাস্ট সফলভাবে সম্পন্ন হয়েছে!**\n\n📤 পাঠানো হয়েছে: `{sent_count}`\n❌ ব্যর্থ: `{failed_count}`\n👥 মোট টার্গেট: `{total_count}`",
+        "admin_broadcast_cancelled": "❌ ব্রডকাস্ট বাতিল করা হয়েছে।",
 
 
         "welcome": (
@@ -355,7 +393,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "   • GPC: `{refunded_gpc}`\n"
             "   • Coupon: `{refunded_coupon}`\n\n"
             "💳 Payment methods:\n"
-            "Binance ⭐ preferred\n"
+            "Binance\n"
             "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n"
             "UID: `{binance_uid}`\n"
             "Username: `{binance_username}`\n\n"
@@ -364,12 +402,45 @@ MESSAGES: Dict[str, Dict[str, str]] = {
 
         "ref_payment_method_menu": (
             "💳 **আপনার পেমেন্ট মাধ্যম সমূহ:**\n\n"
-            "Binance ⭐ default\n"
+            "Binance\n"
             "{binance_rate} BDT per 1 USDT\n"
             "UID: `{binance_uid}`\n"
             "Username: `{binance_username}`\n\n"
             "{extra_methods}"
         ),
+
+        "no_saved_payment_methods": "⚠️ আপনার কোনো পেমেন্ট মাধ্যম যুক্ত করা নেই। অনুগ্রহ করে প্রথমে একটি পেমেন্ট মাধ্যম যুক্ত করুন।",
+        "ref_withdraw_select_method": (
+            "💰 **ব্যালেন্স উত্তোলন (উত্তোলনের মাধ্যম নির্বাচন করুন)**\n\n"
+            "• আপনার উপলব্ধ ব্যালেন্স: `{available_bdt}` BDT\n"
+            "• ন্যূনতম উত্তোলন সীমা: `{min_payout_bdt}` BDT\n\n"
+            "কোন মাধ্যমে টাকা তুলতে চান তা নিচের তালিকা থেকে নির্বাচন করুন:"
+        ),
+        "ref_withdraw_no_saved_methods": (
+            "⚠️ **কোনো সংরক্ষিত পেমেন্ট মাধ্যম পাওয়া যায়নি!**\n\n"
+            "টাকা উত্তোলনের জন্য আপনার অন্তত একটি সক্রিয় পেমেন্ট মাধ্যম (বিকাশ, নগদ, ব্যাংক বা বাইন্যান্স) যুক্ত থাকতে হবে।\n\n"
+            "অনুগ্রহ করে প্রধান মেনুর 💳 **পেমেন্ট মাধ্যম** অপশন থেকে আপনার অ্যাকাউন্ট যোগ করুন।"
+        ),
+        "ref_withdraw_prompt_amount": (
+            "💵 **উত্তোলনের পরিমাণ লিখুন**\n\n"
+            "• নির্বাচিত মাধ্যম: **{method}** ({wallet})\n"
+            "• উপলব্ধ ব্যালেন্স: `{available_bdt}` BDT\n"
+            "• ন্যূনতম উত্তোলন: `{min_payout_bdt}` BDT\n\n"
+            "আপনি কত টাকা উত্তোলন করতে চান তা BDT-তে লিখে পাঠান (যেমন: `500`):"
+        ),
+        "ref_withdraw_confirm_summary": (
+            "📋 **উত্তোলন নিশ্চিতকরণ (Withdrawal Confirmation)**\n\n"
+            "• উত্তোলনের পরিমাণ: **{amount_bdt} BDT**\n"
+            "• নির্বাচিত মাধ্যম: **{method}**\n"
+            "• অ্যাকাউন্ট / ওয়ালেট: `{masked_wallet}`\n"
+            "• বর্তমান ব্যালেন্স: `{available_bdt}` BDT\n"
+            "• ন্যূনতম সীমা: `{min_payout_bdt}` BDT\n\n"
+            "আপনি কি এই উত্তোলনের আবেদনটি নিশ্চিত করতে চান?"
+        ),
+        "ref_withdraw_amount_invalid": "❌ অনুগ্রহ করে শুধুমাত্র সঠিক সংখ্যা লিখুন (যেমন: `300` বা `500.50`)।",
+        "ref_withdraw_amount_below_min": "❌ উত্তোলনের পরিমাণ ন্যূনতম সীমা `{min_payout_bdt}` BDT-এর কম হতে পারবে না।",
+        "ref_withdraw_amount_above_balance": "❌ উত্তোলনের পরিমাণ আপনার উপলব্ধ ব্যালেন্স `{available_bdt}` BDT-এর বেশি হতে পারবে না।",
+        "ref_withdraw_cancelled": "❌ উত্তোলনের আবেদন বাতিল করা হয়েছে।",
 
         "ref_payment_history_menu": "💸 **পেমেন্ট ইতিহাস**",
         "ref_payment_history_empty": "আপনি এখনো কোনো পেমেন্ট পাননি।",
@@ -454,11 +525,8 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "btn_joined_verify": "✅ I've Joined",
 
         "channel_join_required": (
-            "👋 **Welcome to PlayOrderBot!**\n\n"
-            "⚠️ **Official Channel Subscription Required**\n\n"
-            "To access and use PlayOrderBot, you must first join our official Telegram channel:\n"
-            "👉 {channel_username}\n\n"
-            "Please join the channel using the button below, then tap **✅ I've Joined** to verify your membership and unlock the bot."
+            "📢 **Join Our Official Channel**\n\n"
+            "Please join our official Telegram channel to use this bot."
         ),
         "channel_not_joined_alert": "❌ You have not joined {channel_username} yet!\n\nPlease join the official channel first, then press '✅ I\'ve Joined'.",
         "channel_joined_success_alert": "✅ Membership verified! Welcome to PlayOrderBot.",
@@ -473,6 +541,46 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "select_language": "🌐 Please select your preferred language:\nঅনুগ্রহ করে আপনার পছন্দের ভাষা নির্বাচন করুন:",
         "language_changed": "✅ Language has been successfully set to English.",
+
+        "btn_admin_control_center": "📊 Admin Control Center",
+        "btn_admin_dashboard": "📊 Dashboard",
+        "btn_admin_review_orders": "🔎 Review Orders",
+        "btn_admin_manage_users": "👥 Manage Users",
+        "btn_admin_manage_payouts": "💸 Manage Payouts",
+        "btn_admin_rates_rewards": "⚙️ Rates & Rewards",
+        "btn_admin_reports": "📈 Reports & Analytics",
+        "btn_admin_audit_logs": "📜 Audit Logs",
+        "btn_admin_bot_settings": "🛠️ Bot Settings",
+        "btn_admin_pending_queue": "⏳ Pending Queue",
+        "btn_admin_block_user": "🚫 Block/Unblock User",
+        "btn_admin_maintenance_mode": "🚧 Maintenance Mode",
+        "btn_admin_announcements": "📢 Post Announcement",
+        "btn_admin_seller_stats": "📊 Seller Statistics",
+        "btn_admin_export_reports": "📥 Export Reports",
+        "btn_admin_broadcast": "📨 Broadcast Message",
+        "btn_admin_support_tickets": "🎫 Support Tickets",
+        "btn_admin_disputes": "⚖️ Resolve Disputes",
+        "btn_admin_verify_user": "🛡️ Verify User",
+        "btn_admin_commissions": "💰 Commission Rates",
+        "btn_admin_system_health": "🩺 System Health",
+        "btn_admin_exit": "🚪 Exit Admin Panel",
+        "btn_admin_broadcast_compose": "✍️ Compose New Broadcast",
+        "btn_admin_broadcast_confirm": "✅ Confirm & Send",
+        "btn_admin_broadcast_cancel": "❌ Cancel",
+        "admin_dashboard_text": (
+            "🛡️ **Admin Control Center**\n\n"
+            "• Total Registered Users: **{total_users}**\n"
+            "• Pending Order Reviews: **{pending_orders}**\n"
+            "• Pending Payout Requests: **{pending_payouts}**\n"
+            "• Total Lifetime Rewards Credited: {total_credited_bdt} BDT\n"
+            "• Total Payouts Disbursed: {total_paid_bdt} BDT\n"
+            "• Maintenance Mode: **{maintenance}**"
+        ),
+        "admin_access_denied": "⛔ Access denied. This panel is strictly restricted to authorized administrators.",
+        "admin_broadcast_prompt": "📢 **Compose Admin Broadcast**\n\nPlease type the announcement message you wish to broadcast to all registered users.\n\nType /cancel to abort.",
+        "admin_broadcast_preview": "📢 **Broadcast Message Preview:**\n\n---\n{text}\n---\n\n👥 **Recipients:** All registered active users\n⚠️ **Confirmation:** Are you sure you want to broadcast this message to everyone?",
+        "admin_broadcast_sent": "✅ **Broadcast Completed Successfully!**\n\n📤 Sent: `{sent_count}`\n❌ Failed: `{failed_count}`\n👥 Total Target: `{total_count}`",
+        "admin_broadcast_cancelled": "❌ Broadcast cancelled.",
 
 
         "welcome": (
@@ -756,7 +864,7 @@ MESSAGES: Dict[str, Dict[str, str]] = {
             "   • GPC: `{refunded_gpc}`\n"
             "   • Coupon: `{refunded_coupon}`\n\n"
             "💳 Payment methods:\n"
-            "Binance ⭐ preferred\n"
+            "Binance\n"
             "💱 User will get {binance_rate} BDT from His Pending Payment for 1 USDT.\n"
             "UID: `{binance_uid}`\n"
             "Username: `{binance_username}`\n\n"
@@ -765,12 +873,45 @@ MESSAGES: Dict[str, Dict[str, str]] = {
 
         "ref_payment_method_menu": (
             "💳 **Your payment methods:**\n\n"
-            "Binance ⭐ default\n"
+            "Binance\n"
             "{binance_rate} BDT per 1 USDT\n"
             "UID: `{binance_uid}`\n"
             "Username: `{binance_username}`\n\n"
             "{extra_methods}"
         ),
+
+        "no_saved_payment_methods": "⚠️ You have not saved any payment methods yet. Please add a payment method first.",
+        "ref_withdraw_select_method": (
+            "💰 **Withdraw Balance (Select Payment Method)**\n\n"
+            "• Your Available Balance: `{available_bdt}` BDT\n"
+            "• Minimum Withdrawal: `{min_payout_bdt}` BDT\n\n"
+            "Please select a payment method for this withdrawal from the options below:"
+        ),
+        "ref_withdraw_no_saved_methods": (
+            "⚠️ **No Saved Payment Method Found!**\n\n"
+            "To withdraw funds, you must have at least one active payment method (bKash, Nagad, Bank, or Binance) saved.\n\n"
+            "Please use the 💳 **Payment Method** option in the main menu to add your payment method."
+        ),
+        "ref_withdraw_prompt_amount": (
+            "💵 **Enter Withdrawal Amount**\n\n"
+            "• Selected Method: **{method}** ({wallet})\n"
+            "• Available Balance: `{available_bdt}` BDT\n"
+            "• Minimum Withdrawal: `{min_payout_bdt}` BDT\n\n"
+            "Please send the amount you wish to withdraw in BDT (e.g. `500`):"
+        ),
+        "ref_withdraw_confirm_summary": (
+            "📋 **Withdrawal Confirmation**\n\n"
+            "• Withdrawal Amount: **{amount_bdt} BDT**\n"
+            "• Selected Method: **{method}**\n"
+            "• Account / Details: `{masked_wallet}`\n"
+            "• Available Balance: `{available_bdt}` BDT\n"
+            "• Minimum Requirement: `{min_payout_bdt}` BDT\n\n"
+            "Are you sure you want to confirm this withdrawal request?"
+        ),
+        "ref_withdraw_amount_invalid": "❌ Please enter a valid numeric amount (e.g. `300` or `500.50`).",
+        "ref_withdraw_amount_below_min": "❌ Withdrawal amount cannot be less than the minimum of `{min_payout_bdt}` BDT.",
+        "ref_withdraw_amount_above_balance": "❌ Withdrawal amount cannot exceed your available balance of `{available_bdt}` BDT.",
+        "ref_withdraw_cancelled": "❌ Withdrawal cancelled.",
 
         "ref_payment_history_menu": "💸 **Payment History**",
         "ref_payment_history_empty": "You haven't received any payments yet.",
@@ -860,6 +1001,46 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "select_language": "🌐 请选择您的首选语言 / Please select your preferred language:",
         "language_changed": "✅ 语言已成功设置为简体中文。",
+
+        "btn_admin_control_center": "📊 管理控制中心",
+        "btn_admin_dashboard": "📊 控制面板",
+        "btn_admin_review_orders": "🔎 审核订单",
+        "btn_admin_manage_users": "👥 用户管理",
+        "btn_admin_manage_payouts": "💸 提现管理",
+        "btn_admin_rates_rewards": "⚙️ 费率与奖励",
+        "btn_admin_reports": "📈 数据报表",
+        "btn_admin_audit_logs": "📜 审计日志",
+        "btn_admin_bot_settings": "🛠️ 系统设置",
+        "btn_admin_pending_queue": "⏳ 待办队列",
+        "btn_admin_block_user": "🚫 封禁/解封",
+        "btn_admin_maintenance_mode": "🚧 维护模式",
+        "btn_admin_announcements": "📢 发布公告",
+        "btn_admin_seller_stats": "📊 卖家统计",
+        "btn_admin_export_reports": "📥 导出报表",
+        "btn_admin_broadcast": "📨 全员广播",
+        "btn_admin_support_tickets": "🎫 客服工单",
+        "btn_admin_disputes": "⚖️ 申诉处理",
+        "btn_admin_verify_user": "🛡️ 认证用户",
+        "btn_admin_commissions": "💰 手续费管理",
+        "btn_admin_system_health": "🩺 系统健康",
+        "btn_admin_exit": "🚪 退出管理后台",
+        "btn_admin_broadcast_compose": "✍️ 撰写广播",
+        "btn_admin_broadcast_confirm": "✅ 确认发送",
+        "btn_admin_broadcast_cancel": "❌ 取消",
+        "admin_dashboard_text": (
+            "🛡️ **管理员控制中心**\n\n"
+            "• 注册用户总数：**{total_users}**\n"
+            "• 待审核订单：**{pending_orders}** 笔\n"
+            "• 待处理提现：**{pending_payouts}** 笔\n"
+            "• 平台累计已发奖励：{total_credited_bdt} BDT\n"
+            "• 平台累计已付现金：{total_paid_bdt} BDT\n"
+            "• 维护模式状态：**{maintenance}**"
+        ),
+        "admin_access_denied": "⛔ 权限不足。此控制面板仅限授权管理员访问。",
+        "admin_broadcast_prompt": "📢 **撰写管理员全员广播**\n\n请输入要向所有已注册用户广播的公告内容。\n\n输入 /cancel 可取消操作。",
+        "admin_broadcast_preview": "📢 **广播消息预览：**\n\n---\n{text}\n---\n\n👥 **接收人：** 所有已注册有效用户\n⚠️ **确认：** 您确定要向所有人发送此消息吗？",
+        "admin_broadcast_sent": "✅ **广播发送成功！**\n\n📤 发送成功：`{sent_count}`\n❌ 发送失败：`{failed_count}`\n👥 目标总数：`{total_count}`",
+        "admin_broadcast_cancelled": "❌ 广播已取消。",
 
 
         "welcome": (

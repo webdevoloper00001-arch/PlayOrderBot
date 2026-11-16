@@ -257,7 +257,7 @@ class TestFirebaseMigration(unittest.TestCase):
             recipient_wallet="01812345678",
         )
         self.assertFalse(ok)
-        self.assertIn("INSUFFICIENT_BALANCE", msg)
+        self.assertTrue("INSUFFICIENT_BALANCE" in msg or "ACTIVE_PAYOUT_EXISTS" in msg)
 
         # Verify FIFO queue
         queue = self.payout_service.get_pending_payouts()

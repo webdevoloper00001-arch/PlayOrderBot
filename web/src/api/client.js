@@ -1,0 +1,269 @@
+/**
+ * PlayOrderBot Admin Control Center — Modular API Client
+ *
+ * Implements secure tab-scoped session management using sessionStorage.
+ * Strictly adheres to single-Render backend endpoints under /api/admin/*.
+ */
+
+const SESSION_TOKEN_KEY = 'admin_session_token';
+const USER_DATA_KEY = 'admin_user_data';
+
+export const getSessionToken = () => {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+};
+
+export const setSessionToken = (token) => {
+  try {
+    if (token) {
+      sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch (err) {
+    console.error('Failed to access sessionStorage:', err);
+  }
+};
+
+export const clearSessionToken = () => {
+  try {
+    sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    sessionStorage.removeItem(USER_DATA_KEY);
+  } catch (err) {
+    console.error('Failed to clear sessionStorage:', err);
+  }
+};
+
+export const getCachedUser = () => {
+  try {
+    const raw = sessionStorage.getItem(USER_DATA_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+
+export const setCachedUser = (userData) => {
+  try {
+    if (userData) {
+      sessionStorage.setItem(USER_DATA_KEY, JSON.stringify(userData));
+    } else {
+      sessionStorage.removeItem(USER_DATA_KEY);
+    }
+  } catch (err) {
+    console.error('Failed to set cached user:', err);
+  }
+};
+
+/**
+ * Base fetch client for /api/admin/* endpoints.
+ */
+export async function apiClient(endpoint, options = {}) {
+  const token = getSessionToken();
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {}),
+  };
+
+  const url = endpoint.startsWith('/') ? endpoint : `/api/admin/${endpoint}`;
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers,
+    });
+
+    // If session expired or unauthorized on protected route, clean up
+    if (response.status === 401 && !url.includes('/auth/session')) {
+      clearSessionToken();
+    }
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: data.error || 'request_failed',
+        message: data.message || `Request failed with status ${response.status}`,
+        data,
+      };
+    }
+
+    return {
+      ok: true,
+      status: response.status,
+      ...data,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: 'network_error',
+      message: error?.message || 'Network request failed',
+    };
+  }
+}
+
+/**
+ * Helper to construct query string
+ */
+function buildQuery(params = {}) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      q.append(k, String(v));
+    }
+  }
+  const str = q.toString();
+  return str ? `?${str}` : '';
+}
+
+/**
+ * Authentication API methods
+ */
+export const authApi = {
+  async createSession(initData) {
+    const res = await apiClient('/api/admin/auth/session', {
+      method: 'POST',
+      body: JSON.stringify({ initData }),
+    });
+
+    if (res.ok && res.session_token) {
+      setSessionToken(res.session_token);
+      if (res.user) {
+        setCachedUser(res.user);
+      }
+    }
+
+    return res;
+  },
+
+  async refreshSession() {
+    return apiClient('/api/admin/auth/refresh', {
+      method: 'POST',
+    });
+  },
+
+  async logout() {
+    const res = await apiClient('/api/admin/auth/logout', {
+      method: 'POST',
+    });
+    clearSessionToken();
+    return res;
+  },
+};
+
+/**
+ * Dashboard & Analytics API
+ */
+export const dashboardApi = {
+  async getOverview(period = 'today') {
+    return apiClient(`/api/admin/overview${buildQuery({ period })}`);
+  },
+
+  async getCharts(days = 7) {
+    return apiClient(`/api/admin/charts${buildQuery({ days })}`);
+  },
+
+  async getRecentActivity(limit = 10) {
+    return apiClient(`/api/admin/recent-activity${buildQuery({ limit })}`);
+  },
+};
+
+/**
+ * Order Management API
+ */
+export const ordersApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/orders${buildQuery(params)}`);
+  },
+
+  async get(orderCode) {
+    return apiClient(`/api/admin/orders/${encodeURIComponent(orderCode)}`);
+  },
+
+  async approve(orderCode, payload = {}) {
+    return apiClient(`/api/admin/orders/${encodeURIComponent(orderCode)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async reject(orderCode, payload = {}) {
+    return apiClient(`/api/admin/orders/${encodeURIComponent(orderCode)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+};
+
+/**
+ * User Management API
+ */
+export const usersApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/users${buildQuery(params)}`);
+  },
+
+  async get(userId) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}`);
+  },
+
+  async getOrders(userId, limit = 20) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/orders${buildQuery({ limit })}`);
+  },
+
+  async getWithdrawals(userId, limit = 20) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/withdrawals${buildQuery({ limit })}`);
+  },
+
+  async getTransactions(userId, limit = 20) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/transactions${buildQuery({ limit })}`);
+  },
+
+  async setStatus(userId, payload = {}) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+};
+
+/**
+ * Withdrawal Management API
+ */
+export const withdrawalsApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/withdrawals${buildQuery(params)}`);
+  },
+
+  async get(payoutCode) {
+    return apiClient(`/api/admin/withdrawals/${encodeURIComponent(payoutCode)}`);
+  },
+
+  async approve(payoutCode, payload = {}) {
+    return apiClient(`/api/admin/withdrawals/${encodeURIComponent(payoutCode)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async reject(payoutCode, payload = {}) {
+    return apiClient(`/api/admin/withdrawals/${encodeURIComponent(payoutCode)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async markPaid(payoutCode, payload = {}) {
+    return apiClient(`/api/admin/withdrawals/${encodeURIComponent(payoutCode)}/mark-paid`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+};

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
     refunded_coupon INTEGER DEFAULT 0,
     notifications_enabled INTEGER DEFAULT 1,
     referred_by INTEGER,                  -- telegram_id of referrer
+    preferred_withdrawal_method TEXT,     -- User's chosen preferred withdrawal method
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS payout_requests (
     currency TEXT DEFAULT 'BDT',
     payment_method TEXT NOT NULL,                    -- bKash, Nagad
     recipient_wallet TEXT NOT NULL,
+    preferred_method TEXT,                           -- User's preferred method at time of withdrawal
     status TEXT DEFAULT 'REQUESTED',                 -- REQUESTED, UNDER_REVIEW, APPROVED, PROCESSING, PAID, REJECTED, CANCELLED
     reviewed_by INTEGER,
     reviewed_at TIMESTAMP,
@@ -159,6 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_ledger_user_id ON ledger_entries(user_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_entry_type ON ledger_entries(entry_type);
 CREATE INDEX IF NOT EXISTS idx_payouts_user_id ON payout_requests(user_id);
 CREATE INDEX IF NOT EXISTS idx_payouts_status ON payout_requests(status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_payout_per_user ON payout_requests(user_id) WHERE status IN ('REQUESTED', 'UNDER_REVIEW', 'APPROVED', 'PROCESSING', 'PENDING');
 CREATE INDEX IF NOT EXISTS idx_support_user_id ON support_tickets(user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_telegram_id);
 

@@ -47,7 +47,9 @@ from app.handlers.channel_guard import (
     channel_membership_guard,
     verify_channel_join_callback,
     get_user_lang,
+    send_channel_join_prompt,
 )
+from app.handlers.common import start_handler
 from app.handlers.keyboards import get_channel_join_keyboard
 from app.services.user_service import UserService
 
@@ -142,7 +144,8 @@ class TestMandatoryChannelJoinSystem(unittest.TestCase):
         # Confirms join prompt was sent with both buttons
         message.reply_text.assert_awaited_once()
         args, kwargs = message.reply_text.call_args
-        self.assertIn("Official Channel Subscription Required", args[0])
+        self.assertIn("Join Our Official Channel", args[0])
+        self.assertIn("Please join our official Telegram channel to use this bot.", args[0])
         reply_markup = kwargs.get("reply_markup")
         self.assertIsInstance(reply_markup, InlineKeyboardMarkup)
         buttons = reply_markup.inline_keyboard
@@ -414,7 +417,7 @@ class TestMandatoryChannelJoinSystem(unittest.TestCase):
 
             message.reply_text.assert_awaited_once()
             args, _ = message.reply_text.call_args
-            self.assertIn("Official Channel Subscription Required", args[0])
+            self.assertIn("Join Our Official Channel", args[0])
 
     # -------------------------------------------------------------------------
     # 12. Inline callback bypass prevention
@@ -554,6 +557,113 @@ class TestMandatoryChannelJoinSystem(unittest.TestCase):
             self._drive_coroutine(channel_membership_guard(update, self.mock_context))
             # Did not block or send the join prompt
             message.reply_text.assert_not_called()
+
+    # -------------------------------------------------------------------------
+    # 16. Fallback on Markdown parsing error during join prompt sending
+    # -------------------------------------------------------------------------
+    def test_16_markdown_parsing_failure_fallback_to_plain_text(self):
+        """When Markdown entity parsing fails, prompt is retried and delivered in plain text."""
+        target = MagicMock()
+        target.reply_text = AsyncMock(
+            side_effect=[
+                BadRequest("Can't parse entities: can't find end of entity"),
+                MagicMock(),
+            ]
+        )
+
+        result = self._drive_coroutine(
+            send_channel_join_prompt(target, channel_url=self.channel_url, lang="en")
+        )
+        self.assertEqual(target.reply_text.call_count, 2)
+        # First call used Markdown
+        first_call = target.reply_text.call_args_list[0]
+        self.assertEqual(first_call[1].get("parse_mode"), "Markdown")
+        # Second call fell back to plain text without parse_mode
+        second_call = target.reply_text.call_args_list[1]
+        self.assertNotIn("parse_mode", second_call[1])
+        self.assertIn("Join Our Official Channel", second_call[0][0])
+        self.assertIsInstance(second_call[1].get("reply_markup"), InlineKeyboardMarkup)
+
+    # -------------------------------------------------------------------------
+    # 17. ApplicationHandlerStop guaranteed even on message send failure
+    # -------------------------------------------------------------------------
+    def test_17_guard_always_raises_application_handler_stop_on_send_error(self):
+        """Even if Telegram send fails completely, guard halts update processing."""
+        self.mock_bot.get_chat_member.return_value = MagicMock(status=ChatMember.LEFT)
+        user = User(id=88899, first_name="BlockedUser", is_bot=False)
+        chat = Chat(id=88899, type="private")
+        message = MagicMock(spec=Message)
+        message.text = "/start"
+        message.reply_text = AsyncMock(side_effect=BadRequest("Chat not found"))
+
+        update = MagicMock(spec=Update)
+        update.effective_user = user
+        update.effective_chat = chat
+        update.message = message
+        update.callback_query = None
+
+        with self.assertRaises(ApplicationHandlerStop):
+            self._drive_coroutine(channel_membership_guard(update, self.mock_context))
+
+    # -------------------------------------------------------------------------
+    # 18. start_handler blocks non-member and delivers join prompt
+    # -------------------------------------------------------------------------
+    def test_18_start_handler_blocks_non_member(self):
+        """start_handler directly sends join prompt and halts if non-member reaches it."""
+        self.mock_bot.get_chat_member.return_value = MagicMock(status=ChatMember.LEFT)
+        user = User(id=77788, first_name="DirectStarter", is_bot=False)
+        chat = Chat(id=77788, type="private")
+        message = MagicMock(spec=Message)
+        message.text = "/start"
+        message.reply_text = AsyncMock()
+
+        update = MagicMock(spec=Update)
+        update.effective_user = user
+        update.effective_chat = chat
+        update.message = message
+        update.effective_message = message
+        update.callback_query = None
+
+        self._drive_coroutine(start_handler(update, self.mock_context))
+        message.reply_text.assert_awaited()
+        sent_text = message.reply_text.call_args[0][0]
+        self.assertIn("Join Our Official Channel", sent_text)
+        reply_markup = message.reply_text.call_args[1].get("reply_markup")
+        self.assertIsInstance(reply_markup, InlineKeyboardMarkup)
+
+    # -------------------------------------------------------------------------
+    # 19. Existing member sends /start repeatedly without prompts
+    # -------------------------------------------------------------------------
+    def test_19_existing_member_sends_start_repeatedly(self):
+        """Verified member sending /start repeatedly gets Main Menu without join prompt."""
+        self.mock_bot.get_chat_member.return_value = MagicMock(status=ChatMember.MEMBER)
+        user = User(id=12345, first_name="RepeatMember", is_bot=False)
+        chat = Chat(id=12345, type="private")
+
+        for _ in range(3):
+            message = MagicMock(spec=Message)
+            message.text = "/start"
+            message.reply_text = AsyncMock()
+
+            update = MagicMock(spec=Update)
+            update.effective_user = user
+            update.effective_chat = chat
+            update.message = message
+            update.effective_message = message
+            update.callback_query = None
+
+            # 1. Guard check passes without raising ApplicationHandlerStop
+            self._drive_coroutine(channel_membership_guard(update, self.mock_context))
+            # Guard did not block or send join prompt
+            message.reply_text.assert_not_called()
+
+            # 2. start_handler sends welcome with Main Menu ReplyKeyboard
+            self._drive_coroutine(start_handler(update, self.mock_context))
+            message.reply_text.assert_awaited_once()
+            welcome_text = message.reply_text.call_args[0][0]
+            self.assertNotIn("Join Our Official Channel", welcome_text)
+            self.assertIn("Welcome", welcome_text)
+            self.assertIsNotNone(message.reply_text.call_args[1].get("reply_markup"))
 
 
 if __name__ == "__main__":

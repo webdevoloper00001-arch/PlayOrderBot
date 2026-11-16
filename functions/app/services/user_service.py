@@ -299,6 +299,7 @@ class UserService:
             "bank_account_holder": "",
             "bank_name": "",
             "bank_account_number": "",
+            "preferred_method": "",
         }
 
         # 1. Retrieve from Firestore first if available (authoritative persistence)
@@ -328,6 +329,8 @@ class UserService:
                         methods["binance_uid"] = str(user["binance_uid"])
                     if user.get("binance_username"):
                         methods["binance_username"] = str(user["binance_username"])
+                    if user.get("preferred_withdrawal_method"):
+                        methods["preferred_method"] = str(user["preferred_withdrawal_method"])
                     if user.get("default_payment_method"):
                         meth = str(user["default_payment_method"]).lower()
                         wallet = str(user.get("default_wallet_number") or "")
@@ -360,9 +363,24 @@ class UserService:
         self._runtime_payment_methods[telegram_id] = dict(methods)
         return dict(methods)
 
+    def get_user_preferred_method(self, telegram_id: int) -> Optional[str]:
+        """
+        Preferred withdrawal method feature is removed.
+        Returns None to ensure direct method selection is always used.
+        """
+        return None
+
+    def set_user_preferred_method(self, telegram_id: int, method: Optional[str]) -> Tuple[bool, str]:
+        """Deprecated: Preferred withdrawal method feature is removed."""
+        return False, "FEATURE_REMOVED"
+
     def set_user_payment_method(self, telegram_id: int, method_type: str, account_value: str) -> Tuple[bool, str]:
         """Saves or updates a specific payment method with persistence confirmation."""
         import json
+        mtype = method_type.strip().lower()
+        if mtype == "cellfin":
+            return False, "INVALID_METHOD: CellFin is no longer supported as an active payment method."
+
         current = self.get_user_payment_methods(telegram_id)
         mtype = method_type.strip().lower()
         clean_val = account_value.strip()
@@ -488,6 +506,10 @@ class UserService:
         current["bank_account_holder"] = ""
         current["bank_name"] = ""
         current["bank_account_number"] = ""
+        if current.get("preferred_method") in ("Bank", "bank"):
+            current["preferred_method"] = ""
+        if tid in self._runtime_users and self._runtime_users[tid].get("preferred_withdrawal_method") in ("Bank", "bank"):
+            self._runtime_users[tid]["preferred_withdrawal_method"] = None
         self._runtime_payment_methods[tid] = dict(current)
 
         if self.firestore_repo is not None:
@@ -511,8 +533,10 @@ class UserService:
                     conn.execute(
                         """
                         UPDATE users
-                        SET default_wallet_number = NULL, updated_at = CURRENT_TIMESTAMP
-                        WHERE telegram_id = ? AND default_payment_method = 'Bank';
+                        SET default_wallet_number = NULL,
+                            preferred_withdrawal_method = CASE WHEN preferred_withdrawal_method IN ('Bank', 'bank') THEN NULL ELSE preferred_withdrawal_method END,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE telegram_id = ?;
                         """,
                         (tid,),
                     )

@@ -27,14 +27,77 @@ logger = logging.getLogger("PlayOrderBot.Handlers.ChannelGuard")
 def get_user_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
     """Helper to retrieve user's preferred language safely."""
     user = update.effective_user
-    if user and "user_service" in context.bot_data:
+    if user and context.bot_data and "user_service" in context.bot_data:
         us: UserService = context.bot_data["user_service"]
         u = us.get_user_by_telegram_id(user.id)
         if u and u.get("language"):
             return str(u["language"])
     if context.user_data and "lang" in context.user_data:
         return str(context.user_data["lang"])
-    return "bn"
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+    if cfg and getattr(cfg, "default_language", None):
+        return str(cfg.default_language)
+    return "en"
+
+
+async def send_channel_join_prompt(
+    target: object = None,
+    channel_url: str = "https://t.me/about_udayvaiok",
+    lang: str = "en",
+    bot: Optional[object] = None,
+    chat_id: Optional[int] = None,
+) -> object:
+    """
+    Safely delivers the mandatory official channel join prompt and its two inline buttons:
+    1. 📢 Join Official Channel (URL: https://t.me/about_udayvaiok)
+    2. ✅ I've Joined (Callback: verify_channel_join)
+
+    Uses Markdown formatting first; if any entity parsing or Telegram API error occurs,
+    automatically falls back to plain text so that prompt delivery NEVER fails.
+    """
+    keyboard = get_channel_join_keyboard(channel_url=channel_url, lang=lang)
+    join_text = get_message("channel_join_required", lang)
+
+    # 1. Try sending via target.reply_text (Message or Update.effective_message)
+    if target and hasattr(target, "reply_text"):
+        try:
+            return await target.reply_text(
+                join_text,
+                reply_markup=keyboard,
+                parse_mode="Markdown",
+            )
+        except Exception as exc:
+            logger.warning("send_channel_join_prompt reply_text Markdown failed (%s); retrying in plain text", exc)
+            try:
+                plain_text = join_text.replace("**", "").replace("*", "")
+                return await target.reply_text(
+                    plain_text,
+                    reply_markup=keyboard,
+                )
+            except Exception as inner_exc:
+                logger.error("send_channel_join_prompt reply_text plain text fallback failed: %s", inner_exc)
+
+    # 2. Try sending via bot.send_message if target.reply_text unavailable or failed
+    if bot and chat_id and hasattr(bot, "send_message"):
+        try:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=join_text,
+                reply_markup=keyboard,
+                parse_mode="Markdown",
+            )
+        except Exception as exc:
+            logger.warning("send_channel_join_prompt bot.send_message Markdown failed (%s); retrying in plain text", exc)
+            try:
+                plain_text = join_text.replace("**", "").replace("*", "")
+                return await bot.send_message(
+                    chat_id=chat_id,
+                    text=plain_text,
+                    reply_markup=keyboard,
+                )
+            except Exception as inner_exc:
+                logger.error("send_channel_join_prompt bot.send_message plain text fallback failed: %s", inner_exc)
+    return None
 
 
 async def channel_membership_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -53,6 +116,10 @@ async def channel_membership_guard(update: Update, context: ContextTypes.DEFAULT
 
     # Never block the verification callback itself
     if update.callback_query and update.callback_query.data == "verify_channel_join":
+        return
+
+    cfg = context.bot_data.get("config")
+    if cfg and not getattr(cfg, "enable_channel_guard", True):
         return
 
     channel_service: Optional[ChannelService] = context.bot_data.get("channel_service")
@@ -93,57 +160,58 @@ async def channel_membership_guard(update: Update, context: ContextTypes.DEFAULT
 
     # Non-member detected: Halt processing and display mandatory join requirement
     lang = get_user_lang(update, context)
-    keyboard = get_channel_join_keyboard(
-        channel_url=channel_service.channel_url,
-        lang=lang,
-    )
-    join_text = get_message(
-        "channel_join_required",
-        lang,
-        channel_username=channel_service.channel_username,
-        channel_url=channel_service.channel_url,
-    )
-
-    if update.callback_query:
-        # Unauthorized callback query attempt
-        try:
-            await update.callback_query.answer(
-                text=get_message(
-                    "channel_not_joined_alert",
-                    lang,
-                    channel_username=channel_service.channel_username,
-                ),
-                show_alert=True,
-            )
-        except Exception:
-            pass
-        if update.effective_message:
+    try:
+        if update.callback_query:
+            # Unauthorized callback query attempt: show alert popup
             try:
-                await update.effective_message.reply_text(
-                    join_text,
-                    reply_markup=keyboard,
-                    parse_mode="Markdown",
+                await update.callback_query.answer(
+                    text=get_message(
+                        "channel_not_joined_alert",
+                        lang,
+                        channel_username=channel_service.channel_username,
+                    ),
+                    show_alert=True,
                 )
             except Exception:
                 pass
-    elif update.message:
-        # Unauthorized message, ReplyKeyboard button press, or command
-        await update.message.reply_text(
-            join_text,
-            reply_markup=keyboard,
-            parse_mode="Markdown",
-        )
-
-    # Stop all further handlers for this update
-    raise ApplicationHandlerStop()
+            if update.effective_message:
+                await send_channel_join_prompt(
+                    target=update.effective_message,
+                    channel_url=channel_service.channel_url,
+                    lang=lang,
+                    bot=context.bot,
+                    chat_id=chat.id if chat else None,
+                )
+        elif update.message or update.effective_message:
+            target = update.message or update.effective_message
+            await send_channel_join_prompt(
+                target=target,
+                channel_url=channel_service.channel_url,
+                lang=lang,
+                bot=context.bot,
+                chat_id=chat.id if chat else None,
+            )
+        elif chat:
+            await send_channel_join_prompt(
+                target=None,
+                channel_url=channel_service.channel_url,
+                lang=lang,
+                bot=context.bot,
+                chat_id=chat.id,
+            )
+    except Exception as exc:
+        logger.error("Failed to send channel join prompt in guard: %s", exc)
+    finally:
+        # Stop all further handlers for this update — GUARANTEED execution
+        raise ApplicationHandlerStop()
 
 
 async def verify_channel_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles the '✅ I've Joined' inline button callback.
     Forces a fresh check via Telegram Bot API (use_cache=False).
-    If joined: removes join prompt and shows normal welcome / main menu.
-    If not joined: displays clear alert and keeps user on mandatory join screen.
+    If joined: removes join prompt, displays success message, and shows normal Main Menu.
+    If not joined: displays clear alert explaining that joining is required and keeps join prompt visible.
     """
     query = update.callback_query
     user = update.effective_user
@@ -157,11 +225,11 @@ async def verify_channel_join_callback(update: Update, context: ContextTypes.DEF
 
     lang = get_user_lang(update, context)
 
-    # Fresh API check
+    # Fresh API check directly with Telegram Bot API
     is_member, status = await channel_service.check_membership(context.bot, user.id, use_cache=False)
 
     if not is_member:
-        # Not joined yet - keep user on join screen
+        # Not joined yet - keep user on join screen and show alert
         if status == "config_error":
             alert_text = get_message("channel_config_error", lang)
         elif status == "api_error":
@@ -178,7 +246,7 @@ async def verify_channel_join_callback(update: Update, context: ContextTypes.DEF
     # Membership verified!
     await query.answer(text=get_message("channel_joined_success_alert", lang))
 
-    # Remove join-required message
+    # Remove join-required message prompt
     try:
         if query.message:
             await query.message.delete()
@@ -188,7 +256,7 @@ async def verify_channel_join_callback(update: Update, context: ContextTypes.DEF
         except Exception:
             pass
 
-    # Ensure profile exists and check onboarding state
+    # Ensure profile exists
     us: Optional[UserService] = context.bot_data.get("user_service")
     if us:
         profile = us.get_or_create_user(
@@ -196,25 +264,26 @@ async def verify_channel_join_callback(update: Update, context: ContextTypes.DEF
             username=user.username,
             first_name=user.first_name,
         )
-        language_selected = bool(profile.get("language_selected", 0))
         lang = str(profile.get("language") or lang)
-    else:
-        language_selected = True
 
     context.user_data["lang"] = lang
 
     chat = update.effective_chat
     if chat:
-        if not language_selected:
-            welcome_text = get_message("onboarding_welcome", "en")
-            reply_markup = get_language_keyboard(current_lang=lang, is_onboarding=True)
-        else:
-            welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
-            reply_markup = get_reference_reply_keyboard(lang)
-
-        await context.bot.send_message(
-            chat_id=chat.id,
-            text=welcome_text,
-            reply_markup=reply_markup,
-            parse_mode="Markdown",
-        )
+        success_text = get_message("channel_joined_success", lang)
+        reply_markup = get_reference_reply_keyboard(lang)
+        try:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=success_text,
+                reply_markup=reply_markup,
+                parse_mode="Markdown",
+            )
+        except Exception as exc:
+            logger.warning("verify_channel_join_callback success Markdown failed (%s); retrying in plain text", exc)
+            plain_success = success_text.replace("**", "").replace("*", "")
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=plain_success,
+                reply_markup=reply_markup,
+            )

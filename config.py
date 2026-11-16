@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
+import urllib.parse
 from dotenv import load_dotenv
 
 logger = logging.getLogger("PlayOrderBot.Config")
@@ -40,6 +41,31 @@ class AppConfig:
     official_channel_username: str = "@about_udayvaiok"
     official_channel_url: str = "https://t.me/about_udayvaiok"
     official_channel_id: Optional[str] = None
+    enable_admin_panel: bool = True
+    enable_admin_api: bool = True
+    enable_google_play_verification: bool = True
+    enable_firestore: bool = False
+    enable_referral: bool = True
+    enable_rewards: bool = True
+    enable_withdrawals: bool = True
+    enable_payment_methods: bool = True
+    enable_channel_guard: bool = True
+    webhook_mode: bool = False
+    webhook_secret: str = ""
+    webhook_lease_seconds: int = 65
+    admin_web_dist_dir: Optional[str] = None
+    admin_webapp_url: Optional[str] = None
+    firebase_project_id: str = "playorderbot-a371b"
+
+    def is_feature_enabled(self, feature_name: str) -> bool:
+        """Check whether a specific named feature flag is enabled."""
+        norm = feature_name.strip().lower().replace("-", "_")
+        attr_name = norm if norm.startswith("enable_") else f"enable_{norm}"
+        return bool(getattr(self, attr_name, False))
+
+    def get_admin_webapp_url(self) -> Optional[str]:
+        """Returns validated Admin Mini App URL, or None if missing or invalid."""
+        return validate_admin_webapp_url(self.admin_webapp_url)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", self.base_dir / "data")
@@ -83,6 +109,17 @@ class AppConfig:
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
 
 
+def _parse_bool_env(env_name: str, default: bool = True) -> bool:
+    """Parse boolean environment variable safely with sensible default."""
+    val = os.getenv(env_name)
+    if val is None:
+        return default
+    cleaned = val.strip().lower()
+    if not cleaned:
+        return default
+    return cleaned in ("true", "1", "yes", "on", "enable", "enabled")
+
+
 def parse_admin_ids(raw_admin_ids: str) -> Set[int]:
     """Parse comma-separated Telegram numeric user IDs safely."""
     admin_ids: Set[int] = set()
@@ -98,6 +135,34 @@ def parse_admin_ids(raw_admin_ids: str) -> Set[int]:
         except ValueError:
             logger.warning("Invalid admin ID encountered and skipped: %s", cleaned)
     return admin_ids
+
+
+def validate_admin_webapp_url(url: Optional[str]) -> Optional[str]:
+    """
+    Validate Telegram Mini App WebApp URL safely.
+    Must be a valid HTTPS URL (or HTTP localhost for local development/testing).
+    Rejects malformed URLs, embedded userinfo/credentials, and unsafe schemes.
+    Returns cleaned URL string if valid, or None if invalid or missing.
+    """
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        # Scheme must be https (or http strictly for local dev/testing)
+        if parsed.scheme not in ("https", "http"):
+            return None
+        # Host/netloc must be present
+        if not parsed.netloc:
+            return None
+        # Reject URLs containing credentials/userinfo (@)
+        if "@" in parsed.netloc:
+            return None
+        return cleaned
+    except Exception:
+        return None
 
 
 def load_config(env_path: Path | None = None) -> AppConfig:
@@ -263,8 +328,10 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     raw_skus = os.getenv("GOOGLE_PLAY_ALLOWED_SKUS", "").strip()
     allowed_skus = {s.strip() for s in raw_skus.split(",") if s.strip()}
 
-    auto_verify_raw = os.getenv("GOOGLE_PLAY_AUTO_VERIFY", "true").strip().lower()
-    auto_verify = auto_verify_raw not in ("false", "0", "no", "off")
+    auto_verify_raw = os.getenv("ENABLE_GOOGLE_PLAY_VERIFICATION")
+    if auto_verify_raw is None:
+        auto_verify_raw = os.getenv("GOOGLE_PLAY_AUTO_VERIFY", "true")
+    auto_verify = auto_verify_raw.strip().lower() not in ("false", "0", "no", "off")
 
     raw_channel_user = os.getenv("OFFICIAL_CHANNEL_USERNAME", "@about_udayvaiok").strip() or "@about_udayvaiok"
     if not raw_channel_user.startswith("@") and not raw_channel_user.startswith("-"):
@@ -276,6 +343,36 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         raw_channel_url = f"https://t.me/{clean_user}"
 
     raw_channel_id = os.getenv("OFFICIAL_CHANNEL_ID", "").strip() or None
+
+    # Feature Flags & External Integration Configuration
+    enable_admin_panel = _parse_bool_env("ENABLE_ADMIN_PANEL", default=True)
+    enable_admin_api = _parse_bool_env("ENABLE_ADMIN_API", default=True)
+
+    use_fs_raw = os.getenv("ENABLE_FIRESTORE")
+    if use_fs_raw is None:
+        use_fs_raw = os.getenv("USE_FIRESTORE", "false")
+    enable_firestore = use_fs_raw.strip().lower() in ("true", "1", "yes", "on", "enable", "enabled")
+
+    enable_referral = _parse_bool_env("ENABLE_REFERRAL", default=True)
+    enable_rewards = _parse_bool_env("ENABLE_REWARDS", default=True)
+    enable_withdrawals = _parse_bool_env("ENABLE_WITHDRAWALS", default=True)
+    enable_payment_methods = _parse_bool_env("ENABLE_PAYMENT_METHODS", default=True)
+    enable_channel_guard = _parse_bool_env("ENABLE_CHANNEL_GUARD", default=True)
+    webhook_mode = _parse_bool_env("WEBHOOK_MODE", default=False)
+    webhook_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or os.getenv("WEBHOOK_SECRET_TOKEN") or "").strip()
+
+    raw_lease = os.getenv("WEBHOOK_LEASE_SECONDS", "65").strip()
+    try:
+        lease_sec = int(raw_lease)
+        if not (15 <= lease_sec <= 600):
+            lease_sec = 65
+    except ValueError:
+        lease_sec = 65
+
+    admin_dist = os.getenv("ADMIN_WEB_DIST_DIR", "").strip() or None
+    raw_admin_webapp = (os.getenv("ADMIN_WEBAPP_URL") or os.getenv("ADMIN_MINI_APP_URL") or "").strip()
+    admin_webapp_url = validate_admin_webapp_url(raw_admin_webapp)
+    firebase_proj = (os.getenv("FIREBASE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "playorderbot-a371b").strip()
 
     return AppConfig(
         bot_token=bot_token,
@@ -294,5 +391,20 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         official_channel_username=raw_channel_user,
         official_channel_url=raw_channel_url,
         official_channel_id=raw_channel_id,
+        enable_admin_panel=enable_admin_panel,
+        enable_admin_api=enable_admin_api,
+        enable_google_play_verification=auto_verify,
+        enable_firestore=enable_firestore,
+        enable_referral=enable_referral,
+        enable_rewards=enable_rewards,
+        enable_withdrawals=enable_withdrawals,
+        enable_payment_methods=enable_payment_methods,
+        enable_channel_guard=enable_channel_guard,
+        webhook_mode=webhook_mode,
+        webhook_secret=webhook_secret,
+        webhook_lease_seconds=lease_sec,
+        admin_web_dist_dir=admin_dist,
+        admin_webapp_url=admin_webapp_url,
+        firebase_project_id=firebase_proj,
     )
 

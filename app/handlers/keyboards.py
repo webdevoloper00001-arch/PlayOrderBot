@@ -3,50 +3,66 @@ Inline keyboard builders for PlayOrderBot.
 Provides complete bilingual layouts for user features.
 """
 
+from typing import Dict, Any, List, Optional
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 from app.localization.messages import get_message
+from config import validate_admin_webapp_url
 
 
-def get_reference_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+def get_reference_reply_keyboard(
+    lang: str = "en",
+    config: Optional[Any] = None,
+    user_id: Optional[int] = None,
+) -> ReplyKeyboardMarkup:
     """
-    Builds the 9-button Reply Keyboard matching the reference bot (Noman006Bot):
+    Builds the Reply Keyboard matching the reference bot (Noman006Bot) with feature-flag support:
     Row 1: [ 🧾 Submit Order ID ] (full width)
-    Row 2: [ 💰 Withdraw Balance ] [ 📄 My All Orders ]
+    Row 2: [ 💰 Withdraw Balance ] [ 📄 My All Orders ] (Withdraw Balance omitted if disabled)
     Row 3: [ 🔎 Search Order ID ] [ 👤 My Profile ]
-    Row 4: [ 💳 Payment Method ] [ 💸 Payment History ]
+    Row 4: [ 💳 Payment Method ] [ 💸 Payment History ] (Payment Method omitted if disabled)
     Row 5: [ 📞 Contact Admin ] [ ℹ️ Help ]
+    Row 6: [ 📊 Admin Control Center ] (conditionally rendered ONLY for authorized admins)
     """
-    keyboard = [
-        # Row 1: Full-width Submit Order ID
-        [
-            KeyboardButton(get_message("btn_ref_submit_order", lang)),
-        ],
-        # Row 2: Withdraw Balance | My All Orders
-        [
-            KeyboardButton(get_message("btn_ref_withdraw", lang)),
-            KeyboardButton(get_message("btn_ref_my_all_orders", lang)),
-        ],
-        # Row 3: Search Order ID | My Profile
-        [
-            KeyboardButton(get_message("btn_ref_search_order", lang)),
-            KeyboardButton(get_message("btn_ref_my_profile", lang)),
-        ],
-        # Row 4: Payment Method | Payment History
-        [
-            KeyboardButton(get_message("btn_ref_payment_method", lang)),
-            KeyboardButton(get_message("btn_ref_payment_history", lang)),
-        ],
-        # Row 5: Contact Admin | Help
-        [
-            KeyboardButton(get_message("btn_ref_contact_admin", lang)),
-            KeyboardButton(get_message("btn_ref_help", lang)),
-        ],
+    row1 = [KeyboardButton(get_message("btn_ref_submit_order", lang))]
+
+    row2 = []
+    if config is None or getattr(config, "enable_withdrawals", True):
+        row2.append(KeyboardButton(get_message("btn_ref_withdraw", lang)))
+    row2.append(KeyboardButton(get_message("btn_ref_my_all_orders", lang)))
+
+    row3 = [
+        KeyboardButton(get_message("btn_ref_search_order", lang)),
+        KeyboardButton(get_message("btn_ref_my_profile", lang)),
     ]
+
+    row4 = []
+    if config is None or getattr(config, "enable_payment_methods", True):
+        row4.append(KeyboardButton(get_message("btn_ref_payment_method", lang)))
+    row4.append(KeyboardButton(get_message("btn_ref_payment_history", lang)))
+
+    row5 = [
+        KeyboardButton(get_message("btn_ref_contact_admin", lang)),
+        KeyboardButton(get_message("btn_ref_help", lang)),
+    ]
+
+    keyboard = [row1, row2, row3, row4, row5]
+
+    # Conditionally render Admin Control Center WebApp button strictly for verified admins
+    if config is not None and user_id is not None and hasattr(config, "is_admin") and config.is_admin(user_id):
+        if getattr(config, "enable_admin_panel", True):
+            admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
+            if admin_url:
+                admin_label = get_message("btn_admin_control_center", lang)
+                if not admin_label or admin_label.startswith("[Missing"):
+                    admin_label = "📊 Admin Control Center"
+                keyboard.append([KeyboardButton(admin_label, web_app=WebAppInfo(url=admin_url))])
+
     return ReplyKeyboardMarkup(
         keyboard,
         resize_keyboard=True,
@@ -91,6 +107,48 @@ def get_payment_method_keyboard(
     return InlineKeyboardMarkup(buttons)
 
 
+def get_withdraw_methods_selection_keyboard(
+    saved_methods: Dict[str, bool],
+    lang: str = "en",
+) -> InlineKeyboardMarkup:
+    """
+    Builds keyboard displaying ONLY saved active payment methods for withdrawal.
+    CellFin is strictly excluded from active payment methods.
+    """
+    buttons = []
+    active_methods = [
+        ("bkash", "bKash"),
+        ("nagad", "Nagad"),
+        ("bank", "Bank"),
+        ("binance", "Binance"),
+    ]
+    row = []
+    for key, label in active_methods:
+        if saved_methods.get(key):
+            row.append(InlineKeyboardButton(label, callback_data=f"withdraw_select:{key}"))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+    if row:
+        buttons.append(row)
+
+    cancel_label = "❌ Cancel" if lang == "en" else "❌ বাতিল"
+    buttons.append([InlineKeyboardButton(cancel_label, callback_data="withdraw_cancel")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def get_withdraw_confirmation_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Builds keyboard for final withdrawal confirmation."""
+    confirm_label = "✅ Confirm Withdrawal" if lang == "en" else "✅ উত্তোলন নিশ্চিত করুন"
+    cancel_label = "❌ Cancel" if lang == "en" else "❌ বাতিল"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(confirm_label, callback_data="withdraw_confirm"),
+            InlineKeyboardButton(cancel_label, callback_data="withdraw_cancel"),
+        ]
+    ])
+
+
 def get_payment_history_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     """Builds inline keyboard for Payment History (PDF or last 5)."""
     buttons = [
@@ -113,49 +171,93 @@ def get_help_tutorial_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def get_main_menu_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
+def get_main_menu_keyboard(
+    lang: str = "bn",
+    config: Optional[Any] = None,
+    user_id: Optional[int] = None,
+) -> InlineKeyboardMarkup:
     """
-    Builds the approved 12-button User Main Menu:
+    Builds the approved User Main Menu with feature-flag-aware visibility:
     Row 1 (full-width): Submit Order
     Row 2: My Orders | My Balance
-    Row 3: Withdraw | Withdraw Methods | History
-    Row 4: Rewards & Rates | Refer & Earn
+    Row 3: Withdraw | Withdraw Methods | History (Withdraw buttons omitted if withdrawals disabled)
+    Row 4: Rewards & Rates | Refer & Earn (Omitted if corresponding features disabled)
     Row 5: My Profile | Language
     Row 6: Contact Admin | Help & Rules
+    Top Row (Admin only): Admin Control Center WebApp button (omitted for regular users)
     """
-    buttons = [
-        # Row 1: Full-width Submit Order at the very top
-        [
-            InlineKeyboardButton(get_message("btn_submit_order", lang), callback_data="menu:submit_order"),
-        ],
-        # Row 2: My Orders | My Balance
-        [
-            InlineKeyboardButton(get_message("btn_my_orders", lang), callback_data="menu:my_orders"),
-            InlineKeyboardButton(get_message("btn_my_balance", lang), callback_data="menu:my_balance"),
-        ],
-        # Row 3: Withdraw | Withdraw Methods | History
-        [
-            InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"),
-            InlineKeyboardButton(get_message("btn_withdraw_methods", lang), callback_data="menu:withdraw_methods"),
-            InlineKeyboardButton(get_message("btn_history", lang), callback_data="menu:history"),
-        ],
-        # Row 4: Rewards & Rates | Refer & Earn
-        [
-            InlineKeyboardButton(get_message("btn_rewards_rates", lang), callback_data="menu:rewards_rates"),
-            InlineKeyboardButton(get_message("btn_refer_earn", lang), callback_data="menu:refer_earn"),
-        ],
-        # Row 5: My Profile | Language
-        [
-            InlineKeyboardButton(get_message("btn_my_profile", lang), callback_data="menu:my_profile"),
-            InlineKeyboardButton(get_message("btn_change_language", lang), callback_data="menu:change_language"),
-        ],
-        # Row 6: Contact Admin | Help & Rules
-        [
-            InlineKeyboardButton(get_message("btn_contact_admin", lang), callback_data="menu:contact_admin"),
-            InlineKeyboardButton(get_message("btn_help_rules", lang), callback_data="menu:help_rules"),
-        ],
+    row1 = [
+        InlineKeyboardButton(get_message("btn_submit_order", lang), callback_data="menu:submit_order"),
     ]
+    row2 = [
+        InlineKeyboardButton(get_message("btn_my_orders", lang), callback_data="menu:my_orders"),
+        InlineKeyboardButton(get_message("btn_my_balance", lang), callback_data="menu:my_balance"),
+    ]
+
+    row3 = []
+    if config is None or getattr(config, "enable_withdrawals", True):
+        row3.append(InlineKeyboardButton(get_message("btn_withdraw", lang), callback_data="menu:withdraw"))
+        row3.append(InlineKeyboardButton(get_message("btn_withdraw_methods", lang), callback_data="menu:withdraw_methods"))
+    row3.append(InlineKeyboardButton(get_message("btn_history", lang), callback_data="menu:history"))
+
+    row4 = []
+    if config is None or getattr(config, "enable_rewards", True):
+        row4.append(InlineKeyboardButton(get_message("btn_rewards_rates", lang), callback_data="menu:rewards_rates"))
+    if config is None or getattr(config, "enable_referral", True):
+        row4.append(InlineKeyboardButton(get_message("btn_refer_earn", lang), callback_data="menu:refer_earn"))
+
+    row5 = [
+        InlineKeyboardButton(get_message("btn_my_profile", lang), callback_data="menu:my_profile"),
+        InlineKeyboardButton(get_message("btn_change_language", lang), callback_data="menu:change_language"),
+    ]
+
+    row6 = [
+        InlineKeyboardButton(get_message("btn_contact_admin", lang), callback_data="menu:contact_admin"),
+        InlineKeyboardButton(get_message("btn_help_rules", lang), callback_data="menu:help_rules"),
+    ]
+
+    buttons = [row1, row2, row3]
+    if row4:
+        buttons.append(row4)
+    buttons.append(row5)
+    buttons.append(row6)
+
+    # Conditionally prepend Admin Control Center WebApp button strictly for verified admins
+    if config is not None and user_id is not None and hasattr(config, "is_admin") and config.is_admin(user_id):
+        if getattr(config, "enable_admin_panel", True):
+            admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
+            if admin_url:
+                buttons.insert(0, [get_admin_webapp_button(admin_url, lang)])
+
     return InlineKeyboardMarkup(buttons)
+
+
+def get_admin_webapp_button(url: str, lang: str = "en") -> InlineKeyboardButton:
+    """
+    Builds the Telegram Mini App inline button for the Admin Control Center.
+    Validates URL before constructing WebAppInfo.
+    """
+    val_url = validate_admin_webapp_url(url)
+    if not val_url:
+        raise ValueError(f"Invalid Admin WebApp URL: {url}")
+    label = get_message("btn_admin_control_center", lang)
+    if not label or label.startswith("[Missing"):
+        label = "📊 Admin Control Center"
+    return InlineKeyboardButton(label, web_app=WebAppInfo(url=val_url))
+
+
+def get_admin_control_center_inline_keyboard(
+    url: Optional[str],
+    lang: str = "en",
+) -> Optional[InlineKeyboardMarkup]:
+    """
+    Builds a standalone inline keyboard containing only the Admin Control Center WebApp button.
+    Returns None if URL is invalid or missing.
+    """
+    val_url = validate_admin_webapp_url(url)
+    if not val_url:
+        return None
+    return InlineKeyboardMarkup([[get_admin_webapp_button(val_url, lang)]])
 
 
 def get_history_keyboard(lang: str = "bn") -> InlineKeyboardMarkup:
