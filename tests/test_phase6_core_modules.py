@@ -66,6 +66,7 @@ class BasePhase6TestCase(unittest.TestCase):
         raw_token, self.admin_session = self.session_mgr.create_session(
             user_id=self.admin_id,
             user_data={"id": self.admin_id, "first_name": "SuperAdmin", "username": "admin_boss"},
+            password_verified=True,
         )
         self.admin_token = raw_token
         self.auth_headers = {

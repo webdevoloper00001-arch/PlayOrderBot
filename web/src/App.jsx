@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useTelegramAuth } from './hooks/useTelegramAuth';
 import { AppLayout } from './components/layout/AppLayout';
 import { LoadingSpinner } from './components/common/LoadingSpinner';
 import { AlertBanner } from './components/common/AlertBanner';
 import { Button } from './components/common/Button';
+import { PasswordGate } from './components/auth/PasswordGate';
 import { Shield, Lock, Terminal, RefreshCw } from 'lucide-react';
 
 // Modular Page Views
@@ -34,6 +35,23 @@ export function App() {
   const [activeModule, setActiveModule] = useState('dashboard');
   const [devInitData, setDevInitData] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isPasswordVerified, setIsPasswordVerified] = useState(false);
+
+  // Listen for backend 403 password_verification_required signals
+  useEffect(() => {
+    const handlePasswordRequired = () => {
+      setIsPasswordVerified(false);
+    };
+    window.addEventListener('admin:password_required', handlePasswordRequired);
+    return () => {
+      window.removeEventListener('admin:password_required', handlePasswordRequired);
+    };
+  }, []);
+
+  const handleLogout = async () => {
+    setIsPasswordVerified(false);
+    await logout();
+  };
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -118,7 +136,18 @@ export function App() {
     );
   }
 
-  // 3. Authenticated shell with modular routing
+  // 3. Second-layer password gate: Authenticated Telegram admin must verify password
+  if (!isPasswordVerified) {
+    return (
+      <PasswordGate
+        adminUser={adminUser}
+        onUnlocked={() => setIsPasswordVerified(true)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // 4. Authenticated shell with modular routing
   const renderActiveModule = () => {
     switch (activeModule) {
       case 'dashboard':
@@ -155,7 +184,7 @@ export function App() {
       activeModule={activeModule}
       onSelectModule={setActiveModule}
       adminUser={adminUser}
-      onLogout={logout}
+      onLogout={handleLogout}
       isTelegramEnv={isTelegramEnv}
       onRefresh={handleRefresh}
       isRefreshing={isRefreshing}

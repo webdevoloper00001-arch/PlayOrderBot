@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/webhook.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{tests/**,functions/**,secrets/**,data/**,backups/**,*.md,.venv/**}"
+    }
+  },
+  "rewrites": [
+    { "source": "/", "destination": "/api/webhook" },
+    { "source": "/health", "destination": "/api/webhook" },
+    { "source": "/webhook", "destination": "/api/webhook" }
+  ]
+}

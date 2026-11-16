@@ -174,6 +174,8 @@ class AdminSession:
     user_data: Dict[str, Any]
     created_at: float
     last_activity: float
+    password_verified: bool = False
+    password_verified_at: Optional[float] = None
 
     @property
     def session_id(self) -> str:
@@ -547,6 +549,7 @@ class AdminSessionManager:
         user_id: int,
         user_data: Dict[str, Any],
         now_ts: Optional[float] = None,
+        password_verified: bool = False,
     ) -> Tuple[str, AdminSession]:
         """
         Generates a new session for user_id.
@@ -567,6 +570,8 @@ class AdminSessionManager:
             user_data=dict(user_data or {}),
             created_at=now,
             last_activity=now,
+            password_verified=password_verified,
+            password_verified_at=now if password_verified else None,
         )
 
         with self._lock:
@@ -695,6 +700,40 @@ class AdminSessionManager:
                 return True
             return False
 
+    def mark_password_verified(self, token_digest: str, now_ts: Optional[float] = None) -> bool:
+        """Marks a session as second-layer password verified."""
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            s = self._sessions.get(token_digest)
+            if s is not None:
+                s.password_verified = True
+                s.password_verified_at = now
+                logger.info("Session user_id=%s marked as password_verified.", s.user_id)
+                return True
+            return False
+
+    def deverify_all_sessions(self) -> int:
+        """Invalidates password-verified state across all active sessions (e.g., upon password change)."""
+        with self._lock:
+            count = 0
+            for s in self._sessions.values():
+                s.password_verified = False
+                s.password_verified_at = None
+                count += 1
+            logger.info("Deverified password status for %d active session(s).", count)
+            return count
+
+    def revoke_all_sessions_except(self, keep_token_digest: Optional[str] = None) -> int:
+        """Revokes all active sessions except optionally keeping one specific session."""
+        with self._lock:
+            to_remove = [d for d in list(self._sessions.keys()) if d != keep_token_digest]
+            for d in to_remove:
+                sess = self._sessions.get(d)
+                if sess:
+                    self._cleanup_session_locked(d, sess.user_id)
+            logger.info("Revoked %d other session(s) following security update.", len(to_remove))
+            return len(to_remove)
+
     def _cleanup_session_locked(self, token_digest: str, user_id: int) -> None:
         """Internal helper to clean up expired session under self._lock."""
         self._sessions.pop(token_digest, None)
@@ -719,6 +758,7 @@ class AdminSessionManager:
 
 _NONCE_REGISTRY = NonceRegistry()
 _SESSION_MANAGER = AdminSessionManager()
+_PASSWORD_MANAGER: Optional[Any] = None
 
 
 def get_nonce_registry() -> NonceRegistry:
@@ -731,10 +771,39 @@ def get_session_manager() -> AdminSessionManager:
     return _SESSION_MANAGER
 
 
+def get_password_manager(
+    settings_service: Optional[Any] = None,
+    firestore_repo: Optional[Any] = None,
+) -> Any:
+    """Returns the singleton AdminPasswordManager instance."""
+    global _PASSWORD_MANAGER
+    if _PASSWORD_MANAGER is None:
+        from app.services.admin_password_service import AdminPasswordManager
+        _PASSWORD_MANAGER = AdminPasswordManager(
+            settings_service=settings_service,
+            firestore_repo=firestore_repo,
+        )
+    else:
+        if settings_service and not getattr(_PASSWORD_MANAGER, "settings_service", None):
+            _PASSWORD_MANAGER.settings_service = settings_service
+        if firestore_repo and not getattr(_PASSWORD_MANAGER, "firestore_repo", None):
+            _PASSWORD_MANAGER.firestore_repo = firestore_repo
+    return _PASSWORD_MANAGER
+
+
+def reset_password_manager_runtime() -> None:
+    """Resets the singleton AdminPasswordManager instance and in-memory rate-limiter."""
+    global _PASSWORD_MANAGER
+    if _PASSWORD_MANAGER is not None:
+        _PASSWORD_MANAGER.reset_runtime()
+    _PASSWORD_MANAGER = None
+
+
 def reset_session_runtime() -> None:
-    """Resets all in-memory nonce and session state (for tests and clean lifecycle reset)."""
+    """Resets all in-memory nonce, session, and password state (for tests and clean lifecycle reset)."""
     _NONCE_REGISTRY.reset()
     _SESSION_MANAGER.reset()
+    reset_password_manager_runtime()
 
 
 # -----------------------------------------------------------------------------
@@ -964,6 +1033,7 @@ def handle_admin_api_request(
         "/api/admin/auth/refresh",
         "/api/admin/auth/logout",
         "/api/admin/auth/verify",
+        "/api/admin/auth/password",
         "/api/admin/overview",
         "/api/admin/charts",
         "/api/admin/recent-activity",
@@ -1113,6 +1183,7 @@ def handle_admin_api_request(
                 "ok": True,
                 "success": True,
                 "authenticated": True,
+                "password_verified": False,
                 "session_token": raw_token,
                 "token_type": "Bearer",
                 "expires_in": int(mgr._idle_timeout),
@@ -1331,6 +1402,7 @@ def handle_admin_api_request(
     pay_svc = services["payout_service"]
     usr_svc = services["user_service"]
     aud_svc = services["audit_service"]
+    set_svc = services["settings_service"]
 
     # 3. Parse query parameters and JSON payload
     query_params = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
@@ -1342,6 +1414,331 @@ def handle_admin_api_request(
                 json_payload = parsed
         except Exception:
             pass
+
+    session = get_authenticated_admin_session(
+        headers=headers,
+        admin_ids=admin_ids,
+        now_ts=now_ts,
+        session_manager=mgr,
+    )
+    if session is None:
+        return (
+            401,
+            base_headers,
+            json.dumps({
+                "ok": False,
+                "success": False,
+                "error": "invalid_or_expired_session",
+                "message": "Admin session is invalid or expired.",
+            }).encode("utf-8"),
+        )
+
+    pwd_mgr = get_password_manager(settings_service=set_svc, firestore_repo=repo)
+
+    # -------------------------------------------------------------------------
+    # Second-Layer Admin Password Endpoints
+    # -------------------------------------------------------------------------
+    if norm_path.startswith("/api/admin/auth/password"):
+        user_key = str(auth_user_id)
+
+        # GET /api/admin/auth/password/status
+        if norm_path == "/api/admin/auth/password/status":
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+            is_conf = pwd_mgr.is_configured()
+            is_ver = bool(getattr(session, "password_verified", False))
+            remaining = pwd_mgr.rate_limiter.get_lockout_remaining(user_key, now_ts=now_ts)
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "ok": True,
+                    "configured": is_conf,
+                    "verified": is_ver,
+                    "locked": remaining > 0,
+                    "retry_after": remaining,
+                }).encode("utf-8"),
+            )
+
+        # POST /api/admin/auth/password/setup
+        if norm_path == "/api/admin/auth/password/setup":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+            if pwd_mgr.is_configured():
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "already_configured",
+                        "message": "Admin password has already been configured.",
+                    }).encode("utf-8"),
+                )
+            pwd = str(json_payload.get("password") or "")
+            confirm = str(json_payload.get("confirm_password") or json_payload.get("confirmPassword") or "")
+            success, err = pwd_mgr.set_initial_password(
+                password=pwd,
+                confirm_password=confirm,
+                updated_by=f"admin_{auth_user_id}",
+            )
+            if not success:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": err or "setup_failed",
+                        "message": f"Password setup failed: {err}",
+                    }).encode("utf-8"),
+                )
+            raw_token = extract_bearer_token(headers)
+            if raw_token:
+                token_digest = mgr.hash_token(raw_token)
+                mgr.mark_password_verified(token_digest, now_ts=now_ts)
+            try:
+                if aud_svc and hasattr(aud_svc, "log_action"):
+                    aud_svc.log_action(
+                        admin_id=auth_user_id,
+                        action="ADMIN_PASSWORD_INITIALIZED",
+                        details={"admin_id": auth_user_id},
+                    )
+            except Exception:
+                pass
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "ok": True,
+                    "success": True,
+                    "verified": True,
+                    "message": "Admin password initialized and session unlocked.",
+                }).encode("utf-8"),
+            )
+
+        # POST /api/admin/auth/password/verify
+        if norm_path == "/api/admin/auth/password/verify":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+            if not pwd_mgr.is_configured():
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "password_not_configured",
+                        "message": "Admin password has not been configured yet.",
+                    }).encode("utf-8"),
+                )
+            remaining = pwd_mgr.rate_limiter.get_lockout_remaining(user_key, now_ts=now_ts)
+            if remaining > 0:
+                return (
+                    429,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "rate_limited",
+                        "retry_after": remaining,
+                        "message": f"Too many failed verification attempts. Please wait {remaining} seconds.",
+                    }).encode("utf-8"),
+                )
+            pwd = str(json_payload.get("password") or "")
+            if not pwd:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "missing_password",
+                        "message": "Password is required.",
+                    }).encode("utf-8"),
+                )
+            if not pwd_mgr.verify_password(pwd):
+                lockout_sec = pwd_mgr.rate_limiter.record_failure(user_key, now_ts=now_ts)
+                if lockout_sec > 0:
+                    return (
+                        429,
+                        base_headers,
+                        json.dumps({
+                            "ok": False,
+                            "success": False,
+                            "error": "rate_limited",
+                            "retry_after": lockout_sec,
+                            "message": f"Too many failed attempts. Temporary lockout for {lockout_sec} seconds.",
+                        }).encode("utf-8"),
+                    )
+                return (
+                    401,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "invalid_password",
+                        "message": "Incorrect admin password.",
+                    }).encode("utf-8"),
+                )
+            pwd_mgr.rate_limiter.record_success(user_key)
+            raw_token = extract_bearer_token(headers)
+            if raw_token:
+                token_digest = mgr.hash_token(raw_token)
+                mgr.mark_password_verified(token_digest, now_ts=now_ts)
+            try:
+                if aud_svc and hasattr(aud_svc, "log_action"):
+                    aud_svc.log_action(
+                        admin_id=auth_user_id,
+                        action="ADMIN_PASSWORD_VERIFIED",
+                        details={"admin_id": auth_user_id},
+                    )
+            except Exception:
+                pass
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "ok": True,
+                    "success": True,
+                    "verified": True,
+                    "message": "Admin password verified successfully.",
+                }).encode("utf-8"),
+            )
+
+        # POST /api/admin/auth/password/change
+        if norm_path == "/api/admin/auth/password/change":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+            if not pwd_mgr.is_configured():
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "password_not_configured",
+                        "message": "Admin password has not been configured yet.",
+                    }).encode("utf-8"),
+                )
+            remaining = pwd_mgr.rate_limiter.get_lockout_remaining(user_key, now_ts=now_ts)
+            if remaining > 0:
+                return (
+                    429,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "rate_limited",
+                        "retry_after": remaining,
+                        "message": f"Too many failed attempts. Please wait {remaining} seconds.",
+                    }).encode("utf-8"),
+                )
+            curr_pwd = str(json_payload.get("current_password") or json_payload.get("currentPassword") or "")
+            new_pwd = str(json_payload.get("new_password") or json_payload.get("newPassword") or "")
+            conf_pwd = str(json_payload.get("confirm_password") or json_payload.get("confirmPassword") or "")
+            success, err = pwd_mgr.change_password(
+                current_password=curr_pwd,
+                new_password=new_pwd,
+                confirm_password=conf_pwd,
+                updated_by=f"admin_{auth_user_id}",
+            )
+            if not success:
+                if err == "incorrect_current_password":
+                    lockout_sec = pwd_mgr.rate_limiter.record_failure(user_key, now_ts=now_ts)
+                    if lockout_sec > 0:
+                        return (
+                            429,
+                            base_headers,
+                            json.dumps({
+                                "ok": False,
+                                "success": False,
+                                "error": "rate_limited",
+                                "retry_after": lockout_sec,
+                                "message": f"Too many failed attempts. Temporary lockout for {lockout_sec} seconds.",
+                            }).encode("utf-8"),
+                        )
+                    return (
+                        401,
+                        base_headers,
+                        json.dumps({
+                            "ok": False,
+                            "success": False,
+                            "error": "incorrect_current_password",
+                            "message": "Current admin password is incorrect.",
+                        }).encode("utf-8"),
+                    )
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": err or "change_failed",
+                        "message": f"Password change failed: {err}",
+                    }).encode("utf-8"),
+                )
+            pwd_mgr.rate_limiter.record_success(user_key)
+            raw_token = extract_bearer_token(headers)
+            current_digest = mgr.hash_token(raw_token) if raw_token else None
+            mgr.revoke_all_sessions_except(keep_token_digest=current_digest)
+            if current_digest:
+                mgr.mark_password_verified(current_digest, now_ts=now_ts)
+            try:
+                if aud_svc and hasattr(aud_svc, "log_action"):
+                    aud_svc.log_action(
+                        admin_id=auth_user_id,
+                        action="ADMIN_PASSWORD_CHANGED",
+                        details={"admin_id": auth_user_id},
+                    )
+            except Exception:
+                pass
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "ok": True,
+                    "success": True,
+                    "message": "Admin password changed successfully. Other sessions revoked.",
+                }).encode("utf-8"),
+            )
+
+        return (
+            404,
+            base_headers,
+            json.dumps({"ok": False, "error": "not_found", "message": f"Unknown password endpoint '{norm_path}'."}).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # Enforce Second-Layer Password Authentication Gate on Protected Endpoints
+    # -------------------------------------------------------------------------
+    if not getattr(session, "password_verified", False):
+        return (
+            403,
+            base_headers,
+            json.dumps({
+                "ok": False,
+                "success": False,
+                "error": "password_verification_required",
+                "message": "Second-layer admin password verification required to access admin control center.",
+            }).encode("utf-8"),
+        )
 
     parts = [p for p in norm_path.strip("/").split("/") if p]
     if len(parts) < 3 or parts[:2] != ["api", "admin"]:

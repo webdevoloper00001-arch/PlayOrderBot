@@ -78,11 +78,20 @@ export async function apiClient(endpoint, options = {}) {
     });
 
     // If session expired or unauthorized on protected route, clean up
-    if (response.status === 401 && !url.includes('/auth/session')) {
+    if (response.status === 401 && !url.includes('/auth/session') && !url.includes('/auth/password')) {
       clearSessionToken();
     }
 
     const data = await response.json().catch(() => ({}));
+
+    // If second-layer password verification required, signal the app to show password gate
+    if (response.status === 403 && data.error === 'password_verification_required') {
+      try {
+        window.dispatchEvent(new CustomEvent('admin:password_required'));
+      } catch {
+        // Safe no-op in non-browser or test runner environments
+      }
+    }
 
     if (!response.ok) {
       return {
@@ -155,6 +164,40 @@ export const authApi = {
     });
     clearSessionToken();
     return res;
+  },
+};
+
+/**
+ * Second-Layer Admin Password Authentication API
+ */
+export const passwordApi = {
+  async getStatus() {
+    return apiClient('/api/admin/auth/password/status');
+  },
+
+  async setup(password, confirmPassword) {
+    return apiClient('/api/admin/auth/password/setup', {
+      method: 'POST',
+      body: JSON.stringify({ password, confirm_password: confirmPassword }),
+    });
+  },
+
+  async verify(password) {
+    return apiClient('/api/admin/auth/password/verify', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+  },
+
+  async change(currentPassword, newPassword, confirmPassword) {
+    return apiClient('/api/admin/auth/password/change', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      }),
+    });
   },
 };
 
