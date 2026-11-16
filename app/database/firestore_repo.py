@@ -240,6 +240,8 @@ class FirestoreRepository:
             "audit_logs": {},
             "bot_state": {},
             "webhook_updates": {},
+            "admin_sessions": {},
+            "admin_recovery_codes": {},
         }
         self._mock_transactions_lock = False
         self._mock_lock = threading.RLock()
@@ -1720,6 +1722,129 @@ class FirestoreRepository:
             entity_id=target_id,
             details=det_str,
         )
+
+    # -------------------------------------------------------------------------
+    # PERSISTENT ADMIN SESSIONS
+    # -------------------------------------------------------------------------
+
+    def get_admin_session(self, token_digest: str) -> Optional[Dict[str, Any]]:
+        """Retrieves an admin session document by token digest."""
+        if not token_digest:
+            return None
+        if not self.use_mock and self.client is not None:
+            try:
+                doc = self.client.collection("admin_sessions").document(token_digest).get()
+                if doc.exists:
+                    return doc.to_dict()
+                return None
+            except Exception as exc:
+                logger.warning("Firestore get_admin_session failed: %s", exc)
+                return None
+        return self._mock_data.get("admin_sessions", {}).get(token_digest)
+
+    def save_admin_session(self, token_digest: str, session_data: Dict[str, Any]) -> None:
+        """Saves or updates an admin session document by token digest."""
+        if not token_digest or not session_data:
+            return
+        clean_data = dict(session_data)
+        clean_data["token_digest"] = token_digest
+        if not self.use_mock and self.client is not None:
+            try:
+                self.client.collection("admin_sessions").document(token_digest).set(clean_data, merge=True)
+                return
+            except Exception as exc:
+                logger.warning("Firestore save_admin_session failed: %s", exc)
+                return
+        self._mock_data.setdefault("admin_sessions", {})[token_digest] = clean_data
+
+    def delete_admin_session(self, token_digest: str) -> None:
+        """Deletes an admin session document."""
+        if not token_digest:
+            return
+        if not self.use_mock and self.client is not None:
+            try:
+                self.client.collection("admin_sessions").document(token_digest).delete()
+                return
+            except Exception as exc:
+                logger.warning("Firestore delete_admin_session failed: %s", exc)
+                return
+        self._mock_data.get("admin_sessions", {}).pop(token_digest, None)
+
+    def revoke_all_admin_sessions(self, user_id: Optional[int] = None) -> int:
+        """Revokes all active admin sessions (or for a specific user_id)."""
+        count = 0
+        if not self.use_mock and self.client is not None:
+            try:
+                query = self.client.collection("admin_sessions")
+                if user_id is not None:
+                    query = query.where("user_id", "==", int(user_id))
+                docs = list(query.stream())
+                for d in docs:
+                    d.reference.delete()
+                    count += 1
+                return count
+            except Exception as exc:
+                logger.warning("Firestore revoke_all_admin_sessions failed: %s", exc)
+                return count
+        sessions = self._mock_data.setdefault("admin_sessions", {})
+        to_del = [
+            digest for digest, sess in sessions.items()
+            if user_id is None or sess.get("user_id") == int(user_id)
+        ]
+        for d in to_del:
+            sessions.pop(d, None)
+            count += 1
+        return count
+
+    # -------------------------------------------------------------------------
+    # ADMIN PASSWORD RECOVERY CODES
+    # -------------------------------------------------------------------------
+
+    def get_admin_recovery_code(self, admin_id: int) -> Optional[Dict[str, Any]]:
+        """Retrieves an active password recovery record by admin_id."""
+        if not admin_id:
+            return None
+        doc_key = str(admin_id)
+        if not self.use_mock and self.client is not None:
+            try:
+                doc = self.client.collection("admin_recovery_codes").document(doc_key).get()
+                if doc.exists:
+                    return doc.to_dict()
+                return None
+            except Exception as exc:
+                logger.warning("Firestore get_admin_recovery_code failed: %s", exc)
+                return None
+        return self._mock_data.get("admin_recovery_codes", {}).get(doc_key)
+
+    def save_admin_recovery_code(self, admin_id: int, recovery_data: Dict[str, Any]) -> None:
+        """Saves or updates a password recovery record for admin_id."""
+        if not admin_id or not recovery_data:
+            return
+        doc_key = str(admin_id)
+        clean_data = dict(recovery_data)
+        clean_data["admin_id"] = int(admin_id)
+        if not self.use_mock and self.client is not None:
+            try:
+                self.client.collection("admin_recovery_codes").document(doc_key).set(clean_data, merge=True)
+                return
+            except Exception as exc:
+                logger.warning("Firestore save_admin_recovery_code failed: %s", exc)
+                return
+        self._mock_data.setdefault("admin_recovery_codes", {})[doc_key] = clean_data
+
+    def delete_admin_recovery_code(self, admin_id: int) -> None:
+        """Deletes a consumed or expired recovery record."""
+        if not admin_id:
+            return
+        doc_key = str(admin_id)
+        if not self.use_mock and self.client is not None:
+            try:
+                self.client.collection("admin_recovery_codes").document(doc_key).delete()
+                return
+            except Exception as exc:
+                logger.warning("Firestore delete_admin_recovery_code failed: %s", exc)
+                return
+        self._mock_data.setdefault("admin_recovery_codes", {}).pop(doc_key, None)
 
     # -------------------------------------------------------------------------
     # SUPPORT TICKETS & DISPUTES

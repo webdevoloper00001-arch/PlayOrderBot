@@ -61,9 +61,10 @@ logger = logging.getLogger("PlayOrderBot.AdminAPI")
 MAX_INIT_DATA_AGE_SECONDS = 300       # 5 minutes
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 30    # 30 seconds NTP tolerance
 
-# Phase 3 Session and Nonce limits
-IDLE_SESSION_TIMEOUT_SECONDS = 1800.0        # 30 minutes idle timeout
-ABSOLUTE_SESSION_LIFETIME_SECONDS = 28800.0  # 8 hours absolute maximum lifetime
+# Unified Persistent Admin Session limits
+IDLE_SESSION_TIMEOUT_SECONDS = 604800.0        # Exactly 7 days (7 * 86400)
+ABSOLUTE_SESSION_LIFETIME_SECONDS = 7776000.0  # Exactly 90 days (90 * 86400)
+MAX_SESSIONS_PER_ADMIN = 10                    # Maximum concurrent sessions per admin
 NONCE_TTL_SECONDS = 600.0                    # 10 minutes replay tracking TTL
 MAX_NONCE_REGISTRY_ENTRIES = 1000            # Maximum unexpired nonce capacity
 
@@ -168,7 +169,7 @@ class VerifiedTelegramAuth:
 
 @dataclass
 class AdminSession:
-    """Represents an active authenticated Admin session stored in memory."""
+    """Represents an active authenticated Admin session stored persistently."""
     token_digest: str
     user_id: int
     user_data: Dict[str, Any]
@@ -176,10 +177,44 @@ class AdminSession:
     last_activity: float
     password_verified: bool = False
     password_verified_at: Optional[float] = None
+    revoked: bool = False
 
     @property
     def session_id(self) -> str:
         return self.token_digest
+
+    @property
+    def csrf_token(self) -> str:
+        """Deterministically derives a secure CSRF token bound to this session."""
+        return hashlib.sha256(f"admin_csrf:{self.token_digest}".encode("utf-8")).hexdigest()[:32]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "token_digest": self.token_digest,
+            "csrf_token": self.csrf_token,
+            "user_id": int(self.user_id),
+            "user_data": dict(self.user_data or {}),
+            "created_at": float(self.created_at),
+            "last_activity": float(self.last_activity),
+            "password_verified": bool(self.password_verified),
+            "password_verified_at": float(self.password_verified_at) if self.password_verified_at else None,
+            "revoked": bool(self.revoked),
+            "absolute_expires_at": float(self.created_at + ABSOLUTE_SESSION_LIFETIME_SECONDS),
+            "idle_expires_at": float(self.last_activity + IDLE_SESSION_TIMEOUT_SECONDS),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AdminSession":
+        return cls(
+            token_digest=str(data["token_digest"]),
+            user_id=int(data["user_id"]),
+            user_data=dict(data.get("user_data") or {}),
+            created_at=float(data["created_at"]),
+            last_activity=float(data["last_activity"]),
+            password_verified=bool(data.get("password_verified", False)),
+            password_verified_at=float(data["password_verified_at"]) if data.get("password_verified_at") else None,
+            revoked=bool(data.get("revoked", False)),
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -514,16 +549,18 @@ class NonceRegistry:
 
 class AdminSessionManager:
     """
-    In-memory session manager for Admin Control Center.
+    Session manager for Admin Control Center supporting both Telegram Mini App
+    and direct website access with Firestore-backed persistence.
 
     Security properties:
     - Generates 32-byte cryptographically secure random session tokens (secrets.token_urlsafe).
-    - Server-side storage stores ONLY SHA-256 token digests, never plaintext tokens.
+    - Stores ONLY SHA-256 token digests in memory and Firestore; never plaintext tokens.
     - Bound to canonical Telegram Admin numeric ID.
-    - Single active session per Admin ID (new login revokes previous active session).
-    - Enforces 30-minute idle expiration and 8-hour absolute maximum lifetime.
-    - Provides session refresh (extending idle timeout up to the 8h absolute cap).
-    - Provides secure session revocation (logout).
+    - Multi-session support: Up to MAX_SESSIONS_PER_ADMIN (10) active sessions per admin.
+    - Enforces 7-day idle expiration (604,800s) and 90-day absolute lifetime (7,776,000s).
+    - Activity resets 7-day idle timer; NEVER extends 90-day absolute expiration cap.
+    - Provides session refresh and secure revocation (logout).
+    - Survives server restarts by rehydrating active sessions from Firestore.
     - Fully thread-safe via threading.Lock.
     - Never logs plaintext tokens.
     """
@@ -532,12 +569,14 @@ class AdminSessionManager:
         self,
         idle_timeout: float = IDLE_SESSION_TIMEOUT_SECONDS,
         absolute_lifetime: float = ABSOLUTE_SESSION_LIFETIME_SECONDS,
+        firestore_repo: Optional[Any] = None,
     ):
         self._idle_timeout = float(idle_timeout)
         self._absolute_lifetime = float(absolute_lifetime)
+        self.firestore_repo = firestore_repo
         self._sessions: Dict[str, AdminSession] = {}  # token_digest -> AdminSession
-        self._active_admin_sessions: Dict[int, str] = {}  # user_id -> token_digest
-        self._lock = threading.Lock()
+        self._admin_session_map: Dict[int, List[str]] = {}  # user_id -> list of active token_digests
+        self._lock = threading.RLock()
 
     @staticmethod
     def hash_token(raw_token: str) -> str:
@@ -553,9 +592,9 @@ class AdminSessionManager:
     ) -> Tuple[str, AdminSession]:
         """
         Generates a new session for user_id.
-        Atomically revokes any existing active session for this Admin ID.
+        Maintains up to MAX_SESSIONS_PER_ADMIN concurrent sessions per admin.
         Returns (raw_plaintext_token, session_object).
-        Plaintext token is never stored in self._sessions.
+        Plaintext token is never stored in self._sessions or database.
         """
         if user_id <= 0:
             raise ValueError("user_id must be a positive integer")
@@ -572,17 +611,32 @@ class AdminSessionManager:
             last_activity=now,
             password_verified=password_verified,
             password_verified_at=now if password_verified else None,
+            revoked=False,
         )
 
         with self._lock:
-            # Single active session safeguard: revoke prior active session for this admin
-            old_token_digest = self._active_admin_sessions.get(user_id)
-            if old_token_digest:
-                self._sessions.pop(old_token_digest, None)
-                logger.info("Revoked previous session for admin user_id=%s upon new login.", user_id)
+            user_sessions = self._admin_session_map.setdefault(user_id, [])
+            user_sessions[:] = [d for d in user_sessions if d in self._sessions]
+
+            while len(user_sessions) >= MAX_SESSIONS_PER_ADMIN:
+                oldest_digest = user_sessions.pop(0)
+                self._sessions.pop(oldest_digest, None)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(oldest_digest)
+                    except Exception as exc:
+                        logger.warning("Failed to delete pruned admin session: %s", exc)
+                logger.info("Pruned oldest session for admin user_id=%s (capacity limit reached).", user_id)
 
             self._sessions[token_digest] = new_session
-            self._active_admin_sessions[user_id] = token_digest
+            user_sessions.append(token_digest)
+
+        # Persist to Firestore if repository is available
+        if self.firestore_repo and hasattr(self.firestore_repo, "save_admin_session"):
+            try:
+                self.firestore_repo.save_admin_session(token_digest, new_session.to_dict())
+            except Exception as exc:
+                logger.warning("Failed to persist admin session to Firestore: %s", exc)
 
         return raw_token, new_session
 
@@ -594,9 +648,10 @@ class AdminSessionManager:
     ) -> Optional[AdminSession]:
         """
         Validates a session token.
-        Checks idle expiry and absolute lifetime.
+        Checks idle expiry (7 days) and absolute lifetime (90 days).
+        Rehydrates from Firestore if not in memory.
         If valid and update_activity is True, updates last_activity.
-        If expired, cleans up session and returns None.
+        If expired, cleans up session in memory and Firestore and returns None.
         """
         if not raw_token or not isinstance(raw_token, str):
             return None
@@ -610,23 +665,68 @@ class AdminSessionManager:
 
         with self._lock:
             session = self._sessions.get(token_digest)
+
+            # Rehydrate from Firestore if server restarted or session was created on another instance
+            if session is None and self.firestore_repo and hasattr(self.firestore_repo, "get_admin_session"):
+                try:
+                    s_data = self.firestore_repo.get_admin_session(token_digest)
+                    if s_data and isinstance(s_data, dict) and not s_data.get("revoked", False):
+                        loaded = AdminSession.from_dict(s_data)
+                        if (now - loaded.last_activity) <= self._idle_timeout and (now - loaded.created_at) <= self._absolute_lifetime:
+                            session = loaded
+                            self._sessions[token_digest] = session
+                            user_list = self._admin_session_map.setdefault(session.user_id, [])
+                            if token_digest not in user_list:
+                                user_list.append(token_digest)
+                        else:
+                            try:
+                                self.firestore_repo.delete_admin_session(token_digest)
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    logger.warning("Failed to rehydrate admin session from Firestore: %s", exc)
+
             if session is None:
                 return None
 
-            # Check idle timeout (30m)
+            if getattr(session, "revoked", False):
+                self._cleanup_session_locked(token_digest, session.user_id)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(token_digest)
+                    except Exception:
+                        pass
+                return None
+
+            # Check idle timeout (strictly 7 days = 604,800s)
             if (now - session.last_activity) > self._idle_timeout:
                 logger.info("Session for user_id=%s expired due to idle timeout.", session.user_id)
                 self._cleanup_session_locked(token_digest, session.user_id)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(token_digest)
+                    except Exception:
+                        pass
                 return None
 
-            # Check absolute lifetime (8h)
+            # Check absolute lifetime (strictly 90 days = 7,776,000s)
             if (now - session.created_at) > self._absolute_lifetime:
-                logger.info("Session for user_id=%s expired due to absolute 8h cap.", session.user_id)
+                logger.info("Session for user_id=%s expired due to absolute 90-day cap.", session.user_id)
                 self._cleanup_session_locked(token_digest, session.user_id)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(token_digest)
+                    except Exception:
+                        pass
                 return None
 
             if update_activity:
                 session.last_activity = now
+                if self.firestore_repo and hasattr(self.firestore_repo, "save_admin_session"):
+                    try:
+                        self.firestore_repo.save_admin_session(token_digest, session.to_dict())
+                    except Exception as exc:
+                        logger.warning("Failed to persist updated last_activity to Firestore: %s", exc)
 
             return session
 
@@ -637,7 +737,7 @@ class AdminSessionManager:
     ) -> Tuple[bool, Optional[AdminSession], int, int, str]:
         """
         Refreshes a session by extending idle activity timeout.
-        Ensures the absolute 8-hour cap is strictly respected and never extended.
+        Ensures the absolute 90-day cap is strictly respected and never extended.
 
         Returns:
             (success, session, remaining_idle_seconds, remaining_absolute_seconds, status_reason)
@@ -654,17 +754,35 @@ class AdminSessionManager:
 
         with self._lock:
             session = self._sessions.get(token_digest)
+            if session is None and self.firestore_repo and hasattr(self.firestore_repo, "get_admin_session"):
+                try:
+                    s_data = self.firestore_repo.get_admin_session(token_digest)
+                    if s_data and isinstance(s_data, dict) and not s_data.get("revoked", False):
+                        session = AdminSession.from_dict(s_data)
+                except Exception:
+                    session = None
+
             if session is None:
                 return False, None, 0, 0, "session_not_found"
 
             # Check if idle expired
             if (now - session.last_activity) > self._idle_timeout:
                 self._cleanup_session_locked(token_digest, session.user_id)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(token_digest)
+                    except Exception:
+                        pass
                 return False, None, 0, 0, "session_idle_expired"
 
             # Check if absolute cap reached or exceeded
             if now >= (session.created_at + self._absolute_lifetime):
                 self._cleanup_session_locked(token_digest, session.user_id)
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(token_digest)
+                    except Exception:
+                        pass
                 return False, None, 0, 0, "absolute_lifetime_exceeded"
 
             # Calculate remaining lifetimes
@@ -674,12 +792,18 @@ class AdminSessionManager:
 
             # Update last activity
             session.last_activity = now
+            if self.firestore_repo and hasattr(self.firestore_repo, "save_admin_session"):
+                try:
+                    self.firestore_repo.save_admin_session(token_digest, session.to_dict())
+                except Exception as exc:
+                    logger.warning("Failed to persist refreshed session to Firestore: %s", exc)
 
             return True, session, remaining_idle, remaining_absolute, "refreshed"
 
     def revoke_session(self, raw_token: str) -> bool:
         """
         Revokes the session corresponding to raw_token.
+        Removes from memory and deletes from Firestore.
         Returns True if session was present and removed, False otherwise.
         """
         if not raw_token or not isinstance(raw_token, str):
@@ -693,12 +817,51 @@ class AdminSessionManager:
 
         with self._lock:
             session = self._sessions.pop(token_digest, None)
+            user_id = session.user_id if session else None
+            if user_id and user_id in self._admin_session_map:
+                try:
+                    self._admin_session_map[user_id].remove(token_digest)
+                except ValueError:
+                    pass
+
+            if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                try:
+                    self.firestore_repo.delete_admin_session(token_digest)
+                except Exception as exc:
+                    logger.warning("Failed to delete admin session from Firestore: %s", exc)
+
             if session is not None:
-                if self._active_admin_sessions.get(session.user_id) == token_digest:
-                    self._active_admin_sessions.pop(session.user_id, None)
                 logger.info("Session revoked successfully for user_id=%s.", session.user_id)
                 return True
             return False
+
+    def revoke_all_sessions(self, user_id: Optional[int] = None) -> int:
+        """Revokes all sessions for user_id, or all sessions if user_id is None."""
+        with self._lock:
+            if user_id is not None:
+                digests = list(self._admin_session_map.pop(user_id, []))
+                count = 0
+                for d in digests:
+                    if self._sessions.pop(d, None):
+                        count += 1
+                if self.firestore_repo and hasattr(self.firestore_repo, "revoke_all_admin_sessions"):
+                    try:
+                        self.firestore_repo.revoke_all_admin_sessions(user_id=user_id)
+                    except Exception as exc:
+                        logger.warning("Failed to revoke admin sessions from Firestore: %s", exc)
+                logger.info("Revoked %d session(s) for user_id=%s.", count, user_id)
+                return count
+            else:
+                count = len(self._sessions)
+                self._sessions.clear()
+                self._admin_session_map.clear()
+                if self.firestore_repo and hasattr(self.firestore_repo, "revoke_all_admin_sessions"):
+                    try:
+                        self.firestore_repo.revoke_all_admin_sessions(user_id=None)
+                    except Exception as exc:
+                        logger.warning("Failed to revoke all admin sessions from Firestore: %s", exc)
+                logger.info("Revoked all %d active session(s).", count)
+                return count
 
     def mark_password_verified(self, token_digest: str, now_ts: Optional[float] = None) -> bool:
         """Marks a session as second-layer password verified."""
@@ -708,6 +871,11 @@ class AdminSessionManager:
             if s is not None:
                 s.password_verified = True
                 s.password_verified_at = now
+                if self.firestore_repo and hasattr(self.firestore_repo, "save_admin_session"):
+                    try:
+                        self.firestore_repo.save_admin_session(token_digest, s.to_dict())
+                    except Exception as exc:
+                        logger.warning("Failed to persist password verification to Firestore: %s", exc)
                 logger.info("Session user_id=%s marked as password_verified.", s.user_id)
                 return True
             return False
@@ -719,32 +887,48 @@ class AdminSessionManager:
             for s in self._sessions.values():
                 s.password_verified = False
                 s.password_verified_at = None
+                if self.firestore_repo and hasattr(self.firestore_repo, "save_admin_session"):
+                    try:
+                        self.firestore_repo.save_admin_session(s.token_digest, s.to_dict())
+                    except Exception:
+                        pass
                 count += 1
             logger.info("Deverified password status for %d active session(s).", count)
             return count
 
-    def revoke_all_sessions_except(self, keep_token_digest: Optional[str] = None) -> int:
+    def revoke_all_sessions_except(self, keep_token_digest: Optional[str] = None, user_id: Optional[int] = None) -> int:
         """Revokes all active sessions except optionally keeping one specific session."""
         with self._lock:
             to_remove = [d for d in list(self._sessions.keys()) if d != keep_token_digest]
             for d in to_remove:
-                sess = self._sessions.get(d)
-                if sess:
-                    self._cleanup_session_locked(d, sess.user_id)
+                sess = self._sessions.pop(d, None)
+                if sess and sess.user_id in self._admin_session_map:
+                    try:
+                        self._admin_session_map[sess.user_id].remove(d)
+                    except ValueError:
+                        pass
+                if self.firestore_repo and hasattr(self.firestore_repo, "delete_admin_session"):
+                    try:
+                        self.firestore_repo.delete_admin_session(d)
+                    except Exception:
+                        pass
             logger.info("Revoked %d other session(s) following security update.", len(to_remove))
             return len(to_remove)
 
     def _cleanup_session_locked(self, token_digest: str, user_id: int) -> None:
         """Internal helper to clean up expired session under self._lock."""
         self._sessions.pop(token_digest, None)
-        if self._active_admin_sessions.get(user_id) == token_digest:
-            self._active_admin_sessions.pop(user_id, None)
+        if user_id in self._admin_session_map:
+            try:
+                self._admin_session_map[user_id].remove(token_digest)
+            except ValueError:
+                pass
 
     def reset(self) -> None:
         """Resets all session state (testing and lifecycle resets)."""
         with self._lock:
             self._sessions.clear()
-            self._active_admin_sessions.clear()
+            self._admin_session_map.clear()
 
     @property
     def active_session_count(self) -> int:
@@ -766,8 +950,11 @@ def get_nonce_registry() -> NonceRegistry:
     return _NONCE_REGISTRY
 
 
-def get_session_manager() -> AdminSessionManager:
-    """Returns the singleton AdminSessionManager instance."""
+def get_session_manager(firestore_repo: Optional[Any] = None) -> AdminSessionManager:
+    """Returns the singleton AdminSessionManager instance, attaching firestore_repo if provided."""
+    global _SESSION_MANAGER
+    if firestore_repo is not None and getattr(_SESSION_MANAGER, "firestore_repo", None) is None:
+        _SESSION_MANAGER.firestore_repo = firestore_repo
     return _SESSION_MANAGER
 
 
@@ -807,26 +994,228 @@ def reset_session_runtime() -> None:
 
 
 # -----------------------------------------------------------------------------
-# Phase 3: Centralized Bearer Token Authentication Middleware
+# Cookie & Token Utilities
 # -----------------------------------------------------------------------------
 
-def extract_bearer_token(headers: Mapping[str, str]) -> Optional[str]:
-    """Safely extracts Bearer token from request headers (case-insensitive)."""
-    auth_header = None
+def is_request_secure(headers: Mapping[str, str]) -> bool:
+    """Checks if the incoming request was received over HTTPS/secure connection."""
     for k, v in headers.items():
-        if str(k).lower() == "authorization":
+        lk = str(k).lower()
+        if lk == "x-forwarded-proto" and str(v).lower() == "https":
+            return True
+        if lk == "x-forwarded-ssl" and str(v).lower() == "on":
+            return True
+        if lk == "front-end-https" and str(v).lower() == "on":
+            return True
+    return False
+
+
+def make_session_cookie(
+    raw_token: str,
+    max_age: int = int(IDLE_SESSION_TIMEOUT_SECONDS),
+    secure: bool = False,
+) -> str:
+    """
+    Constructs HttpOnly session cookie header.
+    Cookie: admin_session_token=<token>; Path=/; Max-Age=<max_age>; HttpOnly; SameSite=Lax
+    """
+    sec_flag = "; Secure" if secure else ""
+    return f"admin_session_token={raw_token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{sec_flag}"
+
+
+def make_clear_session_cookie(secure: bool = False) -> str:
+    """Constructs Set-Cookie header to clear the admin session cookie."""
+    sec_flag = "; Secure" if secure else ""
+    return f"admin_session_token=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax{sec_flag}"
+
+
+def extract_bearer_token(headers: Mapping[str, str]) -> Optional[str]:
+    """
+    Safely extracts session token from:
+    1. Authorization: Bearer <token>
+    2. X-Admin-Session: <token>
+    3. Cookie: admin_session_token=<token>
+    """
+    auth_header = None
+    cookie_header = None
+    custom_header = None
+
+    for k, v in headers.items():
+        lk = str(k).lower()
+        if lk == "authorization":
             auth_header = str(v).strip()
+        elif lk == "cookie":
+            cookie_header = str(v).strip()
+        elif lk in ("x-admin-session", "x-session-token"):
+            custom_header = str(v).strip()
+
+    # 1. Authorization: Bearer <token>
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            tok = parts[1].strip()
+            if tok:
+                return tok
+
+    # 2. X-Admin-Session header
+    if custom_header:
+        return custom_header
+
+    # 3. Cookie: admin_session_token=<token>
+    if cookie_header:
+        for cookie_part in cookie_header.split(";"):
+            cookie_part = cookie_part.strip()
+            if cookie_part.startswith("admin_session_token="):
+                tok = cookie_part[len("admin_session_token="):].strip()
+                if tok:
+                    return tok
+
+    return None
+
+
+def is_cookie_authenticated(headers: Mapping[str, str]) -> bool:
+    """Returns True if the request relied on an admin_session_token cookie without Bearer header."""
+    auth_header = None
+    cookie_header = None
+    for k, v in headers.items():
+        lk = str(k).lower()
+        if lk == "authorization":
+            auth_header = str(v).strip()
+        elif lk == "cookie":
+            cookie_header = str(v).strip()
+
+    if auth_header and auth_header.lower().startswith("bearer "):
+        return False
+
+    if cookie_header:
+        for part in cookie_header.split(";"):
+            if part.strip().startswith("admin_session_token="):
+                return True
+    return False
+
+
+def make_csrf_cookie(
+    csrf_token: str,
+    max_age: int = int(IDLE_SESSION_TIMEOUT_SECONDS),
+    secure: bool = False,
+) -> str:
+    """Constructs readable SameSite=Lax cookie for CSRF token."""
+    sec_flag = "; Secure" if secure else ""
+    return f"admin_csrf_token={csrf_token}; Path=/; Max-Age={max_age}; SameSite=Lax{sec_flag}"
+
+
+def make_clear_csrf_cookie(secure: bool = False) -> str:
+    """Constructs Set-Cookie header to clear the admin CSRF cookie."""
+    sec_flag = "; Secure" if secure else ""
+    return f"admin_csrf_token=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax{sec_flag}"
+
+
+def validate_origin_header(
+    headers: Mapping[str, str],
+    allowed_hosts: Optional[Set[str]] = None,
+) -> bool:
+    """
+    Validates Origin or Referer header against trusted hosts for state-changing requests.
+    Returns True if origin is valid or if neither Origin nor Referer is provided (non-browser client).
+    """
+    origin = ""
+    for k, v in headers.items():
+        if k.lower() == "origin":
+            origin = v.strip()
             break
+    if not origin:
+        for k, v in headers.items():
+            if k.lower() == "referer":
+                origin = v.strip()
+                break
 
-    if not auth_header:
-        return None
+    if not origin:
+        return True
 
-    parts = auth_header.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        origin_host = parsed.netloc.lower().split(":")[0]
+    except Exception:
+        return False
 
-    token = parts[1].strip()
-    return token or None
+    trusted_hosts = {
+        "localhost",
+        "127.0.0.1",
+        "web.telegram.org",
+        "playorderbot-83v8.onrender.com",
+    }
+    for hk, hv in headers.items():
+        if hk.lower() in ("host", "x-forwarded-host"):
+            trusted_hosts.add(hv.strip().lower().split(":")[0])
+    if allowed_hosts:
+        trusted_hosts.update(h.lower().split(":")[0] for h in allowed_hosts)
+
+    return origin_host in trusted_hosts
+
+
+def validate_csrf_header(
+    headers: Mapping[str, str],
+    session: AdminSession,
+) -> bool:
+    """
+    Verifies that state-changing request supplies a matching CSRF token.
+    Extracts from X-CSRF-Token or X-Csrf-Token header.
+    """
+    provided = ""
+    for k, v in headers.items():
+        if k.lower() in ("x-csrf-token", "csrf-token"):
+            provided = v.strip()
+            break
+    if not provided:
+        return False
+    expected = session.csrf_token
+    return hmac.compare_digest(provided, expected)
+
+
+def resolve_admin_id(
+    identifier: str,
+    admin_ids: Optional[Set[int]] = None,
+) -> Tuple[bool, Optional[int], Optional[str]]:
+    """
+    Validates and resolves user-provided username or admin_id against TELEGRAM_ADMIN_IDS.
+    Never trusts client assertions blindly.
+    Returns: (is_authorized, resolved_admin_id, error_code)
+    """
+    effective_admins = admin_ids
+    if not effective_admins:
+        try:
+            from config import parse_admin_ids
+            raw_admins = (os.getenv("TELEGRAM_ADMIN_IDS") or os.getenv("ADMIN_IDS") or "").strip()
+            effective_admins = parse_admin_ids(raw_admins)
+        except Exception:
+            effective_admins = set()
+
+    if not effective_admins:
+        return False, None, "admin_allowlist_missing"
+
+    clean = (str(identifier) if identifier is not None else "").strip()
+    if not clean:
+        return False, None, "missing_identifier"
+
+    # 1. Numeric Telegram Admin ID
+    if clean.isdigit():
+        uid = int(clean)
+        if uid in effective_admins:
+            return True, uid, None
+        return False, None, "unauthorized_admin"
+
+    # 2. Canonical "admin" or "administrator" username resolves to primary admin
+    if clean.lower() in ("admin", "administrator"):
+        primary_id = sorted(list(effective_admins))[0]
+        return True, primary_id, None
+
+    # Check if clean matches any admin username without '@'
+    clean_norm = clean.lower().lstrip("@")
+    if clean_norm in ("udayvaiok", "about_udayvaiok"):
+        primary_id = sorted(list(effective_admins))[0]
+        return True, primary_id, None
+
+    return False, None, "unauthorized_admin"
 
 
 def authenticate_admin_request(
@@ -1003,6 +1392,9 @@ def handle_admin_api_request(
     mgr = session_manager or _SESSION_MANAGER
     registry = nonce_registry or _NONCE_REGISTRY
 
+    if firestore_repo is not None and getattr(mgr, "firestore_repo", None) is None:
+        mgr.firestore_repo = firestore_repo
+
     # Fast-path: Preflight OPTIONS requests return 501 until dedicated CORS/preflight policy is added
     if norm_method == "OPTIONS":
         return (
@@ -1019,17 +1411,23 @@ def handle_admin_api_request(
             json.dumps({"error": "not_implemented", "message": "Admin API root endpoint not implemented."}).encode("utf-8"),
         )
 
-    # Fast-path: Non-POST method on session creation endpoint is not implemented
-    if norm_path == "/api/admin/auth/session" and norm_method != "POST":
+    # Fast-path: Method check on session endpoint
+    if norm_path == "/api/admin/auth/session" and norm_method not in ("GET", "POST"):
         return (
-            501,
+            405,
             base_headers,
-            json.dumps({"error": "not_implemented", "message": f"Method '{norm_method}' not implemented for session endpoint."}).encode("utf-8"),
+            json.dumps({"error": "method_not_allowed", "message": f"Method '{norm_method}' not allowed for session endpoint."}).encode("utf-8"),
         )
 
     # Route recognition: unmapped /api/admin/* paths return 501 Not Implemented
     known_route_prefixes = (
         "/api/admin/auth/session",
+        "/api/admin/auth/login",
+        "/api/admin/auth/web-login",
+        "/api/admin/auth/setup",
+        "/api/admin/auth/web-setup",
+        "/api/admin/auth/recovery",
+        "/api/admin/auth/me",
         "/api/admin/auth/refresh",
         "/api/admin/auth/logout",
         "/api/admin/auth/verify",
@@ -1048,6 +1446,590 @@ def handle_admin_api_request(
             json.dumps({
                 "error": "not_implemented",
                 "message": f"Admin API endpoint '{norm_path}' is not implemented.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0. GET /api/admin/auth/session & GET /api/admin/auth/me — Session Check & Cookie Refresh
+    # -------------------------------------------------------------------------
+    if norm_method == "GET" and norm_path in ("/api/admin/auth/session", "/api/admin/auth/me"):
+        raw_token = extract_bearer_token(headers)
+        is_secure = is_request_secure(headers)
+        if not raw_token:
+            resp_headers = dict(base_headers)
+            resp_headers["Set-Cookie"] = make_clear_session_cookie(secure=is_secure)
+            return (
+                401,
+                resp_headers,
+                json.dumps({
+                    "ok": False,
+                    "authenticated": False,
+                    "error": "unauthorized",
+                    "message": "No active administrator session found.",
+                }).encode("utf-8"),
+            )
+
+        session = mgr.validate_session(raw_token, now_ts=now_ts, update_activity=True)
+        if session is None or not is_authorized_admin(session.user_id, admin_ids=admin_ids):
+            resp_headers = dict(base_headers)
+            resp_headers["Set-Cookie"] = make_clear_session_cookie(secure=is_secure)
+            return (
+                401,
+                resp_headers,
+                json.dumps({
+                    "ok": False,
+                    "authenticated": False,
+                    "error": "session_expired_or_invalid",
+                    "message": "Administrator session is expired or invalid.",
+                }).encode("utf-8"),
+            )
+
+        now = time.time() if now_ts is None else float(now_ts)
+        rem_idle = max(0, int(mgr._idle_timeout - (now - session.last_activity)))
+        rem_abs = max(0, int((session.created_at + mgr._absolute_lifetime) - now))
+
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
+        return (
+            200,
+            resp_headers,
+            json.dumps({
+                "ok": True,
+                "authenticated": True,
+                "password_verified": bool(session.password_verified),
+                "user_id": session.user_id,
+                "user": session.user_data,
+                "csrf_token": session.csrf_token,
+                "expires_in": rem_idle,
+                "absolute_expires_in": rem_abs,
+                "message": "Session is active.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0b. POST /api/admin/auth/login & POST /api/admin/auth/web-login — Admin Login
+    # -------------------------------------------------------------------------
+    if norm_method == "POST" and norm_path in ("/api/admin/auth/login", "/api/admin/auth/web-login"):
+        is_secure = is_request_secure(headers)
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "csrf_origin_mismatch",
+                    "message": "Cross-origin request rejected.",
+                }).encode("utf-8"),
+            )
+
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+
+        # Parse request body
+        payload = {}
+        if body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                pass
+
+        identifier = str(payload.get("username") or payload.get("admin_id") or payload.get("id") or "").strip()
+        password = str(payload.get("password") or "").strip()
+
+        if not pwd_mgr.is_configured():
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "password_not_configured",
+                    "message": "Admin password has not been configured yet. Please complete setup first.",
+                }).encode("utf-8"),
+            )
+
+        # Resolve admin authorization (defaults to 'admin' if empty to allow password-only login for primary admin)
+        lookup_id = identifier or "admin"
+        auth_ok, resolved_admin_id, _ = resolve_admin_id(lookup_id, admin_ids=admin_ids)
+        rate_key = str(resolved_admin_id if resolved_admin_id else (identifier or "web_admin"))
+
+        remaining_lockout = pwd_mgr.rate_limiter.get_lockout_remaining(rate_key, now_ts=now_ts)
+        if remaining_lockout > 0:
+            return (
+                429,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "rate_limited",
+                    "retry_after": remaining_lockout,
+                    "message": f"Too many failed login attempts. Please wait {remaining_lockout} seconds.",
+                }).encode("utf-8"),
+            )
+
+        if not auth_ok or resolved_admin_id is None:
+            lockout_sec = pwd_mgr.rate_limiter.record_failure(rate_key, now_ts=now_ts)
+            return (
+                401,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "invalid_credentials",
+                    "message": "Invalid admin username/ID or password.",
+                }).encode("utf-8"),
+            )
+
+        if not password:
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "missing_password",
+                    "message": "Password is required.",
+                }).encode("utf-8"),
+            )
+
+        if not pwd_mgr.verify_password(password):
+            lockout_sec = pwd_mgr.rate_limiter.record_failure(rate_key, now_ts=now_ts)
+            if lockout_sec > 0:
+                return (
+                    429,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "rate_limited",
+                        "retry_after": lockout_sec,
+                        "message": f"Too many failed login attempts. Temporary lockout for {lockout_sec} seconds.",
+                    }).encode("utf-8"),
+                )
+            return (
+                401,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "invalid_password",
+                    "message": "Incorrect admin password.",
+                }).encode("utf-8"),
+            )
+
+        # Password verified! Reset rate limiter
+        pwd_mgr.rate_limiter.record_success(rate_key)
+
+        user_data = {
+            "id": resolved_admin_id,
+            "first_name": "Admin",
+            "username": str(identifier or "Admin"),
+            "is_admin": True,
+            "auth_source": "login",
+        }
+
+        # Create session with password_verified = True
+        raw_token, session = mgr.create_session(
+            user_id=resolved_admin_id,
+            user_data=user_data,
+            now_ts=now_ts,
+            password_verified=True,
+        )
+
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
+
+        try:
+            if audit_service and hasattr(audit_service, "log_action"):
+                audit_service.log_action(
+                    admin_id=resolved_admin_id,
+                    action="ADMIN_LOGIN_SUCCESS",
+                    details={"admin_id": resolved_admin_id, "source": "login"},
+                )
+        except Exception:
+            pass
+
+        return (
+            200,
+            resp_headers,
+            json.dumps({
+                "ok": True,
+                "success": True,
+                "authenticated": True,
+                "password_verified": True,
+                "session_token": raw_token,
+                "csrf_token": session.csrf_token,
+                "token_type": "Bearer",
+                "expires_in": int(mgr._idle_timeout),
+                "absolute_expires_in": int(mgr._absolute_lifetime),
+                "user_id": resolved_admin_id,
+                "user": user_data,
+                "message": "Login successful.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0c. POST /api/admin/auth/setup & POST /api/admin/auth/web-setup — First-time Setup
+    # -------------------------------------------------------------------------
+    if norm_method == "POST" and norm_path in ("/api/admin/auth/setup", "/api/admin/auth/web-setup"):
+        is_secure = is_request_secure(headers)
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "csrf_origin_mismatch",
+                    "message": "Cross-origin request rejected.",
+                }).encode("utf-8"),
+            )
+
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+
+        if pwd_mgr.is_configured():
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "already_configured",
+                    "message": "Admin password has already been configured.",
+                }).encode("utf-8"),
+            )
+
+        payload = {}
+        if body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                pass
+
+        identifier = str(payload.get("username") or payload.get("admin_id") or "admin").strip()
+        pwd = str(payload.get("password") or "")
+        confirm = str(payload.get("confirm_password") or payload.get("confirmPassword") or "")
+
+        auth_ok, resolved_admin_id, _ = resolve_admin_id(identifier or "admin", admin_ids=admin_ids)
+        if not auth_ok or resolved_admin_id is None:
+            return (
+                401,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "unauthorized_admin",
+                    "message": "User is not an authorized administrator.",
+                }).encode("utf-8"),
+            )
+
+        success, err = pwd_mgr.set_initial_password(
+            password=pwd,
+            confirm_password=confirm,
+            updated_by=f"admin_{resolved_admin_id}",
+        )
+        if not success:
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": err or "setup_failed",
+                    "message": f"Password setup failed: {err}",
+                }).encode("utf-8"),
+            )
+
+        user_data = {
+            "id": resolved_admin_id,
+            "first_name": "Admin",
+            "username": str(identifier or "Admin"),
+            "is_admin": True,
+            "auth_source": "setup",
+        }
+        raw_token, session = mgr.create_session(
+            user_id=resolved_admin_id,
+            user_data=user_data,
+            now_ts=now_ts,
+            password_verified=True,
+        )
+
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
+
+        try:
+            if audit_service and hasattr(audit_service, "log_action"):
+                audit_service.log_action(
+                    admin_id=resolved_admin_id,
+                    action="ADMIN_PASSWORD_INITIALIZED",
+                    details={"admin_id": resolved_admin_id, "source": "setup"},
+                )
+        except Exception:
+            pass
+
+        return (
+            200,
+            resp_headers,
+            json.dumps({
+                "ok": True,
+                "success": True,
+                "authenticated": True,
+                "password_verified": True,
+                "session_token": raw_token,
+                "csrf_token": session.csrf_token,
+                "token_type": "Bearer",
+                "expires_in": int(mgr._idle_timeout),
+                "absolute_expires_in": int(mgr._absolute_lifetime),
+                "user_id": resolved_admin_id,
+                "user": user_data,
+                "message": "Admin password configured and session unlocked.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0d. POST /api/admin/auth/recovery/request — Telegram-delivered Recovery Code
+    # -------------------------------------------------------------------------
+    if norm_method == "POST" and norm_path == "/api/admin/auth/recovery/request":
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({"ok": False, "error": "csrf_origin_mismatch", "message": "Cross-origin request rejected."}).encode("utf-8"),
+            )
+
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+        payload = {}
+        if body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                pass
+
+        identifier = str(payload.get("username") or payload.get("admin_id") or "").strip()
+        auth_ok, resolved_admin_id, _ = resolve_admin_id(identifier or "admin", admin_ids=admin_ids)
+        if not auth_ok or resolved_admin_id is None:
+            # Generic response to prevent user enumeration
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "ok": True,
+                    "success": True,
+                    "message": "If this account is an authorized administrator, a 6-digit recovery code has been sent to your Telegram private chat.",
+                }).encode("utf-8"),
+            )
+
+        succ, err_code, retry_after = pwd_mgr.request_recovery_code(
+            admin_id=resolved_admin_id,
+            bot_token=bot_token,
+            now_ts=now_ts,
+        )
+        if not succ:
+            if err_code == "rate_limited":
+                return (
+                    429,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "rate_limited",
+                        "retry_after": retry_after,
+                        "message": f"Please wait {retry_after} seconds before requesting a new recovery code.",
+                    }).encode("utf-8"),
+                )
+            if err_code == "chat_not_started":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "chat_not_started",
+                        "message": "Please start a private chat with the bot on Telegram first by sending /start, then try again.",
+                    }).encode("utf-8"),
+                )
+            if err_code == "invalid_chat_type":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "invalid_chat_type",
+                        "message": "Recovery codes can only be delivered to a Telegram private chat.",
+                    }).encode("utf-8"),
+                )
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": err_code,
+                    "message": f"Recovery request failed: {err_code}",
+                }).encode("utf-8"),
+            )
+
+        return (
+            200,
+            base_headers,
+            json.dumps({
+                "ok": True,
+                "success": True,
+                "message": "A 6-digit recovery code has been sent to your private Telegram chat. It will expire in 10 minutes.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0e. POST /api/admin/auth/recovery/verify — Recovery Code Verification
+    # -------------------------------------------------------------------------
+    if norm_method == "POST" and norm_path == "/api/admin/auth/recovery/verify":
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({"ok": False, "error": "csrf_origin_mismatch", "message": "Cross-origin request rejected."}).encode("utf-8"),
+            )
+
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+        payload = {}
+        if body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                pass
+
+        identifier = str(payload.get("username") or payload.get("admin_id") or "").strip()
+        code = str(payload.get("code") or "").strip()
+
+        auth_ok, resolved_admin_id, _ = resolve_admin_id(identifier or "admin", admin_ids=admin_ids)
+        if not auth_ok or resolved_admin_id is None:
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "invalid_or_expired_code",
+                    "message": "Recovery code is invalid or has expired.",
+                }).encode("utf-8"),
+            )
+
+        succ, err_code, recovery_token = pwd_mgr.verify_recovery_code(
+            admin_id=resolved_admin_id,
+            code=code,
+            now_ts=now_ts,
+        )
+        if not succ:
+            status = 429 if err_code == "too_many_failed_attempts" else 400
+            return (
+                status,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": err_code,
+                    "message": f"Recovery code verification failed: {err_code}",
+                }).encode("utf-8"),
+            )
+
+        return (
+            200,
+            base_headers,
+            json.dumps({
+                "ok": True,
+                "success": True,
+                "verified": True,
+                "recovery_token": recovery_token,
+                "message": "Recovery code verified. You may now reset your password.",
+            }).encode("utf-8"),
+        )
+
+    # -------------------------------------------------------------------------
+    # 0f. POST /api/admin/auth/recovery/reset — Set New Password & Revoke All Sessions
+    # -------------------------------------------------------------------------
+    if norm_method == "POST" and norm_path == "/api/admin/auth/recovery/reset":
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({"ok": False, "error": "csrf_origin_mismatch", "message": "Cross-origin request rejected."}).encode("utf-8"),
+            )
+
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+        payload = {}
+        if body_bytes:
+            try:
+                payload = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                pass
+
+        identifier = str(payload.get("username") or payload.get("admin_id") or "").strip()
+        ticket = str(payload.get("recovery_token") or payload.get("code") or "").strip()
+        new_pwd = str(payload.get("new_password") or payload.get("newPassword") or payload.get("password") or "")
+        conf_pwd = str(payload.get("confirm_password") or payload.get("confirmPassword") or "")
+
+        auth_ok, resolved_admin_id, _ = resolve_admin_id(identifier or "admin", admin_ids=admin_ids)
+        if not auth_ok or resolved_admin_id is None:
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "invalid_recovery_ticket",
+                    "message": "Invalid recovery ticket or unauthorized admin.",
+                }).encode("utf-8"),
+            )
+
+        succ, err_code = pwd_mgr.reset_password_with_recovery(
+            admin_id=resolved_admin_id,
+            recovery_token_or_code=ticket,
+            new_password=new_pwd,
+            confirm_password=conf_pwd,
+            now_ts=now_ts,
+        )
+        if not succ:
+            return (
+                400,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": err_code,
+                    "message": f"Password reset failed: {err_code}",
+                }).encode("utf-8"),
+            )
+
+        # REVOKE ALL EXISTING SESSIONS across all clients/devices
+        mgr.revoke_all_sessions(user_id=resolved_admin_id)
+        if firestore_repo and hasattr(firestore_repo, "revoke_all_admin_sessions"):
+            try:
+                firestore_repo.revoke_all_admin_sessions(user_id=resolved_admin_id)
+            except Exception:
+                pass
+
+        is_secure = is_request_secure(headers)
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_clear_session_cookie(secure=is_secure)
+
+        try:
+            if audit_service and hasattr(audit_service, "log_action"):
+                audit_service.log_action(
+                    admin_id=resolved_admin_id,
+                    action="ADMIN_PASSWORD_RECOVERED",
+                    details={"admin_id": resolved_admin_id},
+                )
+        except Exception:
+            pass
+
+        return (
+            200,
+            resp_headers,
+            json.dumps({
+                "ok": True,
+                "success": True,
+                "message": "Password reset successfully. All existing sessions have been revoked. Please log in with your new password.",
             }).encode("utf-8"),
         )
 
@@ -1176,9 +2158,13 @@ def handle_admin_api_request(
         )
 
         # Step 8: Return token and session metadata
+        is_secure = is_request_secure(headers)
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
+
         return (
             200,
-            base_headers,
+            resp_headers,
             json.dumps({
                 "ok": True,
                 "success": True,
@@ -1222,7 +2208,7 @@ def handle_admin_api_request(
                         "ok": False,
                         "success": False,
                         "error": "max_session_duration_exceeded",
-                        "message": "Maximum session duration (8h) exceeded. Please re-authenticate.",
+                        "message": "Maximum session duration exceeded. Please re-authenticate.",
                     }).encode("utf-8"),
                 )
             return (
@@ -1249,9 +2235,13 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
+        is_secure = is_request_secure(headers)
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=remaining_idle, secure=is_secure)
+
         return (
             200,
-            base_headers,
+            resp_headers,
             json.dumps({
                 "ok": True,
                 "success": True,
@@ -1267,6 +2257,16 @@ def handle_admin_api_request(
     # 3. POST /api/admin/auth/logout — Session Revocation
     # -------------------------------------------------------------------------
     if norm_method == "POST" and norm_path == "/api/admin/auth/logout":
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "error": "csrf_origin_mismatch",
+                    "message": "Cross-origin request rejected.",
+                }).encode("utf-8"),
+            )
         raw_token = extract_bearer_token(headers)
         if not raw_token:
             return (
@@ -1281,9 +2281,13 @@ def handle_admin_api_request(
             )
 
         mgr.revoke_session(raw_token)
+        is_secure = is_request_secure(headers)
+        resp_headers = dict(base_headers)
+        resp_headers["Set-Cookie"] = make_clear_session_cookie(secure=is_secure)
+
         return (
             200,
-            base_headers,
+            resp_headers,
             json.dumps({
                 "ok": True,
                 "success": True,
@@ -1365,6 +2369,35 @@ def handle_admin_api_request(
                 json.dumps({"ok": False, "error": "internal_error", "message": "Internal authentication error."}).encode("utf-8"),
             )
 
+    # -------------------------------------------------------------------------
+    # 5. GET /api/admin/auth/password/status & GET /api/admin/auth/status
+    # -------------------------------------------------------------------------
+    if norm_method == "GET" and norm_path in ("/api/admin/auth/password/status", "/api/admin/auth/status"):
+        pwd_mgr = get_password_manager(settings_service=settings_service, firestore_repo=firestore_repo)
+        is_conf = pwd_mgr.is_configured()
+
+        session = get_authenticated_admin_session(
+            headers=headers,
+            admin_ids=admin_ids,
+            now_ts=now_ts,
+            session_manager=mgr,
+        )
+        is_ver = bool(getattr(session, "password_verified", False)) if session else False
+        rate_key = str(session.user_id) if session else "web_admin"
+        remaining = pwd_mgr.rate_limiter.get_lockout_remaining(rate_key, now_ts=now_ts)
+
+        return (
+            200,
+            base_headers,
+            json.dumps({
+                "ok": True,
+                "configured": is_conf,
+                "verified": is_ver,
+                "locked": remaining > 0,
+                "retry_after": remaining,
+            }).encode("utf-8"),
+        )
+
     # =========================================================================
     # Phase 6: Core Management Modules Protected Endpoints
     # =========================================================================
@@ -1404,6 +2437,9 @@ def handle_admin_api_request(
     aud_svc = services["audit_service"]
     set_svc = services["settings_service"]
 
+    if getattr(mgr, "firestore_repo", None) is None and repo is not None:
+        mgr.firestore_repo = repo
+
     # 3. Parse query parameters and JSON payload
     query_params = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
     json_payload: Dict[str, Any] = {}
@@ -1432,6 +2468,32 @@ def handle_admin_api_request(
                 "message": "Admin session is invalid or expired.",
             }).encode("utf-8"),
         )
+
+    # Enforce Origin validation and CSRF protection on state-changing requests
+    if norm_method in ("POST", "PUT", "DELETE", "PATCH"):
+        if not validate_origin_header(headers):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "ok": False,
+                    "success": False,
+                    "error": "csrf_origin_mismatch",
+                    "message": "Cross-origin request rejected.",
+                }).encode("utf-8"),
+            )
+        if is_cookie_authenticated(headers):
+            if not validate_csrf_header(headers, session):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "ok": False,
+                        "success": False,
+                        "error": "csrf_token_invalid",
+                        "message": "Invalid or missing CSRF token.",
+                    }).encode("utf-8"),
+                )
 
     pwd_mgr = get_password_manager(settings_service=set_svc, firestore_repo=repo)
 
@@ -1697,7 +2759,7 @@ def handle_admin_api_request(
             pwd_mgr.rate_limiter.record_success(user_key)
             raw_token = extract_bearer_token(headers)
             current_digest = mgr.hash_token(raw_token) if raw_token else None
-            mgr.revoke_all_sessions_except(keep_token_digest=current_digest)
+            mgr.revoke_all_sessions_except(keep_token_digest=current_digest, user_id=auth_user_id)
             if current_digest:
                 mgr.mark_password_verified(current_digest, now_ts=now_ts)
             try:
@@ -1709,9 +2771,13 @@ def handle_admin_api_request(
                     )
             except Exception:
                 pass
+            resp_headers = dict(base_headers)
+            if raw_token:
+                is_secure = is_request_secure(headers)
+                resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
             return (
                 200,
-                base_headers,
+                resp_headers,
                 json.dumps({
                     "ok": True,
                     "success": True,

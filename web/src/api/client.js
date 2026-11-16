@@ -1,16 +1,18 @@
 /**
  * PlayOrderBot Admin Control Center — Modular API Client
  *
- * Implements secure tab-scoped session management using sessionStorage.
+ * Implements persistent unified admin session management using localStorage
+ * with sessionStorage fallback and HttpOnly session cookies.
  * Strictly adheres to single-Render backend endpoints under /api/admin/*.
  */
 
 const SESSION_TOKEN_KEY = 'admin_session_token';
+const CSRF_TOKEN_KEY = 'admin_csrf_token';
 const USER_DATA_KEY = 'admin_user_data';
 
 export const getSessionToken = () => {
   try {
-    return sessionStorage.getItem(SESSION_TOKEN_KEY) || null;
+    return localStorage.getItem(SESSION_TOKEN_KEY) || sessionStorage.getItem(SESSION_TOKEN_KEY) || null;
   } catch {
     return null;
   }
@@ -19,27 +21,64 @@ export const getSessionToken = () => {
 export const setSessionToken = (token) => {
   try {
     if (token) {
+      localStorage.setItem(SESSION_TOKEN_KEY, token);
       sessionStorage.setItem(SESSION_TOKEN_KEY, token);
     } else {
+      localStorage.removeItem(SESSION_TOKEN_KEY);
       sessionStorage.removeItem(SESSION_TOKEN_KEY);
     }
   } catch (err) {
-    console.error('Failed to access sessionStorage:', err);
+    console.error('Failed to access storage:', err);
+  }
+};
+
+export const getCsrfToken = () => {
+  try {
+    return localStorage.getItem(CSRF_TOKEN_KEY) || sessionStorage.getItem(CSRF_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+};
+
+export const setCsrfToken = (token) => {
+  try {
+    if (token) {
+      localStorage.setItem(CSRF_TOKEN_KEY, token);
+      sessionStorage.setItem(CSRF_TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(CSRF_TOKEN_KEY);
+      sessionStorage.removeItem(CSRF_TOKEN_KEY);
+    }
+  } catch (err) {
+    console.error('Failed to access storage:', err);
+  }
+};
+
+export const clearCsrfToken = () => {
+  try {
+    localStorage.removeItem(CSRF_TOKEN_KEY);
+    sessionStorage.removeItem(CSRF_TOKEN_KEY);
+  } catch {
+    // ignore
   }
 };
 
 export const clearSessionToken = () => {
   try {
+    localStorage.removeItem(SESSION_TOKEN_KEY);
     sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    localStorage.removeItem(CSRF_TOKEN_KEY);
+    sessionStorage.removeItem(CSRF_TOKEN_KEY);
+    localStorage.removeItem(USER_DATA_KEY);
     sessionStorage.removeItem(USER_DATA_KEY);
   } catch (err) {
-    console.error('Failed to clear sessionStorage:', err);
+    console.error('Failed to clear storage:', err);
   }
 };
 
 export const getCachedUser = () => {
   try {
-    const raw = sessionStorage.getItem(USER_DATA_KEY);
+    const raw = localStorage.getItem(USER_DATA_KEY) || sessionStorage.getItem(USER_DATA_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -49,8 +88,10 @@ export const getCachedUser = () => {
 export const setCachedUser = (userData) => {
   try {
     if (userData) {
+      localStorage.setItem(USER_DATA_KEY, JSON.stringify(userData));
       sessionStorage.setItem(USER_DATA_KEY, JSON.stringify(userData));
     } else {
+      localStorage.removeItem(USER_DATA_KEY);
       sessionStorage.removeItem(USER_DATA_KEY);
     }
   } catch (err) {
@@ -63,9 +104,13 @@ export const setCachedUser = (userData) => {
  */
 export async function apiClient(endpoint, options = {}) {
   const token = getSessionToken();
+  const csrfToken = getCsrfToken();
+  const method = (options.method || 'GET').toUpperCase();
+
   const headers = {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(csrfToken && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) ? { 'X-CSRF-Token': csrfToken } : {}),
     ...(options.headers || {}),
   };
 
@@ -73,12 +118,13 @@ export async function apiClient(endpoint, options = {}) {
 
   try {
     const response = await fetch(url, {
+      credentials: 'same-origin',
       ...options,
       headers,
     });
 
     // If session expired or unauthorized on protected route, clean up
-    if (response.status === 401 && !url.includes('/auth/session') && !url.includes('/auth/password')) {
+    if (response.status === 401 && !url.includes('/auth/session') && !url.includes('/auth/password') && !url.includes('/auth/login') && !url.includes('/auth/recovery')) {
       clearSessionToken();
     }
 
@@ -136,14 +182,27 @@ function buildQuery(params = {}) {
  * Authentication API methods
  */
 export const authApi = {
-  async createSession(initData) {
+  async getSession() {
     const res = await apiClient('/api/admin/auth/session', {
+      method: 'GET',
+    });
+    if (res.ok && res.csrf_token) {
+      setCsrfToken(res.csrf_token);
+    }
+    return res;
+  },
+
+  async login(username, password) {
+    const res = await apiClient('/api/admin/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ initData }),
+      body: JSON.stringify({ username, password }),
     });
 
     if (res.ok && res.session_token) {
       setSessionToken(res.session_token);
+      if (res.csrf_token) {
+        setCsrfToken(res.csrf_token);
+      }
       if (res.user) {
         setCachedUser(res.user);
       }
@@ -152,10 +211,88 @@ export const authApi = {
     return res;
   },
 
+  async webLogin(password) {
+    return this.login('', password);
+  },
+
+  async setup(username, password, confirmPassword) {
+    const res = await apiClient('/api/admin/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, confirm_password: confirmPassword }),
+    });
+
+    if (res.ok && res.session_token) {
+      setSessionToken(res.session_token);
+      if (res.csrf_token) {
+        setCsrfToken(res.csrf_token);
+      }
+      if (res.user) {
+        setCachedUser(res.user);
+      }
+    }
+
+    return res;
+  },
+
+  async webSetup(password, confirmPassword) {
+    return this.setup('admin', password, confirmPassword);
+  },
+
+  async createSession(initData) {
+    const res = await apiClient('/api/admin/auth/session', {
+      method: 'POST',
+      body: JSON.stringify({ initData }),
+    });
+
+    if (res.ok && res.session_token) {
+      setSessionToken(res.session_token);
+      if (res.csrf_token) {
+        setCsrfToken(res.csrf_token);
+      }
+      if (res.user) {
+        setCachedUser(res.user);
+      }
+    }
+
+    return res;
+  },
+
+  async requestRecovery(username) {
+    return apiClient('/api/admin/auth/recovery/request', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    });
+  },
+
+  async verifyRecovery(username, code) {
+    return apiClient('/api/admin/auth/recovery/verify', {
+      method: 'POST',
+      body: JSON.stringify({ username, code }),
+    });
+  },
+
+  async resetPasswordWithRecovery(username, recoveryTokenOrCode, newPassword, confirmPassword) {
+    const res = await apiClient('/api/admin/auth/recovery/reset', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        recovery_token: recoveryTokenOrCode,
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      }),
+    });
+    clearSessionToken();
+    return res;
+  },
+
   async refreshSession() {
-    return apiClient('/api/admin/auth/refresh', {
+    const res = await apiClient('/api/admin/auth/refresh', {
       method: 'POST',
     });
+    if (res.ok && res.csrf_token) {
+      setCsrfToken(res.csrf_token);
+    }
+    return res;
   },
 
   async logout() {
