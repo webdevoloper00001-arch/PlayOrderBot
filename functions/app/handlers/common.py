@@ -122,10 +122,16 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
         reply_markup = get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None)
 
-    admin_kb = None
-    if cfg and user and hasattr(cfg, "is_admin") and cfg.is_admin(user.id) and getattr(cfg, "enable_admin_panel", True):
-        from app.handlers.keyboards import get_admin_control_center_inline_keyboard
-        admin_kb = get_admin_control_center_inline_keyboard(getattr(cfg, "admin_webapp_url", None), lang)
+    # Configure persistent Telegram Bot Menu Button (Admin gets MenuButtonWebApp, normal users get MenuButtonCommands)
+    chat_id = update.effective_chat.id if update and update.effective_chat else (user.id if user else None)
+    if chat_id and context and context.bot:
+        from app.handlers.keyboards import configure_chat_menu_button
+        await configure_chat_menu_button(
+            bot=context.bot,
+            chat_id=chat_id,
+            user_id=user.id if user else None,
+            config=cfg,
+        )
 
     if update.effective_message:
         try:
@@ -134,23 +140,12 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 reply_markup=reply_markup,
                 parse_mode="Markdown",
             )
-            if admin_kb:
-                await update.effective_message.reply_text(
-                    "📊 **Admin Control Center:**",
-                    reply_markup=admin_kb,
-                    parse_mode="Markdown",
-                )
         except Exception as exc:
             logger.warning("start_handler welcome Markdown failed (%s); retrying in plain text", exc)
             await update.effective_message.reply_text(
                 welcome_text.replace("**", "").replace("*", ""),
                 reply_markup=reply_markup,
             )
-            if admin_kb:
-                await update.effective_message.reply_text(
-                    "Admin Control Center",
-                    reply_markup=admin_kb,
-                )
 
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -166,10 +161,16 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     reply_markup = get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None)
 
-    admin_kb = None
-    if cfg and user and hasattr(cfg, "is_admin") and cfg.is_admin(user.id) and getattr(cfg, "enable_admin_panel", True):
-        from app.handlers.keyboards import get_admin_control_center_inline_keyboard
-        admin_kb = get_admin_control_center_inline_keyboard(getattr(cfg, "admin_webapp_url", None), lang)
+    # Configure persistent Telegram Bot Menu Button (Admin gets MenuButtonWebApp, normal users get MenuButtonCommands)
+    chat_id = update.effective_chat.id if update and update.effective_chat else (user.id if user else None)
+    if chat_id and context and context.bot:
+        from app.handlers.keyboards import configure_chat_menu_button
+        await configure_chat_menu_button(
+            bot=context.bot,
+            chat_id=chat_id,
+            user_id=user.id if user else None,
+            config=cfg,
+        )
 
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -177,12 +178,6 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             reply_markup=reply_markup,
             parse_mode="Markdown",
         )
-        if admin_kb:
-            await update.effective_message.reply_text(
-                "📊 **Admin Control Center:**",
-                reply_markup=admin_kb,
-                parse_mode="Markdown",
-            )
 
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

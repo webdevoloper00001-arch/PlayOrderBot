@@ -4,15 +4,21 @@ Provides complete bilingual layouts for user features.
 """
 
 from typing import Dict, Any, List, Optional
+import logging
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     WebAppInfo,
+    MenuButtonWebApp,
+    MenuButtonCommands,
+    MenuButtonDefault,
 )
 from app.localization.messages import get_message
 from config import validate_admin_webapp_url
+
+logger = logging.getLogger("PlayOrderBot.Keyboards")
 
 
 def get_reference_reply_keyboard(
@@ -27,7 +33,7 @@ def get_reference_reply_keyboard(
     Row 3: [ 🔎 Search Order ID ] [ 👤 My Profile ]
     Row 4: [ 💳 Payment Method ] [ 💸 Payment History ] (Payment Method omitted if disabled)
     Row 5: [ 📞 Contact Admin ] [ ℹ️ Help ]
-    Row 6: [ 📊 Admin Control Center ] (conditionally rendered ONLY for authorized admins)
+    (Admin Control Center is accessed exclusively via the persistent Telegram Menu Button)
     """
     row1 = [KeyboardButton(get_message("btn_ref_submit_order", lang))]
 
@@ -52,16 +58,6 @@ def get_reference_reply_keyboard(
     ]
 
     keyboard = [row1, row2, row3, row4, row5]
-
-    # Conditionally render Admin Control Center WebApp button strictly for verified admins
-    if config is not None and user_id is not None and hasattr(config, "is_admin") and config.is_admin(user_id):
-        if getattr(config, "enable_admin_panel", True):
-            admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
-            if admin_url:
-                admin_label = get_message("btn_admin_control_center", lang)
-                if not admin_label or admin_label.startswith("[Missing"):
-                    admin_label = "📊 Admin Control Center"
-                keyboard.append([KeyboardButton(admin_label, web_app=WebAppInfo(url=admin_url))])
 
     return ReplyKeyboardMarkup(
         keyboard,
@@ -222,14 +218,60 @@ def get_main_menu_keyboard(
     buttons.append(row5)
     buttons.append(row6)
 
-    # Conditionally prepend Admin Control Center WebApp button strictly for verified admins
-    if config is not None and user_id is not None and hasattr(config, "is_admin") and config.is_admin(user_id):
-        if getattr(config, "enable_admin_panel", True):
-            admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
-            if admin_url:
-                buttons.insert(0, [get_admin_webapp_button(admin_url, lang)])
-
     return InlineKeyboardMarkup(buttons)
+
+
+async def configure_chat_menu_button(
+    bot: Any,
+    chat_id: int,
+    user_id: Optional[int],
+    config: Optional[Any],
+) -> bool:
+    """
+    Configures the persistent Telegram Bot Menu Button for a specific private chat.
+    - Authorized Admins: Configures MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=admin_webapp_url)).
+    - Normal Users / Invalid URL: Configures MenuButtonCommands(), ensuring non-admins never see Admin Panel.
+    """
+    is_admin = False
+    if config is not None and user_id is not None and hasattr(config, "is_admin"):
+        is_admin = config.is_admin(user_id)
+
+    enable_admin = getattr(config, "enable_admin_panel", True) if config else False
+
+    if is_admin and enable_admin:
+        admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
+        if admin_url:
+            button = MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=admin_url))
+        else:
+            button = MenuButtonCommands()
+    else:
+        button = MenuButtonCommands()
+
+    try:
+        import inspect
+        res = bot.set_chat_menu_button(chat_id=chat_id, menu_button=button)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception as exc:
+        logger.warning("Failed to configure chat menu button for chat %s: %s", chat_id, exc)
+        return False
+
+
+async def configure_global_menu_button(bot: Any) -> bool:
+    """
+    Sets the global default menu button to MenuButtonCommands() for all users.
+    Guarantees that the Admin WebApp is never exposed globally.
+    """
+    try:
+        import inspect
+        res = bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception as exc:
+        logger.warning("Failed to configure global default menu button: %s", exc)
+        return False
 
 
 def get_admin_webapp_button(url: str, lang: str = "en") -> InlineKeyboardButton:
