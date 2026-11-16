@@ -73,8 +73,8 @@ export function UsersPage() {
       });
 
       if (res.ok) {
-        setUsers(res.users || []);
-        setTotal(res.total || 0);
+        setUsers(Array.isArray(res.users) ? res.users : []);
+        setTotal(typeof res.total === 'number' ? res.total : 0);
       } else {
         setError(res.message || 'Failed to retrieve users.');
       }
@@ -120,13 +120,13 @@ export function UsersPage() {
     try {
       if (tab === 'orders') {
         const res = await usersApi.getOrders(userId, 30);
-        if (res.ok) setUserOrders(res.orders || []);
+        if (res.ok) setUserOrders(Array.isArray(res.orders) ? res.orders : []);
       } else if (tab === 'withdrawals') {
         const res = await usersApi.getWithdrawals(userId, 30);
-        if (res.ok) setUserWithdrawals(res.withdrawals || []);
+        if (res.ok) setUserWithdrawals(Array.isArray(res.withdrawals) ? res.withdrawals : []);
       } else if (tab === 'transactions') {
         const res = await usersApi.getTransactions(userId, 30);
-        if (res.ok) setUserTransactions(res.transactions || []);
+        if (res.ok) setUserTransactions(Array.isArray(res.transactions) ? res.transactions : []);
       }
     } catch (err) {
       console.error('Failed to load sub-history:', err);
@@ -249,7 +249,7 @@ export function UsersPage() {
           <div className="py-16 flex justify-center">
             <LoadingSpinner size="lg" text="Loading users from database..." />
           </div>
-        ) : users.length === 0 ? (
+        ) : (!Array.isArray(users) || users.length === 0) ? (
           <EmptyState
             title="No users found"
             description={searchTerm ? `No users matched "${searchTerm}".` : 'No users in this standing.'}

@@ -361,8 +361,11 @@ export const dashboardApi = {
     return apiClient(`/api/admin/overview${buildQuery({ period })}`);
   },
 
-  async getCharts(days = 7) {
-    return apiClient(`/api/admin/charts${buildQuery({ days })}`);
+  async getCharts(periodOrDays = 7) {
+    const params = typeof periodOrDays === 'number'
+      ? { days: periodOrDays, period: `${periodOrDays}d` }
+      : { period: periodOrDays };
+    return apiClient(`/api/admin/charts${buildQuery(params)}`);
   },
 
   async getRecentActivity(limit = 10) {

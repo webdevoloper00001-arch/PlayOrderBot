@@ -66,8 +66,8 @@ export function WithdrawalsPage() {
       });
 
       if (res.ok) {
-        setWithdrawals(res.withdrawals || []);
-        setTotal(res.total || 0);
+        setWithdrawals(Array.isArray(res.withdrawals) ? res.withdrawals : []);
+        setTotal(typeof res.total === 'number' ? res.total : 0);
       } else {
         setError(res.message || 'Failed to retrieve withdrawals.');
       }
@@ -276,7 +276,7 @@ export function WithdrawalsPage() {
           <div className="py-16 flex justify-center">
             <LoadingSpinner size="lg" text="Retrieving payout requests from database..." />
           </div>
-        ) : withdrawals.length === 0 ? (
+        ) : (!Array.isArray(withdrawals) || withdrawals.length === 0) ? (
           <EmptyState
             title="No withdrawals found"
             description={searchTerm ? `No withdrawals matched "${searchTerm}".` : 'No payout requests in this queue.'}

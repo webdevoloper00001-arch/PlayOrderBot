@@ -57,6 +57,16 @@ from app.services.order_service import parse_purchase_datetime, check_order_expi
 
 logger = logging.getLogger("PlayOrderBot.AdminAPI")
 
+def _safe_json_dumps(obj: Any) -> bytes:
+    """Safe JSON encoder that serializes datetime, Firestore timestamps, and Decimals cleanly."""
+    def _default(o: Any) -> Any:
+        if hasattr(o, "isoformat"):
+            return o.isoformat()
+        if isinstance(o, Decimal):
+            return float(o)
+        return str(o)
+    return json.dumps(obj, default=_default).encode("utf-8")
+
 # Freshness window constraints (in seconds)
 MAX_INIT_DATA_AGE_SECONDS = 300       # 5 minutes
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 30    # 30 seconds NTP tolerance
@@ -2832,6 +2842,13 @@ def handle_admin_api_request(
             bypass_cache=bypass_cache,
             now_ts=now_ts,
         )
+        if isinstance(overview_data, dict) and overview_data.get("success") is False:
+            return 503, base_headers, json.dumps({
+                "ok": False,
+                "success": False,
+                "error": overview_data.get("error", "database_unavailable"),
+                "message": overview_data.get("message", "Database service unavailable."),
+            }).encode("utf-8")
         kpis = overview_data.get("kpis", {})
         norm_overview = {
             "dau": kpis.get("active_users_dau", 0),
@@ -2860,7 +2877,9 @@ def handle_admin_api_request(
         return 200, base_headers, json.dumps(resp).encode("utf-8")
 
     if section == "charts" and norm_method == "GET":
-        period = query_params.get("period", ["7d"])[0]
+        raw_period = query_params.get("period", [None])[0]
+        raw_days = query_params.get("days", [None])[0]
+        period = raw_period or (f"{raw_days}d" if raw_days else "7d")
         start_date = query_params.get("start_date", [None])[0] or query_params.get("startDate", [None])[0]
         end_date = query_params.get("end_date", [None])[0] or query_params.get("endDate", [None])[0]
         dash_svc = get_dashboard_service(repo)
@@ -2870,6 +2889,19 @@ def handle_admin_api_request(
             end_date=end_date,
             now_ts=now_ts,
         )
+        if isinstance(charts_data, dict) and charts_data.get("success") is False:
+            return 503, base_headers, json.dumps({
+                "ok": False,
+                "success": False,
+                "error": charts_data.get("error", "database_unavailable"),
+                "message": charts_data.get("message", "Database service unavailable."),
+            }).encode("utf-8")
+        if isinstance(charts_data, dict) and "datasets" in charts_data and isinstance(charts_data["datasets"], dict):
+            ds = charts_data["datasets"]
+            if "order_volume_bdt" not in ds and "disbursements_bdt" in ds:
+                ds["order_volume_bdt"] = list(ds["disbursements_bdt"])
+            if "disbursements_bdt" not in ds and "order_volume_bdt" in ds:
+                ds["disbursements_bdt"] = list(ds["order_volume_bdt"])
         resp = {
             "success": True,
             "charts": charts_data,
@@ -2877,7 +2909,7 @@ def handle_admin_api_request(
         }
         return 200, base_headers, json.dumps(resp).encode("utf-8")
 
-    if section == "recent-activity" and norm_method == "GET":
+    if section in ("recent-activity", "activity") and norm_method == "GET":
         try:
             limit = int(query_params.get("limit", [15])[0])
         except (ValueError, TypeError):
@@ -2915,13 +2947,13 @@ def handle_admin_api_request(
             return (
                 200,
                 base_headers,
-                json.dumps({
+                _safe_json_dumps({
                     "success": True,
                     "orders": orders_list,
                     "total": total,
                     "limit": limit,
                     "offset": offset,
-                }).encode("utf-8"),
+                }),
             )
 
         # GET /api/admin/orders/{order_code} — Order details
@@ -3152,13 +3184,13 @@ def handle_admin_api_request(
             return (
                 200,
                 base_headers,
-                json.dumps({
+                _safe_json_dumps({
                     "success": True,
                     "users": augmented_users,
                     "total": total,
                     "limit": limit,
                     "offset": offset,
-                }).encode("utf-8"),
+                }),
             )
 
         # User-specific endpoints
@@ -3334,13 +3366,13 @@ def handle_admin_api_request(
             return (
                 200,
                 base_headers,
-                json.dumps({
+                _safe_json_dumps({
                     "success": True,
                     "withdrawals": withdrawals_list,
                     "total": total,
                     "limit": limit,
                     "offset": offset,
-                }).encode("utf-8"),
+                }),
             )
 
         # GET /api/admin/withdrawals/{payout_code} — Single payout detail

@@ -31,6 +31,7 @@ import { Badge } from '../components/common/Badge';
 import { Button } from '../components/common/Button';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
 import { AlertBanner } from '../components/common/AlertBanner';
+import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { dashboardApi } from '../api/client';
 
 ChartJS.register(
@@ -88,11 +89,13 @@ export function DashboardPage({ onNavigate }) {
   });
 
   const [activities, setActivities] = useState([]);
+  const [chartError, setChartError] = useState(null);
 
   const loadData = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setError(null);
+    setChartError(null);
 
     try {
       const [ovRes, chRes, actRes] = await Promise.all([
@@ -107,8 +110,38 @@ export function DashboardPage({ onNavigate }) {
         setError(ovRes.message || 'Failed to load dashboard overview.');
       }
 
-      if (chRes.ok && chRes.charts) {
-        setCharts(chRes.charts);
+      if (chRes.ok && chRes.charts && typeof chRes.charts === 'object') {
+        setChartError(null);
+        const rawDatasets = chRes.charts.datasets || {};
+        const safeLabels = Array.isArray(chRes.charts.labels) ? chRes.charts.labels : [];
+        setCharts({
+          period: chRes.charts.period || period,
+          labels: safeLabels,
+          datasets: {
+            order_volume_bdt: Array.isArray(rawDatasets.order_volume_bdt)
+              ? rawDatasets.order_volume_bdt
+              : Array.isArray(rawDatasets.disbursements_bdt)
+                ? rawDatasets.disbursements_bdt
+                : [],
+            orders_count: Array.isArray(rawDatasets.orders_count)
+              ? rawDatasets.orders_count
+              : [],
+            dau_count: Array.isArray(rawDatasets.dau_count)
+              ? rawDatasets.dau_count
+              : [],
+            disbursements_bdt: Array.isArray(rawDatasets.disbursements_bdt)
+              ? rawDatasets.disbursements_bdt
+              : [],
+            approved_count: Array.isArray(rawDatasets.approved_count)
+              ? rawDatasets.approved_count
+              : [],
+            rejected_count: Array.isArray(rawDatasets.rejected_count)
+              ? rawDatasets.rejected_count
+              : [],
+          },
+        });
+      } else if (!chRes.ok) {
+        setChartError(chRes.message || 'Unable to load analytics series data.');
       }
 
       if (actRes.ok && Array.isArray(actRes.activities)) {
@@ -126,13 +159,27 @@ export function DashboardPage({ onNavigate }) {
     loadData();
   }, [loadData]);
 
+  const chartLabels = Array.isArray(charts?.labels) && charts.labels.length > 0
+    ? charts.labels
+    : ['No data'];
+
+  const rawVolumeData = charts?.datasets?.order_volume_bdt || charts?.datasets?.disbursements_bdt;
+  const chartVolumeData = Array.isArray(rawVolumeData) && rawVolumeData.length === chartLabels.length
+    ? rawVolumeData.map((v) => (typeof v === 'number' && !isNaN(v) ? v : 0))
+    : chartLabels.map((_, i) => (Array.isArray(rawVolumeData) && typeof rawVolumeData[i] === 'number' ? rawVolumeData[i] : 0));
+
+  const rawOrdersCount = charts?.datasets?.orders_count;
+  const chartOrdersData = Array.isArray(rawOrdersCount) && rawOrdersCount.length === chartLabels.length
+    ? rawOrdersCount.map((v) => (typeof v === 'number' && !isNaN(v) ? v : 0))
+    : chartLabels.map((_, i) => (Array.isArray(rawOrdersCount) && typeof rawOrdersCount[i] === 'number' ? rawOrdersCount[i] : 0));
+
   const chartConfig = {
-    labels: charts.labels.length > 0 ? charts.labels : ['No data'],
+    labels: chartLabels,
     datasets: [
       {
         fill: true,
         label: 'Confirmed Volume (BDT)',
-        data: charts.datasets.order_volume_bdt.length > 0 ? charts.datasets.order_volume_bdt : [0],
+        data: chartVolumeData,
         borderColor: '#4f46e5',
         backgroundColor: 'rgba(79, 70, 229, 0.08)',
         tension: 0.35,
@@ -146,7 +193,7 @@ export function DashboardPage({ onNavigate }) {
       {
         fill: false,
         label: 'Orders Count',
-        data: charts.datasets.orders_count.length > 0 ? charts.datasets.orders_count : [0],
+        data: chartOrdersData,
         borderColor: '#10b981',
         tension: 0.2,
         pointBackgroundColor: '#10b981',
@@ -367,9 +414,27 @@ export function DashboardPage({ onNavigate }) {
                   }
                 />
                 <CardBody className="p-5 flex-1 min-h-[300px]">
-                  <div className="h-72 w-full">
-                    <Line data={chartConfig} options={chartOptions} />
-                  </div>
+                  {chartError ? (
+                    <div className="h-72 w-full flex flex-col items-center justify-center p-4 text-center">
+                      <AlertCircle className="w-8 h-8 text-amber-500 mb-2" />
+                      <p className="text-xs font-semibold text-slate-700">Analytics Trend Unavailable</p>
+                      <p className="text-[11px] text-slate-400 mt-1 max-w-sm">{chartError}</p>
+                    </div>
+                  ) : (
+                    <ErrorBoundary
+                      fallback={(err) => (
+                        <div className="h-72 w-full flex flex-col items-center justify-center p-4 text-center">
+                          <AlertCircle className="w-8 h-8 text-amber-500 mb-2" />
+                          <p className="text-xs font-semibold text-slate-700">Analytics Trend Unavailable</p>
+                          <p className="text-[11px] text-slate-400 mt-1 max-w-sm">{err?.message || 'Unable to render volume velocity chart.'}</p>
+                        </div>
+                      )}
+                    >
+                      <div className="h-72 w-full">
+                        <Line data={chartConfig} options={chartOptions} />
+                      </div>
+                    </ErrorBoundary>
+                  )}
                 </CardBody>
               </Card>
             </div>
@@ -392,7 +457,7 @@ export function DashboardPage({ onNavigate }) {
                 />
                 <CardBody className="p-4 flex-1 overflow-y-auto max-h-[380px]">
                   <div className="space-y-3">
-                    {activities.length > 0 ? (
+                    {Array.isArray(activities) && activities.length > 0 ? (
                       activities.map((act) => (
                         <div
                           key={act.id}

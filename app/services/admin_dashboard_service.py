@@ -460,6 +460,7 @@ class AdminDashboardService:
             cur_day += timedelta(days=1)
 
         daily_orders: Dict[str, int] = {d: 0 for d in day_labels}
+        daily_order_volume_bdt: Dict[str, float] = {d: 0.0 for d in day_labels}
         daily_dau_sets: Dict[str, Set[int]] = {d: set() for d in day_labels}
         daily_payouts_bdt: Dict[str, float] = {d: 0.0 for d in day_labels}
         daily_gpc: Dict[str, int] = {d: 0 for d in day_labels}
@@ -467,7 +468,14 @@ class AdminDashboardService:
         daily_approved: Dict[str, int] = {d: 0 for d in day_labels}
         daily_rejected: Dict[str, int] = {d: 0 for d in day_labels}
 
+        seen_order_ids: Set[str] = set()
         for o in orders:
+            oid = str(o.get("order_code") or o.get("order_id") or o.get("id") or "")
+            if oid:
+                if oid in seen_order_ids:
+                    continue
+                seen_order_ids.add(oid)
+
             o_dt = parse_iso_or_sql_dt(o.get("created_at"))
             if not o_dt or o_dt > ref_now or not (start_utc <= o_dt <= end_utc):
                 continue
@@ -487,13 +495,35 @@ class AdminDashboardService:
                 elif item_type == "COUPON":
                     daily_coupon[d_str] += 1
 
-                status = str(o.get("submission_status") or "").upper()
-                if status == "APPROVED":
+                status = str(o.get("submission_status") or o.get("status") or "").upper()
+                if status in ("APPROVED", "COMPLETED"):
                     daily_approved[d_str] += 1
-                elif status == "REJECTED":
+                    try:
+                        amt_bdt = Decimal("0.0")
+                        if o.get("reward_amount_bdt") is not None:
+                            amt_bdt = Decimal(str(o.get("reward_amount_bdt")))
+                        elif o.get("amount_bdt") is not None:
+                            amt_bdt = Decimal(str(o.get("amount_bdt")))
+                        elif o.get("reward_amount_minor") is not None:
+                            amt_bdt = Decimal(str(o.get("reward_amount_minor"))) / Decimal("100")
+                        elif o.get("reward_amount_paisa") is not None:
+                            amt_bdt = Decimal(str(o.get("reward_amount_paisa"))) / Decimal("100")
+                        elif o.get("amount_minor") is not None:
+                            amt_bdt = Decimal(str(o.get("amount_minor"))) / Decimal("100")
+                        daily_order_volume_bdt[d_str] = round(float(Decimal(str(daily_order_volume_bdt[d_str])) + amt_bdt), 2)
+                    except Exception:
+                        pass
+                elif status in ("REJECTED", "CANCELLED"):
                     daily_rejected[d_str] += 1
 
+        seen_withdrawal_ids: Set[str] = set()
         for w in withdrawals:
+            wid = str(w.get("withdrawal_id") or w.get("payout_id") or w.get("id") or "")
+            if wid:
+                if wid in seen_withdrawal_ids:
+                    continue
+                seen_withdrawal_ids.add(wid)
+
             if (w.get("status") or "").upper() != "PAID":
                 continue
             w_dt = parse_iso_or_sql_dt(w.get("reviewed_at")) or parse_iso_or_sql_dt(w.get("created_at"))
@@ -509,6 +539,7 @@ class AdminDashboardService:
             "period": norm_period,
             "labels": day_labels,
             "datasets": {
+                "order_volume_bdt": [daily_order_volume_bdt[d] for d in day_labels],
                 "orders_count": [daily_orders[d] for d in day_labels],
                 "dau_count": [len(daily_dau_sets[d]) for d in day_labels],
                 "disbursements_bdt": [daily_payouts_bdt[d] for d in day_labels],

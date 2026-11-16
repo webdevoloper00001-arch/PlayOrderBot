@@ -67,8 +67,8 @@ export function OrdersPage() {
       });
 
       if (res.ok) {
-        setOrders(res.orders || []);
-        setTotal(res.total || 0);
+        setOrders(Array.isArray(res.orders) ? res.orders : []);
+        setTotal(typeof res.total === 'number' ? res.total : 0);
       } else {
         setError(res.message || 'Failed to retrieve orders from database.');
       }
@@ -307,7 +307,7 @@ export function OrdersPage() {
           <div className="py-16 flex justify-center">
             <LoadingSpinner size="lg" text="Querying orders from database..." />
           </div>
-        ) : orders.length === 0 ? (
+        ) : (!Array.isArray(orders) || orders.length === 0) ? (
           <EmptyState
             title="No orders found"
             description={searchTerm ? `No orders matched search term "${searchTerm}".` : 'No orders in this category.'}
