@@ -16,6 +16,7 @@ import sys
 from typing import Any, Optional
 from dotenv import load_dotenv
 from telegram import Update
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -45,6 +46,7 @@ from app.handlers.common import (
     language_handler,
     cancel_handler,
     callback_router,
+    admin_command_handler,
 )
 from app.health_server import start_health_server, stop_health_server
 from app.handlers.user_handlers import (
@@ -188,14 +190,47 @@ def create_application(
     audit_service = AuditService(db, firestore_repo=firestore_repo)
     support_service = SupportService(db, firestore_repo=firestore_repo)
 
+    # Configure resilient HTTP request timeouts for Telegram Bot API
+    request = HTTPXRequest(
+        connect_timeout=getattr(app_config, "telegram_connect_timeout", 15.0),
+        read_timeout=getattr(app_config, "telegram_read_timeout", 20.0),
+        write_timeout=getattr(app_config, "telegram_write_timeout", 20.0),
+        pool_timeout=getattr(app_config, "telegram_pool_timeout", 10.0),
+    )
+
     # Build Application (webhook mode disables Updater background loop)
-    builder = Application.builder().token(app_config.bot_token)
+    builder = Application.builder().token(app_config.bot_token).request(request)
     if firestore_repo is not None:
         from app.database.bot_persistence import FirestoreBotPersistence
 
         builder = builder.persistence(FirestoreBotPersistence(firestore_repo))
     if is_webhook:
         builder = builder.updater(None)
+
+    async def _on_startup_post_init(app: Application) -> None:
+        """Configures Telegram menu buttons upon application startup."""
+        try:
+            from app.handlers.keyboards import configure_global_menu_button, configure_chat_menu_button
+            cfg = app.bot_data.get("config")
+            # 1. Global default: MenuButtonCommands
+            await configure_global_menu_button(app.bot)
+            # 2. Per-chat admin menu button for all authorized administrators
+            if cfg and getattr(cfg, "admin_ids", None):
+                for admin_id in cfg.admin_ids:
+                    try:
+                        await configure_chat_menu_button(
+                            bot=app.bot,
+                            chat_id=admin_id,
+                            user_id=admin_id,
+                            config=cfg,
+                        )
+                        logger.info("Startup admin menu button configured for admin %s", admin_id)
+                    except Exception as err:
+                        logger.warning("Failed setting startup menu button for admin %s: %s", admin_id, err)
+        except Exception as exc:
+            logger.warning("Error in post_init startup menu button configuration: %s", exc)
+
+    builder.post_init(_on_startup_post_init)
     application = builder.build()
 
     # Dependency Injection into bot_data
@@ -279,6 +314,7 @@ def create_application(
     application.add_handler(CommandHandler("help", help_handler))
     application.add_handler(CommandHandler("menu", menu_handler))
     application.add_handler(CommandHandler("language", language_handler))
+    application.add_handler(CommandHandler("admin", admin_command_handler))
     application.add_handler(CommandHandler("cancel", cancel_handler))
 
     # 4. Central Callback Router & Reference UI Text Message Router
@@ -323,7 +359,7 @@ def main() -> None:
 
     logger.info("PlayOrderBot successfully initialized. Starting polling loop...")
     try:
-        application.run_polling(allowed_updates=Update.ALL_TYPES)
+        application.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=3)
     finally:
         if health_server:
             stop_health_server(health_server)

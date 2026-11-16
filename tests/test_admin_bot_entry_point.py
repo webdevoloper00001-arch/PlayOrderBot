@@ -49,7 +49,8 @@ from app.handlers.keyboards import (
     configure_chat_menu_button,
     configure_global_menu_button,
 )
-from app.handlers.common import start_handler, menu_handler, callback_router
+from app.handlers.common import start_handler, menu_handler, callback_router, admin_command_handler
+from app.webhook import _configure_startup_menu_buttons
 from app.handlers.admin_api import (
     verify_telegram_webapp_init_data,
     TelegramSignatureError,
@@ -410,6 +411,164 @@ class TestAdminPersistentMenuButton(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(btn_reg, MenuButtonCommands)
 
         self.assertEqual(msg_reg.reply_text.call_count, 1)
+
+    # 12. /admin command handler configures menu button and sends inline WebApp button for admin
+    async def test_12_admin_command_handler_authorized_admin(self):
+        """Admin running /admin gets persistent MenuButtonWebApp AND an inline WebApp button for 1-click access."""
+        update = MagicMock()
+        user = MagicMock()
+        user.id = self.admin_id
+        update.effective_user = user
+        chat = MagicMock()
+        chat.id = self.admin_id
+        update.effective_chat = chat
+        msg = AsyncMock()
+        update.effective_message = msg
+
+        ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
+        ctx.bot = AsyncMock()
+        ctx.bot_data = {"config": self.cfg}
+        ctx.user_data = {"lang": "en"}
+
+        await admin_command_handler(update, ctx)
+
+        # 1. Menu button configured
+        ctx.bot.set_chat_menu_button.assert_called_once()
+        _, kwargs = ctx.bot.set_chat_menu_button.call_args
+        self.assertEqual(kwargs.get("chat_id"), self.admin_id)
+        btn = kwargs.get("menu_button")
+        self.assertIsInstance(btn, MenuButtonWebApp)
+        self.assertEqual(btn.text, "Admin Panel")
+
+        # 2. Reply message sent with inline WebApp button
+        msg.reply_text.assert_called_once()
+        sent_args, sent_kwargs = msg.reply_text.call_args
+        self.assertIn("Admin Control Center", sent_args[0])
+        reply_markup = sent_kwargs.get("reply_markup")
+        self.assertIsInstance(reply_markup, InlineKeyboardMarkup)
+        inline_btn = reply_markup.inline_keyboard[0][0]
+        self.assertIsNotNone(inline_btn.web_app)
+        self.assertEqual(inline_btn.web_app.url, self.admin_url)
+
+    # 13. /admin command handler denies access to non-admin
+    async def test_13_admin_command_handler_non_admin_denied(self):
+        """Non-admin running /admin gets MenuButtonCommands and Access Denied message; no WebApp button exposed."""
+        update = MagicMock()
+        user = MagicMock()
+        user.id = self.non_admin_id
+        update.effective_user = user
+        chat = MagicMock()
+        chat.id = self.non_admin_id
+        update.effective_chat = chat
+        msg = AsyncMock()
+        update.effective_message = msg
+
+        ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
+        ctx.bot = AsyncMock()
+        ctx.bot_data = {"config": self.cfg}
+        ctx.user_data = {"lang": "en"}
+
+        await admin_command_handler(update, ctx)
+
+        # 1. Menu button configured to MenuButtonCommands
+        ctx.bot.set_chat_menu_button.assert_called_once()
+        _, kwargs = ctx.bot.set_chat_menu_button.call_args
+        self.assertEqual(kwargs.get("chat_id"), self.non_admin_id)
+        btn = kwargs.get("menu_button")
+        self.assertIsInstance(btn, MenuButtonCommands)
+
+        # 2. Access Denied message sent without inline WebApp keyboard
+        msg.reply_text.assert_called_once()
+        sent_args, sent_kwargs = msg.reply_text.call_args
+        self.assertIn("Access Denied", sent_args[0])
+        self.assertIsNone(sent_kwargs.get("reply_markup"))
+
+    # 14. Startup menu button configuration
+    async def test_14_configure_startup_menu_buttons(self):
+        """_configure_startup_menu_buttons sets global commands button and per-chat WebApp for admins."""
+        app = MagicMock()
+        app.bot = AsyncMock()
+        app.bot_data = {"config": self.cfg}
+
+        await _configure_startup_menu_buttons(app)
+
+        # Global call (no chat_id) + admin call (chat_id=self.admin_id)
+        self.assertEqual(app.bot.set_chat_menu_button.call_count, 2)
+        call_0 = app.bot.set_chat_menu_button.call_args_list[0]
+        self.assertIsInstance(call_0.kwargs.get("menu_button"), MenuButtonCommands)
+        self.assertIsNone(call_0.kwargs.get("chat_id"))
+
+        call_1 = app.bot.set_chat_menu_button.call_args_list[1]
+        self.assertEqual(call_1.kwargs.get("chat_id"), self.admin_id)
+        self.assertIsInstance(call_1.kwargs.get("menu_button"), MenuButtonWebApp)
+
+    # 15. URL sanitizer handles quoted strings and whitespace
+    def test_15_validate_admin_webapp_url_strips_quotes_and_whitespace(self):
+        """validate_admin_webapp_url properly strips quotes and whitespace."""
+        url_single_quotes = " 'https://playorderbot-83v8.onrender.com/admin' "
+        url_double_quotes = ' "https://playorderbot-83v8.onrender.com/admin" '
+
+        self.assertEqual(validate_admin_webapp_url(url_single_quotes), "https://playorderbot-83v8.onrender.com/admin")
+        self.assertEqual(validate_admin_webapp_url(url_double_quotes), "https://playorderbot-83v8.onrender.com/admin")
+
+    # 16. is_admin handles string and int types
+    def test_16_is_admin_handles_strings_and_ints(self):
+        """is_admin works whether passed int, string representation, or invalid value."""
+        self.assertTrue(self.cfg.is_admin(self.admin_id))
+        self.assertTrue(self.cfg.is_admin(str(self.admin_id)))
+        self.assertFalse(self.cfg.is_admin(self.non_admin_id))
+        self.assertFalse(self.cfg.is_admin(str(self.non_admin_id)))
+        self.assertFalse(self.cfg.is_admin("not-an-int"))
+        self.assertFalse(self.cfg.is_admin(None))
+
+    # 17. start_handler configures menu button even if channel guard prompts
+    async def test_17_start_handler_configures_menu_button_even_if_channel_guard_prompts(self):
+        """start_handler configures chat menu button prior to channel guard returning."""
+        update = MagicMock()
+        user = MagicMock()
+        user.id = self.admin_id
+        user.username = "admin"
+        user.first_name = "Admin"
+        update.effective_user = user
+        chat = MagicMock()
+        chat.id = self.admin_id
+        update.effective_chat = chat
+        msg = AsyncMock()
+        update.effective_message = msg
+
+        mock_user_service = MagicMock()
+        mock_user_service.get_or_create_user.return_value = {
+            "telegram_id": self.admin_id,
+            "language": "en",
+            "is_new": False,
+            "language_selected": 1,
+        }
+
+        # Channel service reports user is NOT a member
+        mock_channel_service = MagicMock()
+        mock_channel_service.check_membership = AsyncMock(return_value=(False, "not_member"))
+        mock_channel_service.channel_url = "https://t.me/test_channel"
+
+        ctx = MagicMock(spec=ContextTypes.DEFAULT_TYPE)
+        ctx.bot = AsyncMock()
+        ctx.bot_data = {
+            "config": self.cfg,
+            "user_service": mock_user_service,
+            "channel_service": mock_channel_service,
+        }
+        ctx.user_data = {}
+        ctx.args = []
+
+        with patch("app.handlers.channel_guard.send_channel_join_prompt", new=AsyncMock()):
+            await start_handler(update, ctx)
+
+        # Verify chat menu button was configured despite channel guard triggering
+        ctx.bot.set_chat_menu_button.assert_called_once()
+        _, kwargs = ctx.bot.set_chat_menu_button.call_args
+        self.assertEqual(kwargs.get("chat_id"), self.admin_id)
+        btn = kwargs.get("menu_button")
+        self.assertIsInstance(btn, MenuButtonWebApp)
+        self.assertEqual(btn.text, "Admin Panel")
 
 
 if __name__ == "__main__":

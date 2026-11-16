@@ -16,16 +16,216 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import logging
+import mimetypes
 import os
 import signal
 import threading
 from typing import Any, Dict, Mapping, Optional, Tuple
+import urllib.parse
 
+import httpx
+import telegram.error
 from telegram import Update
 
 logger = logging.getLogger("PlayOrderBot.Webhook")
 
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
+
+ADMIN_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' https://telegram.org; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https://telegram.org https://t.me; "
+    "connect-src 'self'; "
+    "frame-ancestors https://web.telegram.org https://*.telegram.org; "
+    "object-src 'none'; "
+    "base-uri 'self';"
+)
+
+STATIC_MIME_TYPES: Dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def get_frontend_dist_dir() -> str:
+    """Returns absolute path to frontend dist directory (configurable via ADMIN_WEB_DIST_DIR)."""
+    override = os.getenv("ADMIN_WEB_DIST_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    return os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "web", "dist"))
+
+
+def _safe_resolve_asset_path(assets_dir: str, rel_path: str) -> Optional[str]:
+    """
+    Safely resolves a relative asset path within assets_dir, preventing path traversal attacks.
+    Returns the absolute path if valid and strictly within assets_dir, or None if traversal detected.
+    """
+    unquoted = urllib.parse.unquote(rel_path.lstrip("/"))
+    if "\x00" in unquoted or not unquoted:
+        return None
+    # Block drive letters on Windows (e.g., C:...)
+    drive, _ = os.path.splitdrive(unquoted)
+    if drive:
+        return None
+
+    target_path = os.path.abspath(os.path.join(assets_dir, unquoted))
+    try:
+        common = os.path.commonpath([assets_dir, target_path])
+    except (ValueError, Exception):
+        return None
+
+    if common != assets_dir or target_path == assets_dir:
+        return None
+    return target_path
+
+
+def _serve_admin_static_asset(
+    rel_path: str,
+    method: str,
+    base_headers: Dict[str, str],
+) -> Tuple[int, Dict[str, str], bytes]:
+    """
+    Serves static frontend assets under /admin/assets/* with immutable caching and traversal protection.
+    """
+    assets_dir = os.path.abspath(os.path.join(get_frontend_dist_dir(), "assets"))
+    target_path = _safe_resolve_asset_path(assets_dir, rel_path)
+    if target_path is None:
+        logger.warning("Blocked invalid or traversal static asset path: %s", rel_path)
+        return (
+            403,
+            base_headers,
+            b"" if method == "HEAD" else json.dumps({"error": "forbidden", "message": "Access denied"}).encode("utf-8"),
+        )
+
+    if not os.path.isfile(target_path):
+        return (
+            404,
+            base_headers,
+            b"" if method == "HEAD" else json.dumps({"error": "not_found"}).encode("utf-8"),
+        )
+
+    ext = os.path.splitext(target_path)[1].lower()
+    content_type = STATIC_MIME_TYPES.get(ext)
+    if not content_type:
+        guessed, _ = mimetypes.guess_type(target_path)
+        content_type = guessed or "application/octet-stream"
+
+    asset_headers = {
+        "Content-Type": content_type,
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    if method == "HEAD":
+        return 200, asset_headers, b""
+
+    try:
+        with open(target_path, "rb") as f:
+            content = f.read()
+        return 200, asset_headers, content
+    except OSError as exc:
+        logger.error("Failed to read static asset %s: %s", target_path, exc)
+        return (
+            500,
+            base_headers,
+            json.dumps({"error": "read_error"}).encode("utf-8"),
+        )
+
+
+def _serve_admin_spa_fallback(
+    method: str,
+    base_headers: Dict[str, str],
+) -> Tuple[int, Dict[str, str], bytes]:
+    """
+    Serves web/dist/index.html for any SPA admin route with strict security headers.
+    """
+    spa_headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Content-Security-Policy": ADMIN_CSP_HEADER,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+    }
+    index_path = os.path.join(get_frontend_dist_dir(), "index.html")
+    if not os.path.isfile(index_path):
+        return (
+            404,
+            base_headers,
+            b"" if method == "HEAD" else json.dumps({
+                "error": "frontend_not_built",
+                "message": "Admin frontend build not found.",
+            }).encode("utf-8"),
+        )
+
+    if method == "HEAD":
+        return 200, spa_headers, b""
+
+    try:
+        with open(index_path, "rb") as f:
+            content = f.read()
+        return 200, spa_headers, content
+    except OSError as exc:
+        logger.error("Failed to read index.html at %s: %s", index_path, exc)
+        return (
+            500,
+            base_headers,
+            json.dumps({"error": "read_error"}).encode("utf-8"),
+        )
+
+
+def dispatch_admin_api_request(
+    method: str,
+    path: str,
+    headers: Mapping[str, str],
+    body_bytes: bytes,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """
+    Ingress boundary routing /api/admin/* requests to the Admin API dispatcher.
+    Prepares a clean boundary for TMA authentication and dashboard APIs.
+    """
+    base_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+    }
+    try:
+        from app.handlers.admin_api import handle_admin_api_request
+
+        status, resp_headers, body = handle_admin_api_request(method, path, headers, body_bytes)
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        out_headers = dict(resp_headers)
+        if "X-Content-Type-Options" not in out_headers:
+            out_headers["X-Content-Type-Options"] = "nosniff"
+        return status, out_headers, body
+    except (ImportError, AttributeError):
+        logger.warning(
+            "Admin API request to '%s' received, but app.handlers.admin_api is not implemented yet.",
+            path,
+        )
+        return (
+            501,
+            base_headers,
+            json.dumps({
+                "error": "not_implemented",
+                "message": "Admin API module is not yet implemented (Phase 2+).",
+            }).encode("utf-8"),
+        )
 
 
 def get_webhook_lease_seconds(default: int = 65) -> int:
@@ -199,6 +399,84 @@ def get_webhook_repository() -> Optional[Any]:
         return _firestore_repo
 
 
+async def _initialize_application_with_retry(
+    app: Any,
+    max_attempts: int = 3,
+    initial_delay: float = 2.0,
+) -> None:
+    """
+    Initializes Application with bounded retries for transient network/timeout errors.
+    Does NOT catch InvalidToken or other authentication/configuration errors.
+    Retries on the exact same Application instance without recreating pools.
+    """
+    transient_errors = (
+        telegram.error.TimedOut,
+        telegram.error.NetworkError,
+        httpx.TimeoutException,
+        httpx.NetworkError,
+    )
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await app.initialize()
+            if attempt > 1:
+                logger.info(
+                    "Telegram Application initialized successfully on attempt %d/%d.",
+                    attempt,
+                    max_attempts,
+                )
+            return
+        except transient_errors as exc:
+            if attempt >= max_attempts:
+                logger.error(
+                    "Telegram Application initialization failed after %d attempts: %s (%s)",
+                    max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise
+            delay = initial_delay * attempt
+            logger.warning(
+                "Telegram Application initialization attempt %d/%d encountered transient %s (%s); retrying in %.1fs...",
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+                exc,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+
+async def _configure_startup_menu_buttons(app: Any) -> None:
+    """
+    Configures Telegram menu buttons at server startup:
+    1. Sets global default menu button to MenuButtonCommands() (protects non-admins).
+    2. Configures MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=...))
+       per-chat for every admin in config.admin_ids.
+    """
+    try:
+        from app.handlers.keyboards import configure_global_menu_button, configure_chat_menu_button
+        cfg = app.bot_data.get("config") if hasattr(app, "bot_data") else None
+
+        # 1. Global default: MenuButtonCommands
+        await configure_global_menu_button(app.bot)
+
+        # 2. Per-chat admin menu button
+        if cfg and getattr(cfg, "admin_ids", None):
+            for admin_id in cfg.admin_ids:
+                try:
+                    await configure_chat_menu_button(
+                        bot=app.bot,
+                        chat_id=admin_id,
+                        user_id=admin_id,
+                        config=cfg,
+                    )
+                    logger.info("Startup admin menu button configured for admin %s", admin_id)
+                except Exception as ex:
+                    logger.warning("Could not set startup menu button for admin %s: %s", admin_id, ex)
+    except Exception as exc:
+        logger.warning("Error running _configure_startup_menu_buttons: %s", exc)
+
+
 def get_webhook_application() -> Any:
     """Builds and initializes the shared webhook-mode Telegram Application."""
     global _bot_app
@@ -208,11 +486,13 @@ def get_webhook_application() -> Any:
 
             repo = get_webhook_repository()
             app = create_application(firestore_repo=repo, is_webhook=True)
-            _run_coro(app.initialize())
+            _run_coro(_initialize_application_with_retry(app), timeout=90.0)
+            _run_coro(_configure_startup_menu_buttons(app), timeout=30.0)
             _bot_app = app
             logger.info("Initialized PlayOrderBot webhook Application (firestore=%s).", repo is not None)
         elif not getattr(_bot_app, "_initialized", False):
-            _run_coro(_bot_app.initialize())
+            _run_coro(_initialize_application_with_retry(_bot_app), timeout=90.0)
+            _run_coro(_configure_startup_menu_buttons(_bot_app), timeout=30.0)
         return _bot_app
 
 
@@ -276,6 +556,25 @@ async def _process_update_with_persistence(app: Any, update: Update) -> None:
                 await fl_res
 
 
+def _is_feature_enabled(feature_name: str, default: bool = True) -> bool:
+    """Safely checks feature flag using bot_data config if available, or env var."""
+    global _bot_app
+    if _bot_app is not None and getattr(_bot_app, "bot_data", None):
+        cfg = _bot_app.bot_data.get("config")
+        if cfg and hasattr(cfg, "is_feature_enabled"):
+            return cfg.is_feature_enabled(feature_name)
+    raw = os.getenv(feature_name)
+    if raw is None:
+        raw = os.getenv(f"ENABLE_{feature_name}")
+    if raw is None:
+        raw = os.getenv(feature_name.upper())
+    if raw is None:
+        raw = os.getenv(f"ENABLE_{feature_name.upper()}")
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on", "enable", "enabled")
+
+
 def handle_webhook_request(
     method: str,
     path: str,
@@ -294,9 +593,60 @@ def handle_webhook_request(
         "Cache-Control": "no-cache, no-store, must-revalidate",
     }
 
+    # 1. Health check & status probes
     if norm_method in ("GET", "HEAD"):
         if norm_path in ("/", "/health", "/webhook", "/api/webhook"):
             return 200, base_headers, b"" if norm_method == "HEAD" else HEALTH_JSON
+
+    # 2. Admin API routes (/api/admin or /api/admin/*)
+    if norm_path == "/api/admin" or norm_path.startswith("/api/admin/"):
+        if not _is_feature_enabled("admin_api", default=True):
+            return 404, base_headers, json.dumps({"error": "not_found", "message": "Admin API is disabled."}).encode("utf-8")
+        if norm_method not in ("GET", "POST", "OPTIONS", "HEAD", "PUT", "DELETE"):
+            return 405, base_headers, json.dumps({"error": "method_not_allowed"}).encode("utf-8")
+        return dispatch_admin_api_request(
+            method=norm_method,
+            path=path,
+            headers=headers,
+            body_bytes=body_bytes,
+        )
+
+    # 3. Static frontend assets (/admin/assets/*)
+    if norm_path in ("/admin/assets", "/admin/assets/"):
+        return (
+            404,
+            base_headers,
+            b"" if norm_method == "HEAD" else json.dumps({"error": "not_found"}).encode("utf-8"),
+        )
+
+    if norm_path.startswith("/admin/assets/"):
+        if not _is_feature_enabled("admin_panel", default=True):
+            return 404, base_headers, json.dumps({"error": "not_found", "message": "Admin panel is disabled."}).encode("utf-8")
+        if norm_method not in ("GET", "HEAD"):
+            return 405, base_headers, json.dumps({"error": "method_not_allowed"}).encode("utf-8")
+        return _serve_admin_static_asset(
+            rel_path=norm_path[len("/admin/assets/"):],
+            method=norm_method,
+            base_headers=base_headers,
+        )
+
+    # 4. Admin SPA fallback (/admin or /admin/*)
+    if norm_path == "/admin" or norm_path.startswith("/admin/"):
+        if not _is_feature_enabled("admin_panel", default=True):
+            return 404, base_headers, json.dumps({"error": "not_found", "message": "Admin panel is disabled."}).encode("utf-8")
+        if norm_method not in ("GET", "HEAD"):
+            return 405, base_headers, json.dumps({"error": "method_not_allowed"}).encode("utf-8")
+        return _serve_admin_spa_fallback(
+            method=norm_method,
+            base_headers=base_headers,
+        )
+
+    # 5. Non-GET/HEAD request on /health returns 405
+    if norm_path == "/health":
+        return 405, base_headers, json.dumps({"error": "method_not_allowed"}).encode("utf-8")
+
+    # 6. Telegram Webhook routes
+    if norm_path not in ("/", "/webhook", "/api/webhook"):
         return (
             404,
             base_headers,
@@ -445,6 +795,12 @@ class WebhookHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
 
     def log_message(self, format: str, *args: Any) -> None:
         logger.debug("%s - %s", self.address_string(), format % args)

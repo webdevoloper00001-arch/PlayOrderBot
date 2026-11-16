@@ -235,14 +235,32 @@ async def configure_chat_menu_button(
     is_admin = False
     if config is not None and user_id is not None and hasattr(config, "is_admin"):
         is_admin = config.is_admin(user_id)
+    elif user_id is not None:
+        import os
+        from config import parse_admin_ids
+        env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
+        try:
+            is_admin = int(user_id) in env_admin_ids
+        except (ValueError, TypeError):
+            is_admin = False
 
-    enable_admin = getattr(config, "enable_admin_panel", True) if config else False
+    enable_admin = getattr(config, "enable_admin_panel", True) if config else True
 
     if is_admin and enable_admin:
-        admin_url = validate_admin_webapp_url(getattr(config, "admin_webapp_url", None))
-        if admin_url:
-            button = MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=admin_url))
+        admin_url = None
+        if config is not None:
+            admin_url = getattr(config, "admin_webapp_url", None)
+        if not admin_url:
+            import os
+            admin_url = (os.getenv("ADMIN_WEBAPP_URL") or os.getenv("ADMIN_MINI_APP_URL") or "").strip()
+        validated_url = validate_admin_webapp_url(admin_url)
+        if validated_url:
+            button = MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=validated_url))
         else:
+            logger.warning(
+                "configure_chat_menu_button: admin_webapp_url is missing or invalid (%r); falling back to MenuButtonCommands",
+                admin_url,
+            )
             button = MenuButtonCommands()
     else:
         button = MenuButtonCommands()
@@ -252,6 +270,13 @@ async def configure_chat_menu_button(
         res = bot.set_chat_menu_button(chat_id=chat_id, menu_button=button)
         if inspect.isawaitable(res):
             await res
+        logger.info(
+            "Configured chat menu button for chat %s (user=%s, is_admin=%s, button=%s)",
+            chat_id,
+            user_id,
+            is_admin,
+            type(button).__name__,
+        )
         return True
     except Exception as exc:
         logger.warning("Failed to configure chat menu button for chat %s: %s", chat_id, exc)
@@ -268,6 +293,7 @@ async def configure_global_menu_button(bot: Any) -> bool:
         res = bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         if inspect.isawaitable(res):
             await res
+        logger.info("Successfully configured global default menu button (MenuButtonCommands).")
         return True
     except Exception as exc:
         logger.warning("Failed to configure global default menu button: %s", exc)

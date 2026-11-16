@@ -56,6 +56,10 @@ class AppConfig:
     admin_web_dist_dir: Optional[str] = None
     admin_webapp_url: Optional[str] = None
     firebase_project_id: str = "playorderbot-a371b"
+    telegram_connect_timeout: float = 15.0
+    telegram_read_timeout: float = 20.0
+    telegram_write_timeout: float = 20.0
+    telegram_pool_timeout: float = 10.0
 
     def is_feature_enabled(self, feature_name: str) -> bool:
         """Check whether a specific named feature flag is enabled."""
@@ -72,9 +76,14 @@ class AppConfig:
         object.__setattr__(self, "database_path", self.data_dir / "playorderbot.db")
         object.__setattr__(self, "evidence_dir", self.data_dir / "evidence")
 
-    def is_admin(self, telegram_id: int) -> bool:
-        """Check if a given numeric Telegram ID belongs to an administrator."""
-        return telegram_id in self.admin_ids
+    def is_admin(self, telegram_id: Any) -> bool:
+        """Check if a given numeric or string Telegram ID belongs to an administrator."""
+        if telegram_id is None:
+            return False
+        try:
+            return int(telegram_id) in self.admin_ids
+        except (ValueError, TypeError):
+            return False
 
     @property
     def credential_source(self) -> str:
@@ -146,7 +155,7 @@ def validate_admin_webapp_url(url: Optional[str]) -> Optional[str]:
     """
     if not url or not isinstance(url, str):
         return None
-    cleaned = url.strip()
+    cleaned = url.strip().strip("'\"").strip()
     if not cleaned:
         return None
     try:
@@ -374,6 +383,21 @@ def load_config(env_path: Path | None = None) -> AppConfig:
     admin_webapp_url = validate_admin_webapp_url(raw_admin_webapp)
     firebase_proj = (os.getenv("FIREBASE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or "playorderbot-a371b").strip()
 
+    def _parse_float_env(env_name: str, default: float) -> float:
+        val = os.getenv(env_name)
+        if val is None:
+            return default
+        try:
+            parsed = float(val.strip())
+            return parsed if parsed > 0 else default
+        except ValueError:
+            return default
+
+    tg_connect_timeout = _parse_float_env("TELEGRAM_CONNECT_TIMEOUT", 15.0)
+    tg_read_timeout = _parse_float_env("TELEGRAM_READ_TIMEOUT", 20.0)
+    tg_write_timeout = _parse_float_env("TELEGRAM_WRITE_TIMEOUT", 20.0)
+    tg_pool_timeout = _parse_float_env("TELEGRAM_POOL_TIMEOUT", 10.0)
+
     return AppConfig(
         bot_token=bot_token,
         admin_ids=admin_ids,
@@ -406,5 +430,9 @@ def load_config(env_path: Path | None = None) -> AppConfig:
         admin_web_dist_dir=admin_dist,
         admin_webapp_url=admin_webapp_url,
         firebase_project_id=firebase_proj,
+        telegram_connect_timeout=tg_connect_timeout,
+        telegram_read_timeout=tg_read_timeout,
+        telegram_write_timeout=tg_write_timeout,
+        telegram_pool_timeout=tg_pool_timeout,
     )
 

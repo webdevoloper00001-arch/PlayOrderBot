@@ -95,6 +95,19 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lang = "en"
 
     context.user_data["lang"] = lang
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+
+    # Configure persistent Telegram Bot Menu Button immediately (Admin gets MenuButtonWebApp, normal users get MenuButtonCommands)
+    # Executed prior to channel guard checks so admin menu is configured even if channel membership prompt appears.
+    chat_id = update.effective_chat.id if update and update.effective_chat else (user.id if user else None)
+    if chat_id and context and context.bot:
+        from app.handlers.keyboards import configure_chat_menu_button
+        await configure_chat_menu_button(
+            bot=context.bot,
+            chat_id=chat_id,
+            user_id=user.id if user else None,
+            config=cfg,
+        )
 
     # Channel membership check (defense-in-depth)
     channel_service = context.bot_data.get("channel_service")
@@ -112,8 +125,6 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 )
             return
 
-    cfg = context.bot_data.get("config") if context and context.bot_data else None
-
     # If first time user OR user has not selected a language yet:
     if is_new or not language_selected:
         welcome_text = get_message("onboarding_welcome", "en")
@@ -121,17 +132,6 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     else:
         welcome_text = get_message("welcome", lang, name=user.first_name or "Friend")
         reply_markup = get_reference_reply_keyboard(lang, cfg, user_id=user.id if user else None)
-
-    # Configure persistent Telegram Bot Menu Button (Admin gets MenuButtonWebApp, normal users get MenuButtonCommands)
-    chat_id = update.effective_chat.id if update and update.effective_chat else (user.id if user else None)
-    if chat_id and context and context.bot:
-        from app.handlers.keyboards import configure_chat_menu_button
-        await configure_chat_menu_button(
-            bot=context.bot,
-            chat_id=chat_id,
-            user_id=user.id if user else None,
-            config=cfg,
-        )
 
     if update.effective_message:
         try:
@@ -176,6 +176,85 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.effective_message.reply_text(
             menu_text,
             reply_markup=reply_markup,
+            parse_mode="Markdown",
+        )
+
+
+async def admin_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Handles /admin command.
+    - If user is an authorized administrator:
+      1. Reconfigures persistent chat menu button to MenuButtonWebApp.
+      2. Sends message with inline WebApp button [ 📊 Admin Control Center ] for instant 1-click access
+         (essential for clients like Unigram / Telegram Desktop where composer menu buttons may be cached).
+    - If user is NOT an authorized administrator:
+      1. Configures chat menu button to MenuButtonCommands.
+      2. Sends standard permission denied message without revealing admin routes.
+    """
+    user = update.effective_user
+    chat_id = update.effective_chat.id if update and update.effective_chat else (user.id if user else None)
+    cfg = context.bot_data.get("config") if context and context.bot_data else None
+    lang = get_user_lang(update, context)
+
+    is_admin = False
+    if cfg is not None and user is not None and hasattr(cfg, "is_admin"):
+        is_admin = cfg.is_admin(user.id)
+    elif user is not None:
+        import os
+        from config import parse_admin_ids
+        env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
+        try:
+            is_admin = int(user.id) in env_admin_ids
+        except (ValueError, TypeError):
+            is_admin = False
+
+    from app.handlers.keyboards import (
+        configure_chat_menu_button,
+        get_admin_control_center_inline_keyboard,
+    )
+
+    if chat_id and context and context.bot:
+        await configure_chat_menu_button(
+            bot=context.bot,
+            chat_id=chat_id,
+            user_id=user.id if user else None,
+            config=cfg,
+        )
+
+    if not is_admin:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "⛔ Access Denied: You are not authorized to access the Admin Control Center."
+            )
+        return
+
+    admin_url = None
+    if cfg is not None:
+        admin_url = getattr(cfg, "admin_webapp_url", None)
+    if not admin_url:
+        import os
+        admin_url = (os.getenv("ADMIN_WEBAPP_URL") or os.getenv("ADMIN_MINI_APP_URL") or "").strip()
+
+    from config import validate_admin_webapp_url
+    val_url = validate_admin_webapp_url(admin_url)
+    if not val_url:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "⚠️ Admin Control Center URL is not configured or invalid on the server.\n"
+                "Please check the `ADMIN_WEBAPP_URL` environment setting."
+            )
+        return
+
+    inline_kb = get_admin_control_center_inline_keyboard(val_url, lang=lang)
+    admin_msg = (
+        "👑 *PlayOrderBot Admin Control Center*\n\n"
+        "• Your persistent *Admin Panel* menu button has been configured.\n"
+        "• If your Telegram client (e.g. Unigram / Telegram Desktop) does not show the button beside the message composer immediately, please restart the app or tap the button below:"
+    )
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            admin_msg,
+            reply_markup=inline_kb,
             parse_mode="Markdown",
         )
 

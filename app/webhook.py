@@ -23,6 +23,8 @@ import threading
 from typing import Any, Dict, Mapping, Optional, Tuple
 import urllib.parse
 
+import httpx
+import telegram.error
 from telegram import Update
 
 logger = logging.getLogger("PlayOrderBot.Webhook")
@@ -397,6 +399,84 @@ def get_webhook_repository() -> Optional[Any]:
         return _firestore_repo
 
 
+async def _initialize_application_with_retry(
+    app: Any,
+    max_attempts: int = 3,
+    initial_delay: float = 2.0,
+) -> None:
+    """
+    Initializes Application with bounded retries for transient network/timeout errors.
+    Does NOT catch InvalidToken or other authentication/configuration errors.
+    Retries on the exact same Application instance without recreating pools.
+    """
+    transient_errors = (
+        telegram.error.TimedOut,
+        telegram.error.NetworkError,
+        httpx.TimeoutException,
+        httpx.NetworkError,
+    )
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await app.initialize()
+            if attempt > 1:
+                logger.info(
+                    "Telegram Application initialized successfully on attempt %d/%d.",
+                    attempt,
+                    max_attempts,
+                )
+            return
+        except transient_errors as exc:
+            if attempt >= max_attempts:
+                logger.error(
+                    "Telegram Application initialization failed after %d attempts: %s (%s)",
+                    max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise
+            delay = initial_delay * attempt
+            logger.warning(
+                "Telegram Application initialization attempt %d/%d encountered transient %s (%s); retrying in %.1fs...",
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+                exc,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+
+async def _configure_startup_menu_buttons(app: Any) -> None:
+    """
+    Configures Telegram menu buttons at server startup:
+    1. Sets global default menu button to MenuButtonCommands() (protects non-admins).
+    2. Configures MenuButtonWebApp(text="Admin Panel", web_app=WebAppInfo(url=...))
+       per-chat for every admin in config.admin_ids.
+    """
+    try:
+        from app.handlers.keyboards import configure_global_menu_button, configure_chat_menu_button
+        cfg = app.bot_data.get("config") if hasattr(app, "bot_data") else None
+
+        # 1. Global default: MenuButtonCommands
+        await configure_global_menu_button(app.bot)
+
+        # 2. Per-chat admin menu button
+        if cfg and getattr(cfg, "admin_ids", None):
+            for admin_id in cfg.admin_ids:
+                try:
+                    await configure_chat_menu_button(
+                        bot=app.bot,
+                        chat_id=admin_id,
+                        user_id=admin_id,
+                        config=cfg,
+                    )
+                    logger.info("Startup admin menu button configured for admin %s", admin_id)
+                except Exception as ex:
+                    logger.warning("Could not set startup menu button for admin %s: %s", admin_id, ex)
+    except Exception as exc:
+        logger.warning("Error running _configure_startup_menu_buttons: %s", exc)
+
+
 def get_webhook_application() -> Any:
     """Builds and initializes the shared webhook-mode Telegram Application."""
     global _bot_app
@@ -406,11 +486,13 @@ def get_webhook_application() -> Any:
 
             repo = get_webhook_repository()
             app = create_application(firestore_repo=repo, is_webhook=True)
-            _run_coro(app.initialize())
+            _run_coro(_initialize_application_with_retry(app), timeout=90.0)
+            _run_coro(_configure_startup_menu_buttons(app), timeout=30.0)
             _bot_app = app
             logger.info("Initialized PlayOrderBot webhook Application (firestore=%s).", repo is not None)
         elif not getattr(_bot_app, "_initialized", False):
-            _run_coro(_bot_app.initialize())
+            _run_coro(_initialize_application_with_retry(_bot_app), timeout=90.0)
+            _run_coro(_configure_startup_menu_buttons(_bot_app), timeout=30.0)
         return _bot_app
 
 
