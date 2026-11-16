@@ -115,12 +115,17 @@ export async function apiClient(endpoint, options = {}) {
   };
 
   const url = endpoint.startsWith('/') ? endpoint : `/api/admin/${endpoint}`;
+  const timeoutMs = options.timeout || 25000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const signal = options.signal || controller.signal;
 
   try {
     const response = await fetch(url, {
       credentials: 'same-origin',
       ...options,
       headers,
+      signal,
     });
 
     // If session expired or unauthorized on protected route, clean up
@@ -155,12 +160,22 @@ export async function apiClient(endpoint, options = {}) {
       ...data,
     };
   } catch (error) {
+    if (error?.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 0,
+        error: 'timeout',
+        message: 'Request timed out after 25 seconds. Please check your connection and retry.',
+      };
+    }
     return {
       ok: false,
       status: 0,
       error: 'network_error',
       message: error?.message || 'Network request failed',
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

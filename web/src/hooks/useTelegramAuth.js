@@ -89,7 +89,6 @@ export function useTelegramAuth() {
 
   // Primary Login using Username/ID + Password
   const login = useCallback(async (username, password) => {
-    setIsLoading(true);
     setAuthError(null);
     try {
       const res = await authApi.login(username, password);
@@ -108,14 +107,11 @@ export function useTelegramAuth() {
       const msg = err?.message || 'Network error during login.';
       setAuthError(msg);
       return { ok: false, error: 'network_error', message: msg };
-    } finally {
-      setIsLoading(false);
     }
   }, []);
 
   // First-time Password Setup
   const setup = useCallback(async (username, password, confirmPassword) => {
-    setIsLoading(true);
     setAuthError(null);
     try {
       const res = await authApi.setup(username, password, confirmPassword);
@@ -134,8 +130,6 @@ export function useTelegramAuth() {
       const msg = err?.message || 'Network error during setup.';
       setAuthError(msg);
       return { ok: false, error: 'network_error', message: msg };
-    } finally {
-      setIsLoading(false);
     }
   }, []);
 

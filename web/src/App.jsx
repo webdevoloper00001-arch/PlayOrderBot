@@ -28,6 +28,7 @@ export function App() {
     setIsPasswordVerified,
     adminUser,
     isLoading,
+    isTelegramEnv,
     login,
     setup,
     requestRecovery,
