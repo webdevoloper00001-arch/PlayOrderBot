@@ -98,8 +98,8 @@ export function OrdersPage() {
       if (res.ok && res.order) {
         setSelectedOrder(res.order);
         // Pre-fill suggested reward if present
-        const amt = res.order.reward_amount_bdt || res.order.amount_bdt || 0;
-        setRewardInput(amt > 0 ? String(amt) : '');
+        const amt = res.order.reward_amount_bdt || res.order.amount_bdt || (res.order.reward_amount_minor ? res.order.reward_amount_minor / 100 : 0) || (res.order.reward_amount_paisa ? res.order.reward_amount_paisa / 100 : 0);
+        setRewardInput(amt > 0 ? String(amt) : '60.00');
         setReviewNote(res.order.review_note || '');
       } else {
         setError(res.message || 'Failed to retrieve order details.');
@@ -337,7 +337,8 @@ export function OrdersPage() {
               </TableHead>
               <TableBody>
                 {orders.map((order) => {
-                  const expired = order.status === 'PENDING_REVIEW' && isOrderExpired(order.purchase_date);
+                  const orderStatus = order.status || order.submission_status;
+                  const expired = orderStatus === 'PENDING_REVIEW' && isOrderExpired(order.purchase_date);
                   return (
                     <TableRow key={order.order_code}>
                       <TableCell className="font-mono font-medium text-slate-900">
@@ -372,7 +373,7 @@ export function OrdersPage() {
                           )}
                         </div>
                       </TableCell>
-                      <TableCell>{getStatusBadge(order.status)}</TableCell>
+                      <TableCell>{getStatusBadge(orderStatus)}</TableCell>
                       <TableCell className="text-right">
                         <Button
                           size="sm"
@@ -503,7 +504,7 @@ export function OrdersPage() {
             )}
 
             {/* Review Note / Action Form if Pending */}
-            {selectedOrder.status === 'PENDING_REVIEW' ? (
+            {(selectedOrder.status === 'PENDING_REVIEW' || selectedOrder.submission_status === 'PENDING_REVIEW') ? (
               <div className="space-y-3 pt-2 border-t border-slate-100">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -561,7 +562,7 @@ export function OrdersPage() {
               <div className="p-3 bg-slate-50 rounded-xl text-xs text-slate-600">
                 <span className="font-semibold block text-slate-700">Archived Decision:</span>
                 <p className="mt-1">
-                  Status: <strong>{selectedOrder.status}</strong>
+                  Status: <strong>{selectedOrder.status || selectedOrder.submission_status}</strong>
                   {selectedOrder.review_note && ` • Note: "${selectedOrder.review_note}"`}
                   {selectedOrder.reviewed_by && ` • Reviewer ID: ${selectedOrder.reviewed_by}`}
                 </p>

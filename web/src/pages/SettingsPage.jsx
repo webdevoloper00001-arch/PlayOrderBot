@@ -7,7 +7,7 @@ import { AlertBanner } from '../components/common/AlertBanner';
 import { passwordApi } from '../api/client';
 
 export function SettingsPage() {
-  const [minWithdrawal, setMinWithdrawal] = useState('100');
+  const [minWithdrawal, setMinWithdrawal] = useState('300');
   const [maxWithdrawal, setMaxWithdrawal] = useState('25000');
   const [maintenanceMode, setMaintenanceMode] = useState(false);
 

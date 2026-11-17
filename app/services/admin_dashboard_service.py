@@ -144,6 +144,24 @@ def mask_wallet_account(raw: Optional[str]) -> str:
     return "***"
 
 
+def _extract_order_reward_bdt(ord_dict: Dict[str, Any]) -> Decimal:
+    """Safely extracts confirmed reward amount in BDT from an order dictionary."""
+    try:
+        if ord_dict.get("reward_amount_bdt") is not None:
+            return Decimal(str(ord_dict["reward_amount_bdt"]))
+        if ord_dict.get("amount_bdt") is not None:
+            return Decimal(str(ord_dict["amount_bdt"]))
+        if ord_dict.get("reward_amount_minor") is not None:
+            return Decimal(str(ord_dict["reward_amount_minor"])) / Decimal("100")
+        if ord_dict.get("reward_amount_paisa") is not None:
+            return Decimal(str(ord_dict["reward_amount_paisa"])) / Decimal("100")
+        if ord_dict.get("amount_minor") is not None:
+            return Decimal(str(ord_dict["amount_minor"])) / Decimal("100")
+    except Exception:
+        pass
+    return Decimal("0.0")
+
+
 def clear_dashboard_cache() -> None:
     """Clears in-memory dashboard aggregate cache."""
     with _CACHE_LOCK:
@@ -218,20 +236,16 @@ class AdminDashboardService:
             # Repository get_all_* interface
             try:
                 orders = repo.get_all_orders() or []
-            except Exception:
-                orders = []
-            try:
                 withdrawals = repo.get_all_withdrawals() or []
-            except Exception:
-                withdrawals = []
-            try:
                 balances = repo.get_all_balances() or []
-            except Exception:
-                balances = []
-            try:
                 users = repo.get_all_users() or []
-            except Exception:
-                users = []
+            except Exception as exc:
+                logger.error("Error querying repository collections for dashboard: %s", exc)
+                return {
+                    "success": False,
+                    "error": "query_failed",
+                    "message": f"Failed to query repository collections: {exc}",
+                }
         elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
             # Cloud Firestore
             try:
@@ -255,14 +269,22 @@ class AdminDashboardService:
             if u_created and start_utc <= u_created <= end_utc and u_created <= ref_now:
                 new_users_in_period += 1
 
-        # 2. Orders & DAU aggregations
+        # 2. Orders & DAU/WAU aggregations
         total_orders = len(orders)
         period_orders = 0
         pending_orders = 0
         approved_orders = 0
         rejected_orders = 0
+        period_confirmed_order_volume_bdt = Decimal("0.0")
+        total_confirmed_order_volume_bdt = Decimal("0.0")
         period_distinct_users: Set[int] = set()
+        dau_distinct_users: Set[int] = set()
+        wau_distinct_users: Set[int] = set()
         oldest_pending_order_dt: Optional[datetime] = None
+
+        dau_cutoff = ref_now - timedelta(hours=24)
+        wau_cutoff = ref_now - timedelta(days=7)
+        dhaka_today_start = ref_now.astimezone(DHAKA_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
         for o in orders:
             o_created = parse_iso_or_sql_dt(o.get("created_at"))
@@ -270,15 +292,25 @@ class AdminDashboardService:
             if o_created and o_created > ref_now + timedelta(seconds=60):
                 continue
 
-            status = (o.get("submission_status") or "").upper()
+            status = str(o.get("submission_status") or o.get("status") or "").upper()
+            amt_bdt = _extract_order_reward_bdt(o)
+
             if status == "PENDING_REVIEW":
                 pending_orders += 1
                 if o_created:
                     if oldest_pending_order_dt is None or o_created < oldest_pending_order_dt:
                         oldest_pending_order_dt = o_created
-            elif status == "APPROVED":
+            elif status in ("APPROVED", "COMPLETED"):
                 approved_orders += 1
-            elif status == "REJECTED":
+                total_confirmed_order_volume_bdt += amt_bdt
+                o_decision_dt = (
+                    parse_iso_or_sql_dt(o.get("reviewed_at"))
+                    or parse_iso_or_sql_dt(o.get("approved_at"))
+                    or o_created
+                )
+                if o_decision_dt and start_utc <= o_decision_dt <= end_utc:
+                    period_confirmed_order_volume_bdt += amt_bdt
+            elif status in ("REJECTED", "CANCELLED"):
                 rejected_orders += 1
 
             if o_created and start_utc <= o_created <= end_utc:
@@ -287,6 +319,18 @@ class AdminDashboardService:
                 if uid is not None:
                     try:
                         period_distinct_users.add(int(uid))
+                    except (ValueError, TypeError):
+                        pass
+
+            if o_created and o_created <= ref_now:
+                uid = o.get("user_id")
+                if uid is not None:
+                    try:
+                        uid_int = int(uid)
+                        if o_created > dau_cutoff or o_created >= dhaka_today_start:
+                            dau_distinct_users.add(uid_int)
+                        if o_created >= wau_cutoff:
+                            wau_distinct_users.add(uid_int)
                     except (ValueError, TypeError):
                         pass
 
@@ -305,6 +349,7 @@ class AdminDashboardService:
         # 3. Withdrawal aggregations
         total_withdrawals = len(withdrawals)
         pending_withdrawals = 0
+        pending_withdrawals_bdt = Decimal("0.0")
         paid_withdrawals = 0
         total_paid_bdt = Decimal("0.0")
         period_paid_bdt = Decimal("0.0")
@@ -325,6 +370,7 @@ class AdminDashboardService:
 
             if status in active_statuses:
                 pending_withdrawals += 1
+                pending_withdrawals_bdt += amt_bdt
                 if w_created:
                     if oldest_pending_payout_dt is None or w_created < oldest_pending_payout_dt:
                         oldest_pending_payout_dt = w_created
@@ -336,8 +382,8 @@ class AdminDashboardService:
                     period_paid_count += 1
 
         # 4. Financial balance aggregations (from balances)
-        total_available_paisa = sum(int(b.get("available_paisa") or 0) for b in balances)
-        total_reserved_paisa = sum(int(b.get("reserved_paisa") or 0) for b in balances)
+        total_available_paisa = sum(int(b.get("available_paisa") or b.get("balance_minor") or 0) for b in balances)
+        total_reserved_paisa = sum(int(b.get("reserved_paisa") or b.get("pending_minor") or 0) for b in balances)
         total_available_bdt = float(Decimal(str(total_available_paisa)) / Decimal("100"))
         total_reserved_bdt = float(Decimal(str(total_reserved_paisa)) / Decimal("100"))
 
@@ -372,7 +418,9 @@ class AdminDashboardService:
             "kpis": {
                 "total_users": total_registered_users,
                 "new_users_today": new_users_in_period,
-                "active_users_dau": len(period_distinct_users),
+                "active_users_dau": len(dau_distinct_users),
+                "active_users_wau": len(wau_distinct_users),
+                "active_users_period": len(period_distinct_users),
                 "total_orders": total_orders,
                 "orders_count": period_orders,
                 "pending_orders": pending_orders,
@@ -380,8 +428,11 @@ class AdminDashboardService:
                 "rejected_orders": rejected_orders,
                 "approval_rate_pct": approval_rate,
                 "rejection_rate_pct": rejection_rate,
+                "confirmed_order_volume_bdt": float(period_confirmed_order_volume_bdt),
+                "total_confirmed_order_volume_bdt": float(total_confirmed_order_volume_bdt),
                 "total_withdrawals": total_withdrawals,
                 "pending_withdrawals": pending_withdrawals,
+                "pending_withdrawals_bdt": float(pending_withdrawals_bdt),
                 "paid_withdrawals": paid_withdrawals,
                 "total_paid_bdt": float(total_paid_bdt),
                 "payouts_disbursed_bdt": float(period_paid_bdt),
@@ -498,21 +549,8 @@ class AdminDashboardService:
                 status = str(o.get("submission_status") or o.get("status") or "").upper()
                 if status in ("APPROVED", "COMPLETED"):
                     daily_approved[d_str] += 1
-                    try:
-                        amt_bdt = Decimal("0.0")
-                        if o.get("reward_amount_bdt") is not None:
-                            amt_bdt = Decimal(str(o.get("reward_amount_bdt")))
-                        elif o.get("amount_bdt") is not None:
-                            amt_bdt = Decimal(str(o.get("amount_bdt")))
-                        elif o.get("reward_amount_minor") is not None:
-                            amt_bdt = Decimal(str(o.get("reward_amount_minor"))) / Decimal("100")
-                        elif o.get("reward_amount_paisa") is not None:
-                            amt_bdt = Decimal(str(o.get("reward_amount_paisa"))) / Decimal("100")
-                        elif o.get("amount_minor") is not None:
-                            amt_bdt = Decimal(str(o.get("amount_minor"))) / Decimal("100")
-                        daily_order_volume_bdt[d_str] = round(float(Decimal(str(daily_order_volume_bdt[d_str])) + amt_bdt), 2)
-                    except Exception:
-                        pass
+                    amt_bdt = _extract_order_reward_bdt(o)
+                    daily_order_volume_bdt[d_str] = round(float(Decimal(str(daily_order_volume_bdt[d_str])) + amt_bdt), 2)
                 elif status in ("REJECTED", "CANCELLED"):
                     daily_rejected[d_str] += 1
 

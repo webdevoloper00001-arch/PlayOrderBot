@@ -120,9 +120,7 @@ export function DashboardPage({ onNavigate }) {
           datasets: {
             order_volume_bdt: Array.isArray(rawDatasets.order_volume_bdt)
               ? rawDatasets.order_volume_bdt
-              : Array.isArray(rawDatasets.disbursements_bdt)
-                ? rawDatasets.disbursements_bdt
-                : [],
+              : [],
             orders_count: Array.isArray(rawDatasets.orders_count)
               ? rawDatasets.orders_count
               : [],
@@ -163,7 +161,7 @@ export function DashboardPage({ onNavigate }) {
     ? charts.labels
     : ['No data'];
 
-  const rawVolumeData = charts?.datasets?.order_volume_bdt || charts?.datasets?.disbursements_bdt;
+  const rawVolumeData = charts?.datasets?.order_volume_bdt;
   const chartVolumeData = Array.isArray(rawVolumeData) && rawVolumeData.length === chartLabels.length
     ? rawVolumeData.map((v) => (typeof v === 'number' && !isNaN(v) ? v : 0))
     : chartLabels.map((_, i) => (Array.isArray(rawVolumeData) && typeof rawVolumeData[i] === 'number' ? rawVolumeData[i] : 0));
@@ -256,7 +254,7 @@ export function DashboardPage({ onNavigate }) {
     {
       title: 'Confirmed Order Volume',
       value: `৳${(overview.confirmed_volume_bdt || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BDT`,
-      subtext: `Total: ৳${(overview.total_volume_bdt || 0).toLocaleString()} BDT`,
+      subtext: `Total: ৳${(overview.total_volume_bdt || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BDT • Disbursed: ৳${(overview.total_withdrawn_bdt || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} BDT`,
       icon: TrendingUp,
       color: 'text-indigo-600',
       bg: 'bg-indigo-50',

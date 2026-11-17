@@ -258,6 +258,47 @@ def is_authorized_admin(telegram_id: int, admin_ids: Optional[Set[int]] = None) 
         return False
 
 
+def is_super_admin(
+    telegram_id: int,
+    user_data: Optional[Dict[str, Any]] = None,
+    admin_ids: Optional[Set[int]] = None,
+) -> bool:
+    """
+    Checks if telegram_id is an authorized Super Admin.
+    1. Must first be an authorized administrator (is_authorized_admin).
+    2. If SUPER_ADMIN_IDS environment variable is configured, telegram_id must be in that set.
+    3. If user_data specifies a role, restricted non-super roles (e.g. 'support', 'operator',
+       'agent', 'support_agent', 'viewer', 'auditor') are rejected.
+    4. By default, authorized administrators in TELEGRAM_ADMIN_IDS without restricted roles
+       are recognized as Super Admins with full operational privileges.
+    """
+    if telegram_id <= 0:
+        return False
+
+    if not is_authorized_admin(telegram_id, admin_ids=admin_ids):
+        return False
+
+    raw_super = (os.getenv("SUPER_ADMIN_IDS") or "").strip()
+    if raw_super:
+        try:
+            from config import parse_admin_ids
+            super_ids = parse_admin_ids(raw_super)
+            if telegram_id not in super_ids:
+                return False
+        except Exception:
+            return False
+
+    if user_data and isinstance(user_data, dict):
+        role = str(user_data.get("role") or "").strip().lower().replace(" ", "_").replace("-", "_")
+        if role:
+            if role in ("support", "operator", "agent", "support_agent", "viewer", "auditor", "moderator", "guest", "user"):
+                return False
+            if role not in ("super_admin", "superadmin", "owner", "admin"):
+                return False
+
+    return True
+
+
 def derive_init_data_nonce(init_data_or_hash: str) -> str:
     """
     Derives canonical nonce identity for replay defense.
@@ -988,6 +1029,43 @@ def get_password_manager(
     return _PASSWORD_MANAGER
 
 
+class RevealRateLimiter:
+    """
+    Sliding window rate limiter for payment account reveals.
+    Enforces a strict threshold (default: max 30 reveals per 60 seconds per admin)
+    to protect against automated mass extraction of sensitive customer payment accounts.
+    """
+    def __init__(self, max_reveals: int = 30, window_seconds: float = 60.0):
+        self.max_reveals = max_reveals
+        self.window_seconds = window_seconds
+        self._history: Dict[int, List[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow_reveal(self, admin_id: int, now_ts: Optional[float] = None) -> Tuple[bool, int]:
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            timestamps = self._history.setdefault(admin_id, [])
+            cutoff = now - self.window_seconds
+            timestamps = [t for t in timestamps if t > cutoff]
+            self._history[admin_id] = timestamps
+            if len(timestamps) >= self.max_reveals:
+                retry_after = max(1, int(self.window_seconds - (now - timestamps[0])))
+                return False, retry_after
+            timestamps.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._history.clear()
+
+
+_REVEAL_RATE_LIMITER = RevealRateLimiter()
+
+def get_reveal_rate_limiter() -> RevealRateLimiter:
+    global _REVEAL_RATE_LIMITER
+    return _REVEAL_RATE_LIMITER
+
+
 def reset_password_manager_runtime() -> None:
     """Resets the singleton AdminPasswordManager instance and in-memory rate-limiter."""
     global _PASSWORD_MANAGER
@@ -997,9 +1075,10 @@ def reset_password_manager_runtime() -> None:
 
 
 def reset_session_runtime() -> None:
-    """Resets all in-memory nonce, session, and password state (for tests and clean lifecycle reset)."""
+    """Resets all in-memory nonce, session, password, and reveal rate-limit state (for tests and clean lifecycle reset)."""
     _NONCE_REGISTRY.reset()
     _SESSION_MANAGER.reset()
+    _REVEAL_RATE_LIMITER.reset()
     reset_password_manager_runtime()
 
 
@@ -1630,11 +1709,13 @@ def handle_admin_api_request(
         # Password verified! Reset rate limiter
         pwd_mgr.rate_limiter.record_success(rate_key)
 
+        user_role = "Super Admin" if is_super_admin(resolved_admin_id, admin_ids=admin_ids) else "Support Agent"
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
+            "role": user_role,
             "auth_source": "login",
         }
 
@@ -1750,11 +1831,13 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
+        user_role = "Super Admin" if is_super_admin(resolved_admin_id, admin_ids=admin_ids) else "Support Agent"
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
+            "role": user_role,
             "auth_source": "setup",
         }
         raw_token, session = mgr.create_session(
@@ -2161,9 +2244,14 @@ def handle_admin_api_request(
                 )
 
         # Step 7: Atomically revoke prior session and create new session
+        tma_user_data = dict(verified.user or {})
+        tma_user_data.setdefault(
+            "role",
+            "Super Admin" if is_super_admin(verified.user_id, admin_ids=admin_ids) else "Support Agent",
+        )
         raw_token, session = mgr.create_session(
             user_id=verified.user_id,
-            user_data=verified.user,
+            user_data=tma_user_data,
             now_ts=now_ts,
         )
 
@@ -2852,7 +2940,7 @@ def handle_admin_api_request(
         kpis = overview_data.get("kpis", {})
         norm_overview = {
             "dau": kpis.get("active_users_dau", 0),
-            "wau": kpis.get("active_users_dau", 0),
+            "wau": kpis.get("active_users_wau", 0),
             "total_users": kpis.get("total_users", 0),
             "active_users": kpis.get("active_users_dau", 0),
             "pending_orders": kpis.get("pending_orders", 0),
@@ -2860,11 +2948,13 @@ def handle_admin_api_request(
             "orders_rejected": kpis.get("rejected_orders", 0),
             "total_orders": kpis.get("total_orders", 0),
             "approval_rate": kpis.get("approval_rate_pct", 0.0) or 0.0,
-            "total_volume_bdt": kpis.get("total_paid_bdt", 0.0),
-            "confirmed_volume_bdt": kpis.get("total_paid_bdt", 0.0),
+            "total_volume_bdt": kpis.get("total_confirmed_order_volume_bdt", 0.0),
+            "confirmed_volume_bdt": kpis.get("confirmed_order_volume_bdt", 0.0),
             "pending_payouts_count": kpis.get("pending_withdrawals", 0),
-            "pending_payouts_bdt": kpis.get("total_reserved_bdt", 0.0),
+            "pending_payouts_bdt": kpis.get("pending_withdrawals_bdt", 0.0),
             "total_withdrawn_bdt": kpis.get("total_paid_bdt", 0.0),
+            "period_withdrawn_bdt": kpis.get("payouts_disbursed_bdt", 0.0),
+            "disbursed_volume_bdt": kpis.get("payouts_disbursed_bdt", 0.0),
             "total_user_balances_bdt": kpis.get("total_user_balance_bdt", 0.0),
             "system_status": overview_data.get("queue_health", {}).get("status", "healthy"),
             **kpis,
@@ -2898,10 +2988,11 @@ def handle_admin_api_request(
             }).encode("utf-8")
         if isinstance(charts_data, dict) and "datasets" in charts_data and isinstance(charts_data["datasets"], dict):
             ds = charts_data["datasets"]
-            if "order_volume_bdt" not in ds and "disbursements_bdt" in ds:
-                ds["order_volume_bdt"] = list(ds["disbursements_bdt"])
-            if "disbursements_bdt" not in ds and "order_volume_bdt" in ds:
-                ds["disbursements_bdt"] = list(ds["order_volume_bdt"])
+            num_labels = len(charts_data.get("labels", []))
+            if "order_volume_bdt" not in ds:
+                ds["order_volume_bdt"] = [0.0] * num_labels
+            if "disbursements_bdt" not in ds:
+                ds["disbursements_bdt"] = [0.0] * num_labels
         resp = {
             "success": True,
             "charts": charts_data,
@@ -2925,6 +3016,35 @@ def handle_admin_api_request(
     # -------------------------------------------------------------------------
     # 6. ORDER MANAGEMENT MODULE
     # -------------------------------------------------------------------------
+    def _normalize_order_record(o: Any) -> Any:
+        """Ensures consistent status, submission_status, and reward_amount_bdt for order records."""
+        if not isinstance(o, dict):
+            return o
+        doc = dict(o)
+        raw_status = doc.get("submission_status") or doc.get("status") or "PENDING_REVIEW"
+        doc["submission_status"] = raw_status
+        doc["status"] = raw_status
+
+        if doc.get("reward_amount_bdt") is None:
+            amt_minor = doc.get("reward_amount_minor")
+            if amt_minor is None:
+                amt_minor = doc.get("reward_amount_paisa")
+            if amt_minor is None:
+                amt_minor = doc.get("amount_minor")
+            if amt_minor is not None:
+                try:
+                    doc["reward_amount_bdt"] = float(Decimal(str(amt_minor)) / Decimal("100"))
+                except Exception:
+                    doc["reward_amount_bdt"] = 0.0
+            elif doc.get("amount_bdt") is not None:
+                try:
+                    doc["reward_amount_bdt"] = float(doc["amount_bdt"])
+                except Exception:
+                    doc["reward_amount_bdt"] = 0.0
+            else:
+                doc["reward_amount_bdt"] = 0.0
+        return doc
+
     if section == "orders":
         # GET /api/admin/orders — Paginated order list
         if len(parts) == 3 and norm_method == "GET":
@@ -2944,12 +3064,13 @@ def handle_admin_api_request(
                 limit=limit,
                 offset=offset,
             )
+            normalized_orders = [_normalize_order_record(o) for o in orders_list]
             return (
                 200,
                 base_headers,
                 _safe_json_dumps({
                     "success": True,
-                    "orders": orders_list,
+                    "orders": normalized_orders,
                     "total": total,
                     "limit": limit,
                     "offset": offset,
@@ -2966,6 +3087,7 @@ def handle_admin_api_request(
                     base_headers,
                     json.dumps({"success": False, "error": "order_not_found", "message": "Order not found."}).encode("utf-8"),
                 )
+            order = _normalize_order_record(order)
             uid = order.get("user_id")
             user_profile = None
             if uid:
@@ -2995,14 +3117,15 @@ def handle_admin_api_request(
                     base_headers,
                     json.dumps({"success": False, "error": "order_not_found", "message": "Order not found."}).encode("utf-8"),
                 )
-            if (order.get("submission_status") or "").upper() != "PENDING_REVIEW":
+            curr_status = (order.get("submission_status") or order.get("status") or "").upper()
+            if curr_status != "PENDING_REVIEW":
                 return (
                     400,
                     base_headers,
                     json.dumps({
                         "success": False,
                         "error": "invalid_status",
-                        "message": f"Order cannot be approved: current status is {order.get('submission_status')}.",
+                        "message": f"Order cannot be approved: current status is {curr_status}.",
                     }).encode("utf-8"),
                 )
 
@@ -3058,6 +3181,8 @@ def handle_admin_api_request(
             )
 
             updated = repo.get_order_by_code(order_code)
+            if updated:
+                updated = _normalize_order_record(updated)
             if order.get("user_id"):
                 _safe_send_telegram_notification(
                     int(order["user_id"]),
@@ -3084,14 +3209,15 @@ def handle_admin_api_request(
                     base_headers,
                     json.dumps({"success": False, "error": "order_not_found", "message": "Order not found."}).encode("utf-8"),
                 )
-            if (order.get("submission_status") or "").upper() != "PENDING_REVIEW":
+            curr_status = (order.get("submission_status") or order.get("status") or "").upper()
+            if curr_status != "PENDING_REVIEW":
                 return (
                     400,
                     base_headers,
                     json.dumps({
                         "success": False,
                         "error": "invalid_status",
-                        "message": f"Order cannot be rejected: current status is {order.get('submission_status')}.",
+                        "message": f"Order cannot be rejected: current status is {curr_status}.",
                     }).encode("utf-8"),
                 )
 
@@ -3128,6 +3254,8 @@ def handle_admin_api_request(
             )
 
             updated = repo.get_order_by_code(order_code)
+            if updated:
+                updated = _normalize_order_record(updated)
             if order.get("user_id"):
                 _safe_send_telegram_notification(
                     int(order["user_id"]),
@@ -3285,7 +3413,42 @@ def handle_admin_api_request(
                     withdrawals = []
                 for w in withdrawals:
                     if isinstance(w, dict):
-                        w["wallet_masked"] = mask_wallet_account(w.get("wallet_details") or w.get("recipient_wallet") or w.get("account_number"))
+                        method_val = str(
+                            w.get("payment_method")
+                            or w.get("method")
+                            or w.get("payout_method")
+                            or w.get("channel")
+                            or ""
+                        ).strip()
+                        if not method_val:
+                            method_val = "Method unavailable"
+                        w["payment_method"] = method_val
+                        w["method"] = method_val
+
+                        raw_target = str(
+                            w.get("recipient_wallet")
+                            or w.get("account_number")
+                            or w.get("wallet_details")
+                            or w.get("wallet_number")
+                            or w.get("bank_account_number")
+                            or w.get("binance_uid")
+                            or ""
+                        ).strip()
+                        masked = mask_wallet_account(raw_target) if raw_target else "N/A"
+                        w["wallet_masked"] = masked
+                        w["account_number_masked"] = masked
+                        if "recipient_wallet" in w:
+                            w["recipient_wallet"] = masked
+                        if "account_number" in w:
+                            w["account_number"] = masked
+                        if "wallet_details" in w:
+                            w["wallet_details"] = masked
+                        if "wallet_number" in w:
+                            w["wallet_number"] = masked
+                        if "bank_account_number" in w:
+                            w["bank_account_number"] = masked
+                        if "binance_uid" in w:
+                            w["binance_uid"] = masked
                         w["amount_bdt"] = float(Decimal(str(w.get("amount_minor", 0))) / Decimal("100"))
                 return 200, base_headers, json.dumps({"success": True, "withdrawals": withdrawals, "total": len(withdrawals)}).encode("utf-8")
 
@@ -3356,9 +3519,44 @@ def handle_admin_api_request(
             # Add queue position for active FIFO queue items and mask destinations
             active_statuses = {"REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"}
             for idx, w in enumerate(withdrawals_list):
-                masked = mask_wallet_account(w.get("wallet_details") or w.get("recipient_wallet") or w.get("account_number"))
+                # 1. Normalize Payment Method (Strict, never guessed, fallback: "Method unavailable")
+                method_val = str(
+                    w.get("payment_method")
+                    or w.get("method")
+                    or w.get("payout_method")
+                    or w.get("channel")
+                    or ""
+                ).strip()
+                if not method_val:
+                    method_val = "Method unavailable"
+                w["payment_method"] = method_val
+                w["method"] = method_val
+
+                # 2. Extract and Mask Destination Account
+                raw_target = str(
+                    w.get("recipient_wallet")
+                    or w.get("account_number")
+                    or w.get("wallet_details")
+                    or w.get("wallet_number")
+                    or w.get("bank_account_number")
+                    or w.get("binance_uid")
+                    or ""
+                ).strip()
+                masked = mask_wallet_account(raw_target) if raw_target else "N/A"
                 w["wallet_masked"] = masked
                 w["account_number_masked"] = masked
+                if "recipient_wallet" in w:
+                    w["recipient_wallet"] = masked
+                if "account_number" in w:
+                    w["account_number"] = masked
+                if "wallet_details" in w:
+                    w["wallet_details"] = masked
+                if "wallet_number" in w:
+                    w["wallet_number"] = masked
+                if "bank_account_number" in w:
+                    w["bank_account_number"] = masked
+                if "binance_uid" in w:
+                    w["binance_uid"] = masked
                 w["amount_bdt"] = float(Decimal(str(w.get("amount_minor", 0))) / Decimal("100"))
                 if str(w.get("status", "")).upper() in active_statuses:
                     w["queue_position"] = offset + idx + 1
@@ -3386,9 +3584,158 @@ def handle_admin_api_request(
                     json.dumps({"success": False, "error": "payout_not_found", "message": "Withdrawal request not found."}).encode("utf-8"),
                 )
             p_dict = dict(payout)
-            p_dict["wallet_masked"] = mask_wallet_account(p_dict.get("wallet_details") or p_dict.get("recipient_wallet"))
+            method_val = str(
+                p_dict.get("payment_method")
+                or p_dict.get("method")
+                or p_dict.get("payout_method")
+                or p_dict.get("channel")
+                or ""
+            ).strip()
+            if not method_val:
+                method_val = "Method unavailable"
+            p_dict["payment_method"] = method_val
+            p_dict["method"] = method_val
+
+            raw_target = str(
+                p_dict.get("recipient_wallet")
+                or p_dict.get("account_number")
+                or p_dict.get("wallet_details")
+                or p_dict.get("wallet_number")
+                or p_dict.get("bank_account_number")
+                or p_dict.get("binance_uid")
+                or ""
+            ).strip()
+            masked = mask_wallet_account(raw_target) if raw_target else "N/A"
+            p_dict["wallet_masked"] = masked
+            p_dict["account_number_masked"] = masked
+            if "recipient_wallet" in p_dict:
+                p_dict["recipient_wallet"] = masked
+            if "account_number" in p_dict:
+                p_dict["account_number"] = masked
+            if "wallet_details" in p_dict:
+                p_dict["wallet_details"] = masked
+            if "wallet_number" in p_dict:
+                p_dict["wallet_number"] = masked
+            if "bank_account_number" in p_dict:
+                p_dict["bank_account_number"] = masked
+            if "binance_uid" in p_dict:
+                p_dict["binance_uid"] = masked
             p_dict["amount_bdt"] = float(Decimal(str(p_dict.get("amount_minor", 0))) / Decimal("100"))
             return 200, base_headers, json.dumps({"success": True, "withdrawal": p_dict}).encode("utf-8")
+
+        # POST /api/admin/withdrawals/{payout_code}/reveal-account (or /reveal) — Secure Account Reveal for Super Admin
+        if len(parts) == 5 and parts[4] in ("reveal-account", "reveal") and norm_method == "POST":
+            payout_code = parts[3]
+            # 1. Super Admin Authorization Check
+            if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                try:
+                    aud_svc.log(
+                        actor_telegram_id=auth_user_id,
+                        action="PAYMENT_ACCOUNT_REVEAL_DENIED",
+                        entity_type="withdrawal",
+                        entity_id=payout_code,
+                        details={"error": "forbidden", "reason": "Requires Super Admin privilege"},
+                    )
+                except Exception:
+                    pass
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "super_admin_required",
+                        "message": "Access denied: Only authorized Super Admins may reveal payment account numbers.",
+                    }).encode("utf-8"),
+                )
+
+            # 2. Rate Limiting Check (Sliding Window per Admin)
+            allowed, retry_after = _REVEAL_RATE_LIMITER.allow_reveal(auth_user_id, now_ts=now_ts)
+            if not allowed:
+                try:
+                    aud_svc.log(
+                        actor_telegram_id=auth_user_id,
+                        action="PAYMENT_ACCOUNT_REVEAL_RATE_LIMITED",
+                        entity_type="withdrawal",
+                        entity_id=payout_code,
+                        details={"retry_after": retry_after},
+                    )
+                except Exception:
+                    pass
+                return (
+                    429,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "rate_limited",
+                        "message": f"Rate limit exceeded. Please wait {retry_after} seconds before revealing another account number.",
+                        "retry_after": retry_after,
+                    }).encode("utf-8"),
+                )
+
+            # 3. Retrieve withdrawal record from repository
+            payout = repo.get_payout_by_code(payout_code)
+            if not payout:
+                return (
+                    404,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "payout_not_found",
+                        "message": "Withdrawal request not found.",
+                    }).encode("utf-8"),
+                )
+
+            # 4. Extract raw payment account number and method
+            raw_account = str(
+                payout.get("recipient_wallet")
+                or payout.get("account_number")
+                or payout.get("wallet_details")
+                or payout.get("wallet_number")
+                or payout.get("bank_account_number")
+                or payout.get("binance_uid")
+                or ""
+            ).strip()
+            masked = mask_wallet_account(raw_account) if raw_account else "N/A"
+
+            method_val = str(
+                payout.get("payment_method")
+                or payout.get("method")
+                or payout.get("payout_method")
+                or payout.get("channel")
+                or ""
+            ).strip()
+            if not method_val:
+                method_val = "Method unavailable"
+
+            # 5. Audit log event (NEVER include complete raw account number in audit logs)
+            try:
+                aud_svc.log(
+                    actor_telegram_id=auth_user_id,
+                    action="PAYMENT_ACCOUNT_REVEAL",
+                    entity_type="withdrawal",
+                    entity_id=payout_code,
+                    details={
+                        "payout_code": payout_code,
+                        "channel": method_val,
+                        "masked_account": masked,
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Failed to record reveal audit log: %s", exc)
+
+            # 6. Return secure unmasked payload to authorized Super Admin
+            return (
+                200,
+                base_headers,
+                json.dumps({
+                    "success": True,
+                    "payout_code": payout_code,
+                    "account_number": raw_account,
+                    "masked": masked,
+                    "payment_method": method_val,
+                    "method": method_val,
+                }).encode("utf-8"),
+            )
 
         # POST /api/admin/withdrawals/{payout_code}/approve
         if len(parts) == 5 and parts[4] == "approve" and norm_method == "POST":

@@ -2219,7 +2219,7 @@ class FirestoreRepository:
 
         orders = list(self._mock_data["orders"].values())
         if status and status.upper() not in ("ALL", ""):
-            orders = [o for o in orders if str(o.get("submission_status", "")).upper() == status.upper()]
+            orders = [o for o in orders if str(o.get("submission_status") or o.get("status", "")).upper() == status.upper()]
         if item_type and item_type.upper() not in ("ALL", ""):
             orders = [o for o in orders if str(o.get("item_type", "")).upper() == item_type.upper()]
         if search and search.strip():
@@ -2266,6 +2266,10 @@ class FirestoreRepository:
                     d for d in all_docs
                     if s_term in str(d.get("payout_code", "")).lower()
                     or s_term in str(d.get("user_id", "")).lower()
+                    or s_term in str(d.get("payment_method", "")).lower()
+                    or s_term in str(d.get("method", "")).lower()
+                    or s_term in str(d.get("recipient_wallet", "")).lower()
+                    or s_term in str(d.get("account_number", "")).lower()
                     or s_term in str(d.get("wallet_details", "")).lower()
                 ]
             total = len(all_docs)
@@ -2284,6 +2288,10 @@ class FirestoreRepository:
                 w for w in withdrawals
                 if s_term in str(w.get("payout_code", "")).lower()
                 or s_term in str(w.get("user_id", "")).lower()
+                or s_term in str(w.get("payment_method", "")).lower()
+                or s_term in str(w.get("method", "")).lower()
+                or s_term in str(w.get("recipient_wallet", "")).lower()
+                or s_term in str(w.get("account_number", "")).lower()
                 or s_term in str(w.get("wallet_details", "")).lower()
             ]
 

@@ -182,6 +182,8 @@ class TestDashboardAndAnalyticsModule(BasePhase6TestCase):
 
         # DAU: User 101 and 102 submitted orders today
         self.assertEqual(ov["dau"], 2)
+        self.assertEqual(ov["wau"], 3)
+        self.assertEqual(ov["confirmed_volume_bdt"], 350.0)
         self.assertEqual(ov["total_users"], 3)
         self.assertEqual(ov["total_orders"], 4)
         self.assertEqual(ov["pending_orders"], 1)
