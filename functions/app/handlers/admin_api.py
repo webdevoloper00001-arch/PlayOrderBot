@@ -53,6 +53,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 import urllib.parse
 
 from app.services.admin_dashboard_service import get_dashboard_service, mask_wallet_account
+from app.common.pii_sanitizer import mask_payment_account, sanitize_audit_data
 from app.services.order_service import parse_purchase_datetime, check_order_expiration
 
 logger = logging.getLogger("PlayOrderBot.AdminAPI")
@@ -297,6 +298,129 @@ def is_super_admin(
                 return False
 
     return True
+
+
+def has_admin_permission(
+    admin_id: int,
+    permission: str,
+    user_data: Optional[Dict[str, Any]] = None,
+    admin_ids: Optional[Set[int]] = None,
+) -> bool:
+    """
+    Evaluates whether an authenticated administrator holds a specific permission.
+    Adheres strictly to the project's RBAC hierarchy:
+    - Super Admins (owners, unconfigured admins) have full system permissions.
+    - Specialized roles ('auditor', 'compliance') have read-only audit/ledger permissions.
+    - Restricted operational roles ('support', 'support_agent', 'operator') have orders & disputes access only.
+    """
+    if not is_authorized_admin(admin_id, admin_ids=admin_ids):
+        return False
+
+    # Super admin holds all permissions
+    if is_super_admin(admin_id, user_data=user_data, admin_ids=admin_ids):
+        return True
+
+    role = ""
+    if user_data and isinstance(user_data, dict):
+        role = str(user_data.get("role") or "").strip().lower().replace(" ", "_").replace("-", "_")
+
+    # Auditor / compliance role has strictly read-only access to audit trail, ledger, user profiles, notes, disputes, settings
+    if role in ("auditor", "compliance", "compliance_officer"):
+        return permission in ("audit:read", "ledger:read", "reports:read", "users:read", "notes:read", "disputes:read", "settings:read")
+
+    # Operational roles: support, support_agent, operator
+    if role in ("support", "support_agent", "operator", "agent"):
+        return permission in ("orders:read", "orders:write", "disputes:read", "disputes:write", "notes:read", "notes:write", "users:read", "settings:read")
+
+    # Viewer role has read-only access
+    if role in ("viewer", "readonly", "observer"):
+        return permission in ("users:read", "orders:read", "disputes:read", "notes:read", "reports:read", "settings:read")
+
+    # Other non-super roles lack operational permissions
+    return False
+
+
+def _parse_query_date(val: Optional[str], is_end_of_day: bool = False) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Validates and normalizes date/time query parameters into canonical strings.
+    Supports YYYY-MM-DD (auto-expanding to start or end of day) and full ISO/SQL datetimes.
+    Returns: (is_valid, normalized_str, error_msg)
+    """
+    if not val or not str(val).strip():
+        return True, None, None
+    raw = str(val).strip()
+    if len(raw) == 10:
+        try:
+            datetime.strptime(raw, "%Y-%m-%d")
+            time_part = "23:59:59" if is_end_of_day else "00:00:00"
+            return True, f"{raw} {time_part}", None
+        except ValueError:
+            return False, None, f"Invalid date format '{raw}'. Supported formats: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS."
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+    ):
+        clean_raw = raw.replace("T", " ").replace("Z", "")
+        clean_fmt = fmt.replace("T", " ").replace("Z", "")
+        try:
+            dt = datetime.strptime(clean_raw, clean_fmt)
+            return True, dt.strftime("%Y-%m-%d %H:%M:%S"), None
+        except ValueError:
+            continue
+    return False, None, f"Invalid date format '{raw}'. Supported formats: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS."
+
+
+def _sanitize_audit_log_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Ensures that an audit log record returned via API is completely scrubbed of PII,
+    passwords, tokens, recovery codes, and full financial account numbers.
+    Preserves canonical identity and safe metadata.
+    """
+    if not isinstance(record, dict):
+        return record
+    from app.common.pii_sanitizer import sanitize_audit_data
+    doc = dict(record)
+
+    # 1. Sanitize raw details if present
+    if "raw_details" in doc and isinstance(doc["raw_details"], dict):
+        doc["raw_details"] = sanitize_audit_data(doc["raw_details"])
+
+    # 2. Sanitize details string / object
+    if "details" in doc:
+        doc["details"] = sanitize_audit_data(doc["details"])
+
+    # 3. Defensive scrub on top-level fields (e.g. if extra fields were attached)
+    for sensitive_k in ("password", "token", "recovery_code", "secret", "private_key"):
+        if sensitive_k in doc:
+            doc[sensitive_k] = "[REDACTED]"
+
+    # 4. Canonical actor_telegram_id rule: ensure non-Telegram actors remain None, not 0
+    if doc.get("actor_telegram_id") == 0 and doc.get("actor_id") and not str(doc.get("actor_id")).startswith("telegram:"):
+        doc["actor_telegram_id"] = None
+
+    return doc
+
+
+def _normalize_ledger_record(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Ensures consistent serialization for ledger entries:
+    - Integer minor units preserved without float rounding.
+    - If amount_bdt is provided, calculated strictly via Decimal integer division.
+    - Preserves entry identifiers, legs/lines, and canonical accounts.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    doc = dict(entry)
+    amt_minor = int(doc.get("amount_minor") or 0)
+    doc["amount_minor"] = amt_minor
+    try:
+        doc["amount_bdt"] = float(Decimal(str(amt_minor)) / Decimal("100"))
+    except Exception:
+        doc["amount_bdt"] = 0.0
+    return doc
 
 
 def derive_init_data_nonce(init_data_or_hash: str) -> str:
@@ -1396,6 +1520,7 @@ def _resolve_admin_services(
     user_service: Optional[Any] = None,
     audit_service: Optional[Any] = None,
     settings_service: Optional[Any] = None,
+    ledger_service: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Resolves backend services, reusing bot_data instances or creating lightweight service wrappers."""
     repo = firestore_repo
@@ -1404,6 +1529,7 @@ def _resolve_admin_services(
     usr_svc = user_service
     aud_svc = audit_service
     set_svc = settings_service
+    led_svc = ledger_service
 
     try:
         from app.webhook import _bot_app, get_webhook_repository
@@ -1415,6 +1541,7 @@ def _resolve_admin_services(
             usr_svc = usr_svc or bd.get("user_service")
             aud_svc = aud_svc or bd.get("audit_service")
             set_svc = set_svc or bd.get("settings_service")
+            led_svc = led_svc or bd.get("ledger_service")
         if repo is None:
             repo = get_webhook_repository()
     except Exception:
@@ -1424,6 +1551,7 @@ def _resolve_admin_services(
     from app.services.payout_service import PayoutService
     from app.services.user_service import UserService
     from app.services.settings_service import AuditService, SettingsService
+    from app.services.ledger_service import LedgerService
 
     if ord_svc is None:
         ord_svc = OrderService(firestore_repo=repo)
@@ -1435,6 +1563,8 @@ def _resolve_admin_services(
         aud_svc = AuditService(firestore_repo=repo)
     if set_svc is None:
         set_svc = SettingsService(firestore_repo=repo)
+    if led_svc is None:
+        led_svc = LedgerService(firestore_repo=repo)
 
     return {
         "repo": repo,
@@ -1443,6 +1573,7 @@ def _resolve_admin_services(
         "user_service": usr_svc,
         "audit_service": aud_svc,
         "settings_service": set_svc,
+        "ledger_service": led_svc,
     }
 
 
@@ -1466,6 +1597,7 @@ def handle_admin_api_request(
     user_service: Optional[Any] = None,
     audit_service: Optional[Any] = None,
     settings_service: Optional[Any] = None,
+    ledger_service: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """
     Admin API request dispatcher for all authenticated Admin Control Center endpoints.
@@ -1527,6 +1659,12 @@ def handle_admin_api_request(
         "/api/admin/orders",
         "/api/admin/users",
         "/api/admin/withdrawals",
+        "/api/admin/ledger",
+        "/api/admin/audit-logs",
+        "/api/admin/audit",
+        "/api/admin/disputes",
+        "/api/admin/dispute",
+        "/api/admin/settings",
     )
     if not any(norm_path == pfx or norm_path.startswith(pfx + "/") for pfx in known_route_prefixes):
         return (
@@ -2527,6 +2665,7 @@ def handle_admin_api_request(
         user_service=user_service,
         audit_service=audit_service,
         settings_service=settings_service,
+        ledger_service=ledger_service,
     )
     repo = services["repo"]
     ord_svc = services["order_service"]
@@ -2534,6 +2673,7 @@ def handle_admin_api_request(
     usr_svc = services["user_service"]
     aud_svc = services["audit_service"]
     set_svc = services["settings_service"]
+    led_svc = services["ledger_service"]
 
     if getattr(mgr, "firestore_repo", None) is None and repo is not None:
         mgr.firestore_repo = repo
@@ -3468,32 +3608,783 @@ def handle_admin_api_request(
                         t["amount_bdt"] = float(Decimal(str(t.get("amount_minor", 0))) / Decimal("100"))
                 return 200, base_headers, json.dumps({"success": True, "transactions": txs, "total": len(txs)}).encode("utf-8")
 
-            # POST /api/admin/users/{user_id}/status — Suspend / Activate user
-            if len(parts) == 5 and parts[4] == "status" and norm_method == "POST":
+            # GET /api/admin/users/{user_id}/full-profile — Comprehensive Full User Profile with Role-Based Privacy Masking (Phase 3.1)
+            if len(parts) == 5 and parts[4] == "full-profile":
+                if norm_method != "GET":
+                    return (
+                        405,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "method_not_allowed",
+                            "message": f"Method '{norm_method}' not allowed for full-profile endpoint.",
+                        }).encode("utf-8"),
+                    )
+
+                # 1. User Existence Verification (404 if missing)
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "user_not_found",
+                            "message": f"User '{target_user_id}' not found.",
+                        }).encode("utf-8"),
+                    )
+
+                # 2. Server-side Role Resolution (never trust client parameters)
+                is_super = is_super_admin(
+                    auth_user_id,
+                    user_data=getattr(session, "user_data", None),
+                    admin_ids=admin_ids,
+                )
+                actor_role = getattr(session, "user_data", {}).get("role", "Super Admin" if is_super else "Support Agent")
+
+                # 3. Retrieve Financial Balances & Metrics (Integer Paisa)
+                bal = None
+                if hasattr(repo, "get_user_balance"):
+                    bal = repo.get_user_balance(target_user_id)
+                if not isinstance(bal, dict) and hasattr(repo, "get_balance"):
+                    bal = repo.get_balance(target_user_id)
+                if not isinstance(bal, dict):
+                    bal = {}
+
+                avail_minor = bal.get("available_paisa") if bal.get("available_paisa") is not None else bal.get("balance_minor", 0)
+                res_minor = bal.get("reserved_paisa") if bal.get("reserved_paisa") is not None else bal.get("pending_minor", 0)
+                life_minor = bal.get("lifetime_paid_paisa") if bal.get("lifetime_paid_paisa") is not None else bal.get("lifetime_paid_minor", 0)
+                life_earned_minor = bal.get("lifetime_earned_paisa") if bal.get("lifetime_earned_paisa") is not None else bal.get("lifetime_earned_minor", 0)
+
+                financial_summary = {
+                    "available_paisa": int(avail_minor),
+                    "available_bdt": float(Decimal(str(avail_minor)) / Decimal("100")),
+                    "reserved_paisa": int(res_minor),
+                    "reserved_bdt": float(Decimal(str(res_minor)) / Decimal("100")),
+                    "lifetime_paid_paisa": int(life_minor),
+                    "lifetime_paid_bdt": float(Decimal(str(life_minor)) / Decimal("100")),
+                    "lifetime_earned_paisa": int(life_earned_minor),
+                    "lifetime_earned_bdt": float(Decimal(str(life_earned_minor)) / Decimal("100")),
+                    "balance_minor": int(avail_minor),
+                    "pending_minor": int(res_minor),
+                }
+
+                # 4. Retrieve Saved Payment Methods & Apply Role-Based Privacy Masking
+                raw_methods = None
+                if hasattr(repo, "get_user_payment_methods"):
+                    raw_methods = repo.get_user_payment_methods(target_user_id)
+                if not isinstance(raw_methods, dict):
+                    raw_methods = {}
+
+                # Create masked variants
+                masked_methods = {}
+                for k, v in raw_methods.items():
+                    if v is None:
+                        masked_methods[k] = None
+                    elif k in ("bank_name", "preferred_method", "bank_account_holder"):
+                        masked_methods[k] = v
+                    else:
+                        masked_methods[k] = mask_payment_account(v)
+
+                active_payment_methods = dict(raw_methods) if is_super else dict(masked_methods)
+
+                # 5. Retrieve Order History & Calculate Summary
+                orders = []
+                if hasattr(repo, "list_orders_for_user"):
+                    orders = repo.list_orders_for_user(target_user_id, limit=100)
+                elif hasattr(repo, "get_orders_by_user"):
+                    orders = repo.get_orders_by_user(target_user_id)
+                if not isinstance(orders, list):
+                    orders = []
+
+                approved_count = 0
+                rejected_count = 0
+                pending_count = 0
+                total_rewards_earned_minor = 0
+
+                sanitized_orders = []
+                for o in orders:
+                    if isinstance(o, dict):
+                        o_item = dict(o)
+                        st = str(o_item.get("status") or "").upper()
+                        if st in ("APPROVED", "PROCESSED", "COMPLETED"):
+                            approved_count += 1
+                            r_minor = o_item.get("reward_paisa") if o_item.get("reward_paisa") is not None else o_item.get("reward_minor")
+                            if r_minor is None and o_item.get("reward_bdt") is not None:
+                                try:
+                                    r_minor = int(float(o_item["reward_bdt"]) * 100)
+                                except (ValueError, TypeError):
+                                    r_minor = 0
+                            total_rewards_earned_minor += int(r_minor or 0)
+                        elif st in ("REJECTED", "EXPIRED"):
+                            rejected_count += 1
+                        elif st in ("PENDING", "PENDING_REVIEW", "PROCESSING", "SUBMITTED"):
+                            pending_count += 1
+
+                        if "amount_bdt" not in o_item and o_item.get("amount_minor") is not None:
+                            o_item["amount_bdt"] = float(Decimal(str(o_item["amount_minor"])) / Decimal("100"))
+                        if "reward_bdt" not in o_item and o_item.get("reward_minor") is not None:
+                            o_item["reward_bdt"] = float(Decimal(str(o_item["reward_minor"])) / Decimal("100"))
+
+                        if not is_super:
+                            for sensitive_field in ("wallet", "account_number", "recipient_wallet", "bank_account"):
+                                if sensitive_field in o_item and o_item[sensitive_field]:
+                                    o_item[sensitive_field] = mask_payment_account(o_item[sensitive_field])
+                        sanitized_orders.append(o_item)
+
+                orders_summary = {
+                    "total_orders": len(orders),
+                    "approved_orders": approved_count,
+                    "rejected_orders": rejected_count,
+                    "pending_orders": pending_count,
+                    "total_reward_earned_paisa": total_rewards_earned_minor,
+                    "total_reward_earned_bdt": float(Decimal(str(total_rewards_earned_minor)) / Decimal("100")),
+                }
+
+                # 6. Retrieve Withdrawals & Mask Account Details for Non-Super Admin
+                withdrawals = []
+                if hasattr(repo, "list_payouts_for_user"):
+                    withdrawals = repo.list_payouts_for_user(target_user_id, limit=50)
+                elif hasattr(repo, "get_payouts_by_user"):
+                    withdrawals = repo.get_payouts_by_user(target_user_id)
+                if not isinstance(withdrawals, list):
+                    withdrawals = []
+
+                sanitized_withdrawals = []
+                for w in withdrawals:
+                    if isinstance(w, dict):
+                        w_item = dict(w)
+                        method_val = str(
+                            w_item.get("payment_method")
+                            or w_item.get("method")
+                            or w_item.get("payout_method")
+                            or w_item.get("channel")
+                            or ""
+                        ).strip() or "Method unavailable"
+                        w_item["payment_method"] = method_val
+                        w_item["method"] = method_val
+
+                        if w_item.get("amount_minor") is not None and "amount_bdt" not in w_item:
+                            w_item["amount_bdt"] = float(Decimal(str(w_item["amount_minor"])) / Decimal("100"))
+
+                        raw_target = str(
+                            w_item.get("recipient_wallet")
+                            or w_item.get("account_number")
+                            or w_item.get("wallet_details")
+                            or w_item.get("wallet_number")
+                            or w_item.get("bank_account_number")
+                            or w_item.get("binance_uid")
+                            or ""
+                        ).strip()
+                        masked_target = mask_payment_account(raw_target) if raw_target else "N/A"
+                        w_item["wallet_masked"] = masked_target
+                        w_item["account_number_masked"] = masked_target
+
+                        if not is_super:
+                            for fld in ("recipient_wallet", "account_number", "wallet_details", "wallet_number", "bank_account_number", "binance_uid"):
+                                if fld in w_item and w_item[fld]:
+                                    w_item[fld] = masked_target
+                        sanitized_withdrawals.append(w_item)
+
+                # 7. Referral Information
+                referrals_count = 0
+                if hasattr(repo, "count_referrals") and callable(repo.count_referrals):
+                    try:
+                        referrals_count = repo.count_referrals(target_user_id)
+                    except Exception:
+                        referrals_count = 0
+
+                referral_info = {
+                    "referred_by": user.get("referred_by"),
+                    "referral_code": user.get("referral_code") or str(target_user_id),
+                    "total_referrals": referrals_count,
+                }
+
+                # 8. User Profile Construction (Sanitized of System Secrets)
+                profile = {
+                    "user_id": target_user_id,
+                    "telegram_id": int(user.get("telegram_id") or target_user_id),
+                    "username": user.get("username"),
+                    "first_name": user.get("first_name"),
+                    "last_name": user.get("last_name"),
+                    "display_name": user.get("display_name") or (f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or None),
+                    "status": user.get("status", "ACTIVE"),
+                    "account_status": user.get("status", "ACTIVE"),
+                    "created_at": user.get("created_at"),
+                    "registered_at": user.get("registered_at") or user.get("created_at"),
+                    "language": user.get("language") or user.get("lang") or "bn",
+                    "is_blocked": bool(user.get("status") in ("BLOCKED", "SUSPENDED") or user.get("is_blocked")),
+                    "financial_summary": financial_summary,
+                    "available_bdt": financial_summary["available_bdt"],
+                    "reserved_bdt": financial_summary["reserved_bdt"],
+                    "lifetime_paid_bdt": financial_summary["lifetime_paid_bdt"],
+                    "balance_minor": financial_summary["available_paisa"],
+                    "pending_minor": financial_summary["reserved_paisa"],
+                    "payment_methods": active_payment_methods,
+                    "payment_methods_masked": {k: mask_payment_account(v) for k, v in raw_methods.items() if v},
+                    "orders": sanitized_orders,
+                    "orders_summary": orders_summary,
+                    "withdrawals": sanitized_withdrawals,
+                    "referrals": referral_info,
+                    "privacy_mode": "unmasked" if is_super else "masked",
+                    "actor_role": actor_role,
+                }
+
+                # Strictly scrub any credential, hash, or auth token
+                for secret_key in ("password", "password_hash", "password_salt", "token", "session_token", "secret", "private_key", "credentials"):
+                    profile.pop(secret_key, None)
+
+                # 9. Audit Event Logging (USER_PROFILE_INSPECTED)
+                if aud_svc and hasattr(aud_svc, "log"):
+                    try:
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action="USER_PROFILE_INSPECTED",
+                            category="USER",
+                            entity_type="user",
+                            entity_id=str(target_user_id),
+                            details={
+                                "target_user_id": target_user_id,
+                                "mode": "unmasked" if is_super else "masked",
+                                "role": actor_role,
+                            },
+                            ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                            user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                            status="SUCCESS",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to record full profile audit log: %s", exc)
+
+                # 10. Return Secure Payload
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "profile": profile,
+                        "privacy_mode": "unmasked" if is_super else "masked",
+                    }),
+                )
+
+            # GET /api/admin/users/{user_id}/status — Current account status retrieval
+            if len(parts) == 5 and parts[4] == "status" and norm_method == "GET":
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({"success": False, "error": "user_not_found", "message": f"User '{target_user_id}' not found."}).encode("utf-8"),
+                    )
+
+                raw_st = str(user.get("account_status") or user.get("status") or "ACTIVE").upper()
+                is_blk = bool(raw_st in ("BLOCKED", "SUSPENDED") or user.get("is_blocked"))
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "user_id": target_user_id,
+                        "status": raw_st,
+                        "account_status": raw_st,
+                        "is_blocked": is_blk,
+                        "updated_at": user.get("updated_at"),
+                    }),
+                )
+
+            # POST / PATCH /api/admin/users/{user_id}/status — Managed status transitions (Phase 3, Milestone 3.2)
+            if len(parts) == 5 and parts[4] == "status" and norm_method in ("POST", "PATCH"):
+                # Super Admin privilege strictly required
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators are authorized to modify user account status.",
+                        }).encode("utf-8"),
+                    )
+
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({"success": False, "error": "user_not_found", "message": f"User '{target_user_id}' not found."}).encode("utf-8"),
+                    )
+
+                cur_status = str(user.get("account_status") or user.get("status") or "ACTIVE").upper()
+                if cur_status not in ("ACTIVE", "SUSPENDED", "BLOCKED"):
+                    cur_status = "ACTIVE"
+
                 new_status = str(json_payload.get("status") or "").strip().upper()
                 if new_status not in ("ACTIVE", "SUSPENDED", "BLOCKED"):
                     return (
                         400,
                         base_headers,
-                        json.dumps({"success": False, "error": "invalid_status", "message": "Status must be ACTIVE, SUSPENDED, or BLOCKED."}).encode("utf-8"),
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_status",
+                            "message": f"Status must be ACTIVE, SUSPENDED, or BLOCKED, got '{new_status}'.",
+                        }).encode("utf-8"),
                     )
 
+                if new_status == cur_status:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "redundant_status_change",
+                            "message": f"User '{target_user_id}' is already in status '{cur_status}'.",
+                        }).encode("utf-8"),
+                    )
+
+                # Valid transition validation
+                valid_transitions = {
+                    "ACTIVE": {"SUSPENDED", "BLOCKED"},
+                    "SUSPENDED": {"ACTIVE", "BLOCKED"},
+                    "BLOCKED": {"ACTIVE", "SUSPENDED"},
+                }
+                if new_status not in valid_transitions.get(cur_status, set()):
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "unsupported_transition",
+                            "message": f"Cannot transition user from '{cur_status}' to '{new_status}'.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "").strip()
+                if new_status in ("SUSPENDED", "BLOCKED") and len(reason) < 3:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "missing_reason",
+                            "message": "A meaningful reason (minimum 3 characters) is required when suspending or blocking a user.",
+                        }).encode("utf-8"),
+                    )
+
+                # Execute transition — balances, ledger, orders, and referrals are fully preserved
                 if hasattr(usr_svc, "set_account_status"):
                     usr_svc.set_account_status(target_user_id, new_status)
                 if hasattr(repo, "update_user"):
-                    repo.update_user(target_user_id, status=new_status)
-                reason = str(json_payload.get("reason") or "").strip()
-                aud_svc.log(
-                    actor_telegram_id=auth_user_id,
-                    action="USER_STATUS_CHANGE",
-                    entity_type="user",
-                    entity_id=str(target_user_id),
-                    details={"new_status": new_status, "reason": reason},
-                )
+                    repo.update_user(target_user_id, account_status=new_status, status=new_status, status_reason=reason)
+
+                # Audit event resolution (Canonical USER_STATUS_CHANGE matching existing contract)
+                audit_action = "USER_STATUS_CHANGE"
+
+                if aud_svc and hasattr(aud_svc, "log"):
+                    try:
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action=audit_action,
+                            category="USER",
+                            entity_type="user",
+                            entity_id=str(target_user_id),
+                            details={
+                                "old_status": cur_status,
+                                "new_status": new_status,
+                                "reason": reason,
+                            },
+                            ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                            user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                            status="SUCCESS",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to record user status change audit log: %s", exc)
+
                 return (
                     200,
                     base_headers,
-                    json.dumps({"success": True, "message": f"User status successfully updated to {new_status}."}).encode("utf-8"),
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"User status successfully updated from {cur_status} to {new_status}.",
+                        "previous_status": cur_status,
+                        "status": new_status,
+                        "account_status": new_status,
+                        "is_blocked": new_status in ("SUSPENDED", "BLOCKED"),
+                    }),
+                )
+
+            # POST /api/admin/users/{user_id}/balance-adjustment (Phase 3, Milestone 3.2)
+            if (
+                (len(parts) == 5 and parts[4] in ("balance-adjustment", "balance-adjust"))
+                or (len(parts) == 6 and parts[4] == "balance" and parts[5] == "adjust")
+            ):
+                if norm_method != "POST":
+                    return (
+                        405,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "method_not_allowed",
+                            "message": f"Method '{norm_method}' not allowed for balance adjustment endpoint.",
+                        }).encode("utf-8"),
+                    )
+
+                # Super Admin privilege strictly required
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators are authorized to perform administrative balance adjustments.",
+                        }).encode("utf-8"),
+                    )
+
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({"success": False, "error": "user_not_found", "message": f"User '{target_user_id}' not found."}).encode("utf-8"),
+                    )
+
+                # Amount extraction and integer paisa validation
+                raw_amount = json_payload.get("amount_paisa")
+                if raw_amount is None:
+                    raw_amount = json_payload.get("amount_minor")
+                if raw_amount is None:
+                    raw_amount = json_payload.get("amount")
+                if raw_amount is None and "amount_bdt" in json_payload:
+                    raw_bdt = json_payload.get("amount_bdt")
+                    if isinstance(raw_bdt, float):
+                        return (
+                            400,
+                            base_headers,
+                            json.dumps({
+                                "success": False,
+                                "error": "floating_point_rejected",
+                                "message": "Floating-point amounts are strictly prohibited. Please provide amount_paisa as an integer.",
+                            }).encode("utf-8"),
+                        )
+                    try:
+                        raw_amount = int(Decimal(str(raw_bdt)) * 100)
+                    except Exception:
+                        return (400, base_headers, json.dumps({"success": False, "error": "invalid_amount", "message": "Invalid amount_bdt."}).encode("utf-8"))
+
+                if isinstance(raw_amount, float):
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "floating_point_rejected",
+                            "message": "Floating-point amounts are strictly prohibited. All financial adjustments must use integer paisa.",
+                        }).encode("utf-8"),
+                    )
+
+                try:
+                    amount_paisa = int(raw_amount)
+                except (ValueError, TypeError):
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_amount",
+                            "message": f"Amount must be a valid integer paisa, got '{raw_amount}'.",
+                        }).encode("utf-8"),
+                    )
+
+                if amount_paisa <= 0:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_amount",
+                            "message": f"Amount must be strictly positive integer paisa (> 0), got {amount_paisa}.",
+                        }).encode("utf-8"),
+                    )
+
+                direction = str(json_payload.get("direction") or "").strip().upper()
+                if direction not in ("CREDIT", "DEBIT"):
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_direction",
+                            "message": f"Direction must be 'CREDIT' or 'DEBIT', got '{direction}'.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "").strip()
+                if not reason or len(reason) < 3:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "missing_reason",
+                            "message": "A descriptive justification reason (minimum 3 characters) is required for balance adjustments.",
+                        }).encode("utf-8"),
+                    )
+
+                # Check current balance for DEBIT
+                bal = repo.get_user_balance(target_user_id) if hasattr(repo, "get_user_balance") else None
+                if not isinstance(bal, dict):
+                    bal = repo.get_balance(target_user_id) if hasattr(repo, "get_balance") else {}
+                cur_avail_paisa = int(bal.get("available_paisa") if bal.get("available_paisa") is not None else bal.get("balance_minor", 0))
+
+                if direction == "DEBIT" and cur_avail_paisa < amount_paisa:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "insufficient_funds",
+                            "message": f"Insufficient funds: User available balance is {cur_avail_paisa} paisa, cannot debit {amount_paisa} paisa.",
+                            "current_balance_paisa": cur_avail_paisa,
+                        }).encode("utf-8"),
+                    )
+
+                idempotency_key = str(json_payload.get("idempotency_key") or "").strip() or None
+                reference_id = str(json_payload.get("reference_id") or "").strip() or None
+
+                if not led_svc:
+                    return (
+                        500,
+                        base_headers,
+                        json.dumps({"success": False, "error": "ledger_service_unavailable", "message": "LedgerService is not initialized."}).encode("utf-8"),
+                    )
+
+                ok, status_msg, journal_data = led_svc.create_administrative_adjustment(
+                    user_id=target_user_id,
+                    amount_minor=amount_paisa,
+                    direction=direction,
+                    reason=reason,
+                    actor_id=f"telegram:{auth_user_id}",
+                    idempotency_key=idempotency_key,
+                    reference_id=reference_id,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "adjustment_failed",
+                            "message": f"Double-entry balance adjustment failed: {status_msg}",
+                        }).encode("utf-8"),
+                    )
+
+                is_idempotent_replay = (status_msg == "IDEMPOTENT_EXISTING")
+
+                # Audit logging for newly committed adjustment
+                if not is_idempotent_replay and aud_svc and hasattr(aud_svc, "log"):
+                    try:
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action="BALANCE_ADJUSTED",
+                            category="FINANCIAL",
+                            entity_type="user",
+                            entity_id=str(target_user_id),
+                            details={
+                                "direction": direction,
+                                "amount_paisa": amount_paisa,
+                                "amount_bdt": float(Decimal(str(amount_paisa)) / Decimal("100")),
+                                "reason": reason,
+                                "entry_code": journal_data.get("entry_code") if journal_data else None,
+                                "transaction_id": journal_data.get("transaction_id") if journal_data else None,
+                                "idempotency_key": idempotency_key,
+                                "previous_balance_paisa": cur_avail_paisa,
+                                "new_balance_paisa": cur_avail_paisa + amount_paisa if direction == "CREDIT" else cur_avail_paisa - amount_paisa,
+                            },
+                            ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                            user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                            status="SUCCESS",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to record balance adjustment audit log: %s", exc)
+
+                updated_bal = repo.get_user_balance(target_user_id) if hasattr(repo, "get_user_balance") else None
+                if not isinstance(updated_bal, dict):
+                    updated_bal = repo.get_balance(target_user_id) if hasattr(repo, "get_balance") else {}
+                new_avail_paisa = int(updated_bal.get("available_paisa") if updated_bal.get("available_paisa") is not None else updated_bal.get("balance_minor", 0))
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Successfully {direction.lower()}ed {amount_paisa} paisa to user {target_user_id}.",
+                        "is_idempotent_replay": is_idempotent_replay,
+                        "transaction": journal_data,
+                        "previous_balance_paisa": cur_avail_paisa,
+                        "new_balance_paisa": new_avail_paisa,
+                        "previous_balance_bdt": float(Decimal(str(cur_avail_paisa)) / Decimal("100")),
+                        "new_balance_bdt": float(Decimal(str(new_avail_paisa)) / Decimal("100")),
+                    }),
+                )
+
+            # POST /api/admin/users/{user_id}/notes — Add administrative note (Phase 3, Milestone 3.2)
+            if len(parts) == 5 and parts[4] == "notes" and norm_method == "POST":
+                if not has_admin_permission(auth_user_id, "notes:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to create administrative notes.",
+                        }).encode("utf-8"),
+                    )
+
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({"success": False, "error": "user_not_found", "message": f"User '{target_user_id}' not found."}).encode("utf-8"),
+                    )
+
+                note_text = str(json_payload.get("note") or "").strip()
+                if not note_text:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({"success": False, "error": "missing_note", "message": "Note text cannot be empty."}).encode("utf-8"),
+                    )
+                if len(note_text) > 2000:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({"success": False, "error": "note_too_long", "message": "Note text exceeds maximum length of 2000 characters."}).encode("utf-8"),
+                    )
+
+                category = str(json_payload.get("category") or "GENERAL").strip().upper()
+                admin_username = getattr(session, "user_data", {}).get("username")
+
+                created_note = repo.create_admin_note(
+                    user_id=target_user_id,
+                    note_text=note_text,
+                    admin_id=auth_user_id,
+                    category=category,
+                    admin_username=admin_username,
+                )
+
+                if aud_svc and hasattr(aud_svc, "log"):
+                    try:
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action="ADMIN_NOTE_CREATED",
+                            category="USER",
+                            entity_type="user",
+                            entity_id=str(target_user_id),
+                            details={
+                                "note_id": created_note.get("note_id"),
+                                "category": category,
+                            },
+                            ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                            user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                            status="SUCCESS",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to record admin note audit log: %s", exc)
+
+                return (
+                    201,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": "Admin note successfully created.",
+                        "note": created_note,
+                    }),
+                )
+
+            # GET /api/admin/users/{user_id}/notes — Paginated administrative notes retrieval
+            if len(parts) == 5 and parts[4] == "notes" and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "notes:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view administrative notes.",
+                        }).encode("utf-8"),
+                    )
+
+                user = None
+                if hasattr(repo, "get_user_by_telegram_id"):
+                    user = repo.get_user_by_telegram_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user_by_id"):
+                    user = repo.get_user_by_id(target_user_id)
+                if not isinstance(user, dict) and hasattr(repo, "get_user"):
+                    user = repo.get_user(target_user_id)
+
+                if not user or not isinstance(user, dict):
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({"success": False, "error": "user_not_found", "message": f"User '{target_user_id}' not found."}).encode("utf-8"),
+                    )
+
+                try:
+                    limit = int(query_params.get("limit", [20])[0])
+                    offset = int(query_params.get("offset", [0])[0])
+                except (ValueError, TypeError):
+                    limit, offset = 20, 0
+
+                notes, total = repo.list_admin_notes(target_user_id, limit=limit, offset=offset)
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "notes": notes,
+                        "total": total,
+                        "limit": limit,
+                        "offset": offset,
+                    }),
                 )
 
     # -------------------------------------------------------------------------
@@ -3878,6 +4769,1040 @@ def handle_admin_api_request(
                 200,
                 base_headers,
                 json.dumps({"success": True, "message": "Withdrawal marked as PAID successfully."}).encode("utf-8"),
+            )
+
+    # -------------------------------------------------------------------------
+    # 9. FINANCIAL LEDGER MODULE (Phase 2, Milestone 2.4.1)
+    # -------------------------------------------------------------------------
+    if section == "ledger":
+        # Strictly READ-ONLY endpoint
+        if norm_method != "GET":
+            return (
+                405,
+                base_headers,
+                json.dumps({
+                    "success": False,
+                    "error": "method_not_allowed",
+                    "message": f"Method '{norm_method}' is not allowed for ledger endpoint.",
+                }).encode("utf-8"),
+            )
+
+        # RBAC Permission Check
+        if not has_admin_permission(auth_user_id, "ledger:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "success": False,
+                    "error": "forbidden_insufficient_permissions",
+                    "message": "Access denied: Insufficient permissions to access financial ledger records.",
+                }).encode("utf-8"),
+            )
+
+        # GET /api/admin/ledger — Paginated ledger entries list
+        if len(parts) == 3:
+            # 1. Parameter Validation
+            # Pagination: page
+            raw_page = query_params.get("page", [None])[0]
+            if raw_page is not None and str(raw_page).strip() != "":
+                try:
+                    page = int(raw_page)
+                    if page < 1:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_page",
+                            "message": "Parameter 'page' must be a positive integer >= 1.",
+                        }).encode("utf-8"))
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_page",
+                        "message": f"Parameter 'page' must be an integer, got '{raw_page}'.",
+                    }).encode("utf-8"))
+            else:
+                page = 1
+
+            # Pagination: page_size / limit
+            raw_ps = query_params.get("page_size", [query_params.get("limit", [None])[0]])[0]
+            max_limit = getattr(getattr(repo, "config", None), "pagination_max_limit", 100) or 100
+            if raw_ps is not None and str(raw_ps).strip() != "":
+                try:
+                    parsed_ps = int(raw_ps)
+                    if parsed_ps < 1:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_page_size",
+                            "message": "Parameter 'page_size' must be a positive integer >= 1.",
+                        }).encode("utf-8"))
+                    page_size = min(parsed_ps, max_limit)
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_page_size",
+                        "message": f"Parameter 'page_size' must be an integer, got '{raw_ps}'.",
+                    }).encode("utf-8"))
+            else:
+                page_size = min(20, max_limit)
+
+            # Pagination: offset
+            raw_offset = query_params.get("offset", [None])[0]
+            if raw_offset is not None and str(raw_offset).strip() != "":
+                try:
+                    offset = int(raw_offset)
+                    if offset < 0:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_offset",
+                            "message": "Parameter 'offset' must be >= 0.",
+                        }).encode("utf-8"))
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_offset",
+                        "message": f"Parameter 'offset' must be an integer, got '{raw_offset}'.",
+                    }).encode("utf-8"))
+            else:
+                offset = (page - 1) * page_size
+
+            # Filter: user_id
+            raw_uid = query_params.get("user_id", [None])[0]
+            target_uid = None
+            if raw_uid is not None and str(raw_uid).strip() != "":
+                try:
+                    target_uid = int(raw_uid)
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_user_id",
+                        "message": f"Parameter 'user_id' must be an integer, got '{raw_uid}'.",
+                    }).encode("utf-8"))
+
+            account_id = query_params.get("account_id", [None])[0]
+            if account_id:
+                account_id = str(account_id).strip()
+
+            entry_type = query_params.get("entry_type", [None])[0]
+            if entry_type:
+                entry_type = str(entry_type).strip().upper()
+
+            entry_status = query_params.get("status", [None])[0]
+            if entry_status:
+                entry_status = str(entry_status).strip().upper()
+
+            transaction_id = query_params.get("transaction_id", [query_params.get("entry_code", [None])[0]])[0]
+            if transaction_id:
+                transaction_id = str(transaction_id).strip()
+
+            # Date Range Validation
+            raw_start = query_params.get("start_date", [None])[0]
+            start_ok, norm_start, start_err = _parse_query_date(raw_start, is_end_of_day=False)
+            if not start_ok:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_format",
+                    "message": start_err,
+                }).encode("utf-8"))
+
+            raw_end = query_params.get("end_date", [None])[0]
+            end_ok, norm_end, end_err = _parse_query_date(raw_end, is_end_of_day=True)
+            if not end_ok:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_format",
+                    "message": end_err,
+                }).encode("utf-8"))
+
+            if norm_start and norm_end and norm_start > norm_end:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_range",
+                    "message": "start_date cannot be later than end_date.",
+                }).encode("utf-8"))
+
+            # 2. Query Execution via Service/DAO
+            try:
+                entries_list, total = led_svc.list_entries_paginated(
+                    account_id=account_id,
+                    user_id=target_uid,
+                    entry_type=entry_type,
+                    status=entry_status,
+                    transaction_id=transaction_id,
+                    start_date=norm_start,
+                    end_date=norm_end,
+                    limit=page_size,
+                    offset=offset,
+                )
+            except Exception as exc:
+                logger.exception("Failed to query ledger entries: %s", exc)
+                return (500, base_headers, json.dumps({
+                    "success": False,
+                    "error": "database_error",
+                    "message": "Failed to fetch ledger transactions from database.",
+                }).encode("utf-8"))
+
+            normalized_entries = [_normalize_ledger_record(e) for e in entries_list]
+            total_pages = ((total + page_size - 1) // page_size) if total > 0 else 1
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "data": normalized_entries,
+                    "entries": normalized_entries,
+                    "total": total,
+                    "pagination": {
+                        "page": page,
+                        "page_size": page_size,
+                        "total": total,
+                        "total_pages": total_pages,
+                        "has_next": (offset + len(normalized_entries)) < total,
+                        "has_prev": page > 1,
+                    },
+                }),
+            )
+
+        # GET /api/admin/ledger/{entry_code} — Single entry details
+        if len(parts) == 4:
+            entry_code = parts[3]
+            try:
+                entry = led_svc.get_entry_by_code(entry_code)
+            except Exception as exc:
+                logger.exception("Failed to get ledger entry '%s': %s", entry_code, exc)
+                return (500, base_headers, json.dumps({
+                    "success": False,
+                    "error": "database_error",
+                    "message": "Failed to retrieve ledger entry.",
+                }).encode("utf-8"))
+
+            if not entry:
+                return (
+                    404,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "ledger_entry_not_found",
+                        "message": f"Ledger transaction '{entry_code}' not found.",
+                    }).encode("utf-8"),
+                )
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "data": _normalize_ledger_record(entry),
+                    "entry": _normalize_ledger_record(entry),
+                }),
+            )
+
+    # -------------------------------------------------------------------------
+    # 10. AUDIT TRAIL MODULE (Phase 2, Milestone 2.4.1)
+    # -------------------------------------------------------------------------
+    if section in ("audit-logs", "audit", "audits"):
+        # Strictly READ-ONLY endpoint
+        if norm_method != "GET":
+            return (
+                405,
+                base_headers,
+                json.dumps({
+                    "success": False,
+                    "error": "method_not_allowed",
+                    "message": f"Method '{norm_method}' is not allowed for audit logs endpoint.",
+                }).encode("utf-8"),
+            )
+
+        # RBAC Permission Check
+        if not has_admin_permission(auth_user_id, "audit:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+            return (
+                403,
+                base_headers,
+                json.dumps({
+                    "success": False,
+                    "error": "forbidden_insufficient_permissions",
+                    "message": "Access denied: Insufficient permissions to access audit log records.",
+                }).encode("utf-8"),
+            )
+
+        # GET /api/admin/audit-logs — Paginated audit logs list
+        if len(parts) == 3:
+            # 1. Parameter Validation
+            # Pagination: page
+            raw_page = query_params.get("page", [None])[0]
+            if raw_page is not None and str(raw_page).strip() != "":
+                try:
+                    page = int(raw_page)
+                    if page < 1:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_page",
+                            "message": "Parameter 'page' must be a positive integer >= 1.",
+                        }).encode("utf-8"))
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_page",
+                        "message": f"Parameter 'page' must be an integer, got '{raw_page}'.",
+                    }).encode("utf-8"))
+            else:
+                page = 1
+
+            # Pagination: page_size / limit
+            raw_ps = query_params.get("page_size", [query_params.get("limit", [None])[0]])[0]
+            max_limit = getattr(getattr(repo, "config", None), "pagination_max_limit", 100) or 100
+            if raw_ps is not None and str(raw_ps).strip() != "":
+                try:
+                    parsed_ps = int(raw_ps)
+                    if parsed_ps < 1:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_page_size",
+                            "message": "Parameter 'page_size' must be a positive integer >= 1.",
+                        }).encode("utf-8"))
+                    page_size = min(parsed_ps, max_limit)
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_page_size",
+                        "message": f"Parameter 'page_size' must be an integer, got '{raw_ps}'.",
+                    }).encode("utf-8"))
+            else:
+                page_size = min(20, max_limit)
+
+            # Pagination: offset
+            raw_offset = query_params.get("offset", [None])[0]
+            if raw_offset is not None and str(raw_offset).strip() != "":
+                try:
+                    offset = int(raw_offset)
+                    if offset < 0:
+                        return (400, base_headers, json.dumps({
+                            "success": False,
+                            "error": "invalid_offset",
+                            "message": "Parameter 'offset' must be >= 0.",
+                        }).encode("utf-8"))
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_offset",
+                        "message": f"Parameter 'offset' must be an integer, got '{raw_offset}'.",
+                    }).encode("utf-8"))
+            else:
+                offset = (page - 1) * page_size
+
+            # Filter: actor_telegram_id
+            raw_tid = query_params.get("actor_telegram_id", [None])[0]
+            target_tid = None
+            if raw_tid is not None and str(raw_tid).strip() != "":
+                try:
+                    target_tid = int(raw_tid)
+                except (ValueError, TypeError):
+                    return (400, base_headers, json.dumps({
+                        "success": False,
+                        "error": "invalid_actor_telegram_id",
+                        "message": f"Parameter 'actor_telegram_id' must be an integer, got '{raw_tid}'.",
+                    }).encode("utf-8"))
+
+            actor_id = query_params.get("actor_id", [None])[0]
+            if actor_id:
+                actor_id = str(actor_id).strip()
+
+            category = query_params.get("category", [None])[0]
+            if category:
+                category = str(category).strip().upper()
+
+            action = query_params.get("action", [None])[0]
+            if action:
+                action = str(action).strip()
+
+            log_status = query_params.get("status", [None])[0]
+            if log_status:
+                log_status = str(log_status).strip().upper()
+
+            entity_type = query_params.get("entity_type", [query_params.get("target_type", [None])[0]])[0]
+            if entity_type:
+                entity_type = str(entity_type).strip()
+
+            entity_id = query_params.get("entity_id", [query_params.get("target_id", [None])[0]])[0]
+            if entity_id:
+                entity_id = str(entity_id).strip()
+
+            # Date Range Validation
+            raw_start = query_params.get("start_date", [None])[0]
+            start_ok, norm_start, start_err = _parse_query_date(raw_start, is_end_of_day=False)
+            if not start_ok:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_format",
+                    "message": start_err,
+                }).encode("utf-8"))
+
+            raw_end = query_params.get("end_date", [None])[0]
+            end_ok, norm_end, end_err = _parse_query_date(raw_end, is_end_of_day=True)
+            if not end_ok:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_format",
+                    "message": end_err,
+                }).encode("utf-8"))
+
+            if norm_start and norm_end and norm_start > norm_end:
+                return (400, base_headers, json.dumps({
+                    "success": False,
+                    "error": "invalid_date_range",
+                    "message": "start_date cannot be later than end_date.",
+                }).encode("utf-8"))
+
+            # 2. Query Execution via AuditService / AuditDAO
+            try:
+                logs_list, total = aud_svc.list_logs_paginated(
+                    actor_id=actor_id,
+                    actor_telegram_id=target_tid,
+                    action=action,
+                    category=category,
+                    status=log_status,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    start_date=norm_start,
+                    end_date=norm_end,
+                    limit=page_size,
+                    offset=offset,
+                )
+            except Exception as exc:
+                logger.exception("Failed to query audit logs: %s", exc)
+                return (500, base_headers, json.dumps({
+                    "success": False,
+                    "error": "database_error",
+                    "message": "Failed to fetch audit log records from database.",
+                }).encode("utf-8"))
+
+            # 3. Automated PII Sanitization
+            sanitized_logs = [_sanitize_audit_log_record(l) for l in logs_list]
+            total_pages = ((total + page_size - 1) // page_size) if total > 0 else 1
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "data": sanitized_logs,
+                    "logs": sanitized_logs,
+                    "total": total,
+                    "pagination": {
+                        "page": page,
+                        "page_size": page_size,
+                        "total": total,
+                        "total_pages": total_pages,
+                        "has_next": (offset + len(sanitized_logs)) < total,
+                        "has_prev": page > 1,
+                    },
+                }),
+            )
+
+        # GET /api/admin/audit-logs/{log_id} — Single log details
+        if len(parts) == 4:
+            log_id = parts[3]
+            try:
+                log_entry = aud_svc.get_log_by_id(log_id)
+            except Exception as exc:
+                logger.exception("Failed to get audit log '%s': %s", log_id, exc)
+                return (500, base_headers, json.dumps({
+                    "success": False,
+                    "error": "database_error",
+                    "message": "Failed to retrieve audit log entry.",
+                }).encode("utf-8"))
+
+            if not log_entry:
+                return (
+                    404,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "audit_log_not_found",
+                        "message": f"Audit log record '{log_id}' not found.",
+                    }).encode("utf-8"),
+                )
+
+            sanitized_entry = _sanitize_audit_log_record(log_entry)
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "data": sanitized_entry,
+                    "log": sanitized_entry,
+                }),
+            )
+
+    # -------------------------------------------------------------------------
+    # 11. DISPUTES MANAGEMENT MODULE (Phase 3, Milestone 3.2)
+    # -------------------------------------------------------------------------
+    if section in ("disputes", "dispute"):
+        # POST /api/admin/disputes — Open a new dispute against an eligible order/transaction
+        if len(parts) == 3 and norm_method == "POST":
+            if not has_admin_permission(auth_user_id, "disputes:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to create disputes.",
+                    }).encode("utf-8"),
+                )
+
+            order_code = str(json_payload.get("order_code") or json_payload.get("order_id") or "").strip()
+            if not order_code:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "missing_target_order",
+                        "message": "A valid target order_code or order_id is required to create a dispute.",
+                    }).encode("utf-8"),
+                )
+
+            # Target order existence verification
+            target_order = None
+            if hasattr(repo, "get_order_by_code"):
+                target_order = repo.get_order_by_code(order_code)
+            if not target_order and hasattr(repo, "get_order"):
+                target_order = repo.get_order(order_code)
+            if not target_order and hasattr(repo, "get_order_by_id"):
+                try:
+                    target_order = repo.get_order_by_id(int(order_code))
+                except (ValueError, TypeError):
+                    pass
+
+            if not target_order:
+                return (
+                    404,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "order_not_found",
+                        "message": f"Target order '{order_code}' does not exist.",
+                    }).encode("utf-8"),
+                )
+
+            reason = str(json_payload.get("reason") or "").strip()
+            if not reason or len(reason) < 3:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "missing_reason",
+                        "message": "A descriptive reason (minimum 3 characters) is required to open a dispute.",
+                    }).encode("utf-8"),
+                )
+
+            target_uid = target_order.get("user_id") or target_order.get("telegram_id") or json_payload.get("user_id")
+            resolved_uid = int(target_uid) if target_uid is not None else None
+            resolved_order_code = str(target_order.get("order_code") or order_code)
+            resolved_order_id = target_order.get("order_id") or target_order.get("id")
+
+            dispute_payload = {
+                "order_code": resolved_order_code,
+                "order_id": resolved_order_id,
+                "user_id": resolved_uid,
+                "telegram_id": resolved_uid,
+                "reason": reason,
+                "category": str(json_payload.get("category") or "ORDER_DISPUTE").strip().upper(),
+                "status": "OPEN",
+                "opened_by": auth_user_id,
+                "opened_by_admin": getattr(session, "user_data", {}).get("username") or f"Admin_{auth_user_id}",
+                "actor_id": f"telegram:{auth_user_id}",
+            }
+
+            created_dispute = repo.create_dispute(dispute_payload)
+
+            # Audit event logging (DISPUTE_CREATED) — Zero financial mutation
+            if aud_svc and hasattr(aud_svc, "log"):
+                try:
+                    aud_svc.log(
+                        actor_telegram_id=auth_user_id,
+                        actor_id=f"telegram:{auth_user_id}",
+                        action="DISPUTE_CREATED",
+                        category="ORDER",
+                        entity_type="dispute",
+                        entity_id=str(created_dispute.get("dispute_code")),
+                        details={
+                            "order_code": resolved_order_code,
+                            "user_id": resolved_uid,
+                            "reason": reason,
+                        },
+                        ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                        user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                        status="SUCCESS",
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to record dispute creation audit log: %s", exc)
+
+            return (
+                201,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "message": "Dispute record successfully created.",
+                    "dispute": created_dispute,
+                }),
+            )
+
+        # GET /api/admin/disputes — Paginated disputes list
+        if len(parts) == 3 and norm_method == "GET":
+            if not has_admin_permission(auth_user_id, "disputes:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to view disputes.",
+                    }).encode("utf-8"),
+                )
+
+            status_filter = query_params.get("status", ["ALL"])[0]
+            try:
+                limit = int(query_params.get("limit", [20])[0])
+                offset = int(query_params.get("offset", [0])[0])
+            except (ValueError, TypeError):
+                limit, offset = 20, 0
+
+            disputes_list, total = repo.list_disputes_paginated(status=status_filter, limit=limit, offset=offset)
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "disputes": disputes_list,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )
+
+        # Dispute-specific endpoints
+        if len(parts) >= 4:
+            dispute_code = parts[3]
+
+            # GET /api/admin/disputes/{dispute_code} — Retrieve dispute details
+            if len(parts) == 4 and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "disputes:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view dispute details.",
+                        }).encode("utf-8"),
+                    )
+
+                dispute = repo.get_dispute(dispute_code)
+                if not dispute:
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "dispute_not_found",
+                            "message": f"Dispute '{dispute_code}' not found.",
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "dispute": dispute,
+                    }),
+                )
+
+            # PATCH / POST /api/admin/disputes/{dispute_code}/status — Status transition & resolution
+            if (len(parts) == 5 and parts[4] in ("status", "resolve")) and norm_method in ("PATCH", "POST"):
+                if not has_admin_permission(auth_user_id, "disputes:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to modify dispute status.",
+                        }).encode("utf-8"),
+                    )
+
+                dispute = repo.get_dispute(dispute_code)
+                if not dispute:
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "dispute_not_found",
+                            "message": f"Dispute '{dispute_code}' not found.",
+                        }).encode("utf-8"),
+                    )
+
+                target_status = str(json_payload.get("status") or "").strip().upper()
+                if not target_status and parts[4] == "resolve":
+                    target_status = "RESOLVED"
+
+                reason = str(json_payload.get("reason") or json_payload.get("admin_notes") or "").strip()
+                if target_status in ("RESOLVED", "UPHELD", "REVERSED", "DISMISSED") and len(reason) < 3:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "missing_reason",
+                            "message": "A meaningful resolution reason (minimum 3 characters) is required.",
+                        }).encode("utf-8"),
+                    )
+
+                ok, err_msg, updated_dispute = repo.update_dispute_status(
+                    dispute_code=dispute_code,
+                    new_status=target_status,
+                    admin_id=auth_user_id,
+                    reason=reason,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_status_transition",
+                            "message": err_msg or "Failed to update dispute status.",
+                        }).encode("utf-8"),
+                    )
+
+                # Audit event (DISPUTE_STATUS_CHANGED / DISPUTE_RESOLVED) — Strictly zero financial side effects
+                audit_action = "DISPUTE_RESOLVED" if target_status in ("RESOLVED", "UPHELD", "REVERSED", "DISMISSED") else "DISPUTE_STATUS_CHANGED"
+                if aud_svc and hasattr(aud_svc, "log"):
+                    try:
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action=audit_action,
+                            category="ORDER",
+                            entity_type="dispute",
+                            entity_id=str(dispute_code),
+                            details={
+                                "new_status": target_status,
+                                "reason": reason,
+                            },
+                            ip_address=headers.get("x-forwarded-for") or headers.get("X-Forwarded-For"),
+                            user_agent=headers.get("user-agent") or headers.get("User-Agent"),
+                            status="SUCCESS",
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to record dispute status change audit log: %s", exc)
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Dispute status successfully updated to {target_status}.",
+                        "dispute": updated_dispute,
+                    }),
+                )
+
+    # -------------------------------------------------------------------------
+    # Live Bot Settings Endpoints (Phase 4, Milestone 4.1)
+    # -------------------------------------------------------------------------
+    if norm_path.startswith("/api/admin/settings"):
+        parts = norm_path.split("/")
+        # parts: ['', 'api', 'admin', 'settings', ...]
+
+        # GET /api/admin/settings/history or /api/admin/settings/audit
+        if len(parts) >= 5 and parts[4] in ("history", "audit"):
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+            if not has_admin_permission(auth_user_id, "settings:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to view settings history.",
+                    }).encode("utf-8"),
+                )
+
+            # Query audit trail for settings updates
+            history_logs = []
+            if aud_svc is not None:
+                try:
+                    if hasattr(aud_svc, "list_logs"):
+                        history_logs = aud_svc.list_logs(category="SYSTEM_AND_CONFIGURATION", limit=50)
+                    elif hasattr(aud_svc, "list_logs_paginated"):
+                        logs, _ = aud_svc.list_logs_paginated(category="SYSTEM_AND_CONFIGURATION", limit=50)
+                        history_logs = logs
+                except Exception as exc:
+                    logger.warning("Error fetching settings history from audit_service: %s", exc)
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "history": history_logs,
+                    "total": len(history_logs),
+                }),
+            )
+
+        # GET /api/admin/settings — List all settings with metadata
+        if len(parts) == 4 and norm_path == "/api/admin/settings":
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "settings:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view system settings.",
+                        }).encode("utf-8"),
+                    )
+
+                settings_list = set_svc.get_all_with_metadata() if hasattr(set_svc, "get_all_with_metadata") else []
+                user_is_super = is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids)
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "settings": settings_list,
+                        "categories": ["operations", "features", "limits", "rates", "system"],
+                        "can_edit": user_is_super,
+                    }),
+                )
+
+            # POST /api/admin/settings — Mutate one or more settings (Super Admin only)
+            if norm_method in ("POST", "PATCH", "PUT"):
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can modify live bot settings.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Live settings update via Admin Control Center").strip()
+                ip_addr = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For")
+                u_agent = headers.get("user-agent") or headers.get("User-Agent")
+
+                # Single setting update: {"key": "maintenance_mode", "value": true}
+                if "key" in json_payload:
+                    key = str(json_payload["key"]).strip()
+                    value = json_payload.get("value")
+                    if value is None:
+                        return (
+                            400,
+                            base_headers,
+                            json.dumps({
+                                "success": False,
+                                "error": "missing_setting_value",
+                                "message": f"Value is required for setting '{key}'.",
+                            }).encode("utf-8"),
+                        )
+
+                    ok, err_msg, updated_record = set_svc.update_setting(
+                        key=key,
+                        value=value,
+                        updated_by=f"admin_{auth_user_id}",
+                        reason=reason,
+                        audit_service=aud_svc,
+                        ip_address=ip_addr,
+                        user_agent=u_agent,
+                    )
+                    if not ok:
+                        return (
+                            400,
+                            base_headers,
+                            json.dumps({
+                                "success": False,
+                                "error": "invalid_setting_value" if "Unknown" not in (err_msg or "") else "invalid_setting_key",
+                                "message": err_msg or "Failed to update setting.",
+                            }).encode("utf-8"),
+                        )
+
+                    return (
+                        200,
+                        base_headers,
+                        _safe_json_dumps({
+                            "success": True,
+                            "message": f"Setting '{key}' successfully updated.",
+                            "setting": updated_record,
+                        }),
+                    )
+
+                # Batch settings update: {"settings": {"maintenance_mode": "true", ...}}
+                if "settings" in json_payload and isinstance(json_payload["settings"], dict):
+                    settings_dict = json_payload["settings"]
+                    if not settings_dict:
+                        return (
+                            400,
+                            base_headers,
+                            json.dumps({
+                                "success": False,
+                                "error": "invalid_payload",
+                                "message": "Settings dictionary cannot be empty.",
+                            }).encode("utf-8"),
+                        )
+
+                    ok, err_msg, updated_records = set_svc.update_many(
+                        settings_map=settings_dict,
+                        updated_by=f"admin_{auth_user_id}",
+                        reason=reason,
+                        audit_service=aud_svc,
+                        ip_address=ip_addr,
+                        user_agent=u_agent,
+                    )
+                    if not ok:
+                        return (
+                            400,
+                            base_headers,
+                            json.dumps({
+                                "success": False,
+                                "error": "invalid_setting_value",
+                                "message": err_msg or "Failed to update settings.",
+                            }).encode("utf-8"),
+                        )
+
+                    return (
+                        200,
+                        base_headers,
+                        _safe_json_dumps({
+                            "success": True,
+                            "message": f"Successfully updated {len(updated_records)} settings.",
+                            "settings": updated_records,
+                        }),
+                    )
+
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "invalid_payload",
+                        "message": "Request body must contain either 'key' and 'value', or a 'settings' dictionary.",
+                    }).encode("utf-8"),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+            )
+
+        # GET / POST / PATCH /api/admin/settings/{key} — Single setting endpoint
+        if len(parts) == 5:
+            setting_key = parts[4]
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "settings:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view setting.",
+                        }).encode("utf-8"),
+                    )
+
+                rec = set_svc.get_setting_with_metadata(setting_key) if hasattr(set_svc, "get_setting_with_metadata") else None
+                if not rec:
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "setting_not_found",
+                            "message": f"Setting '{setting_key}' not found.",
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "setting": rec,
+                    }),
+                )
+
+            if norm_method in ("POST", "PATCH", "PUT"):
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can modify live bot settings.",
+                        }).encode("utf-8"),
+                    )
+
+                if "value" not in json_payload:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "missing_setting_value",
+                            "message": f"Field 'value' is required for setting '{setting_key}'.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Live setting update via Admin API").strip()
+                ip_addr = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For")
+                u_agent = headers.get("user-agent") or headers.get("User-Agent")
+
+                ok, err_msg, updated_record = set_svc.update_setting(
+                    key=setting_key,
+                    value=json_payload["value"],
+                    updated_by=f"admin_{auth_user_id}",
+                    reason=reason,
+                    audit_service=aud_svc,
+                    ip_address=ip_addr,
+                    user_agent=u_agent,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_setting_value" if "Unknown" not in (err_msg or "") else "invalid_setting_key",
+                            "message": err_msg or "Failed to update setting.",
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Setting '{setting_key}' successfully updated.",
+                        "setting": updated_record,
+                    }),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
             )
 
     # For unknown / unsupported endpoints under /api/admin/*

@@ -906,10 +906,11 @@ class UserService:
 
     @staticmethod
     def is_account_suspended(profile: Optional[Dict[str, Any]]) -> bool:
-        """Returns True strictly when an account profile carries account_status == 'SUSPENDED'."""
+        """Returns True strictly when an account profile carries account_status in ('SUSPENDED', 'BLOCKED') or status in ('SUSPENDED', 'BLOCKED')."""
         if not profile or not isinstance(profile, dict):
             return False
-        return str(profile.get("account_status") or "").strip().upper() == "SUSPENDED"
+        st = str(profile.get("account_status") or profile.get("status") or "").strip().upper()
+        return st in ("SUSPENDED", "BLOCKED")
 
     def list_users(self, limit: int = 50) -> List[Dict[str, Any]]:
         if self.firestore_repo is not None:
@@ -981,7 +982,7 @@ def is_user_suspended(
                     (uid,),
                 ).fetchone()
                 if row is not None:
-                    return str(row["account_status"] or "").strip().upper() == "SUSPENDED"
+                    return str(row["account_status"] or "").strip().upper() in ("SUSPENDED", "BLOCKED")
         except Exception:
             pass
 

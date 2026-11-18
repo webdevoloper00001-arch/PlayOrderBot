@@ -7,3 +7,7 @@ data/
 backups/
 node_modules/
 firestore-debug.log
+*.bak
+release/
+tests/emulator_export_test/
+

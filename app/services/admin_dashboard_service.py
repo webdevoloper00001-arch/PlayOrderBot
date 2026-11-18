@@ -247,12 +247,13 @@ class AdminDashboardService:
                     "message": f"Failed to query repository collections: {exc}",
                 }
         elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
-            # Cloud Firestore
+            # Cloud Firestore (Dynamic Collection Resolution)
             try:
-                orders = [d.to_dict() for d in repo.client.collection("orders").stream()]
-                withdrawals = [d.to_dict() for d in repo.client.collection("withdrawals").stream()]
-                balances = [d.to_dict() for d in repo.client.collection("balances").stream()]
-                users = [d.to_dict() for d in repo.client.collection("users").stream()]
+                col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
+                orders = [d.to_dict() for d in repo.client.collection(col("orders")).stream()]
+                withdrawals = [d.to_dict() for d in repo.client.collection(col("withdrawals")).stream()]
+                balances = [d.to_dict() for d in repo.client.collection(col("balances")).stream()]
+                users = [d.to_dict() for d in repo.client.collection(col("users")).stream()]
             except Exception as exc:
                 logger.error("Error fetching Firestore collections for dashboard: %s", exc)
                 return {
@@ -496,8 +497,9 @@ class AdminDashboardService:
                 withdrawals = []
         elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
             try:
-                orders = [d.to_dict() for d in repo.client.collection("orders").stream()]
-                withdrawals = [d.to_dict() for d in repo.client.collection("withdrawals").stream()]
+                col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
+                orders = [d.to_dict() for d in repo.client.collection(col("orders")).stream()]
+                withdrawals = [d.to_dict() for d in repo.client.collection(col("withdrawals")).stream()]
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
 
@@ -608,9 +610,10 @@ class AdminDashboardService:
             mock_audits = list(repo._mock_data.get("audit_logs", {}).values())
         elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
             try:
-                mock_orders = [d.to_dict() for d in repo.client.collection("orders").order_by("created_at", direction="DESCENDING").limit(limit).stream()]
-                mock_withdrawals = [d.to_dict() for d in repo.client.collection("withdrawals").order_by("created_at", direction="DESCENDING").limit(limit).stream()]
-                mock_audits = [d.to_dict() for d in repo.client.collection("audit_logs").order_by("created_at", direction="DESCENDING").limit(limit).stream()]
+                col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
+                mock_orders = [d.to_dict() for d in repo.client.collection(col("orders")).order_by("created_at", direction="DESCENDING").limit(limit).stream()]
+                mock_withdrawals = [d.to_dict() for d in repo.client.collection(col("withdrawals")).order_by("created_at", direction="DESCENDING").limit(limit).stream()]
+                mock_audits = [d.to_dict() for d in repo.client.collection(col("audit_logs")).order_by("created_at", direction="DESCENDING").limit(limit).stream()]
             except Exception as exc:
                 logger.error("Error fetching recent activity: %s", exc)
         else:

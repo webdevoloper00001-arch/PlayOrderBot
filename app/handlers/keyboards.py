@@ -233,22 +233,31 @@ async def configure_chat_menu_button(
     - Normal Users / Invalid URL: Configures MenuButtonCommands(), ensuring non-admins never see Admin Panel.
     """
     is_admin = False
+    if config is None:
+        try:
+            from config import get_config
+            config = get_config()
+        except Exception:
+            config = None
+
     if config is not None and user_id is not None and hasattr(config, "is_admin"):
         is_admin = config.is_admin(user_id)
     elif user_id is not None:
-        import os
-        from config import parse_admin_ids
-        env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
         try:
+            from config import parse_admin_ids
+            import os
+            env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
             is_admin = int(user_id) in env_admin_ids
-        except (ValueError, TypeError):
+        except Exception:
             is_admin = False
 
     enable_admin = getattr(config, "enable_admin_panel", True) if config else True
 
     if is_admin and enable_admin:
         admin_url = None
-        if config is not None:
+        if config is not None and hasattr(config, "get_admin_webapp_url"):
+            admin_url = config.get_admin_webapp_url()
+        elif config is not None:
             admin_url = getattr(config, "admin_webapp_url", None)
         if not admin_url:
             import os

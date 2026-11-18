@@ -1565,12 +1565,11 @@ async def ref_withdraw_callback(update: Update, context: ContextTypes.DEFAULT_TY
         context.user_data["withdraw_wallet"] = wallet
         context.user_data["awaiting_withdraw_amount"] = True
 
-        masked = mask_payment_details(method_name, wallet)
         prompt_text = get_message(
             "ref_withdraw_prompt_amount",
             lang,
             method=method_name,
-            wallet=masked,
+            wallet=wallet,
             available_bdt=f"{avail_bdt:.2f}",
             min_payout_bdt=f"{min_payout_bdt:.2f}",
         )
@@ -1724,13 +1723,13 @@ async def ref_handle_withdraw_amount_input(update: Update, context: ContextTypes
     context.user_data["awaiting_withdraw_amount"] = False
     context.user_data["withdraw_amount_paisa"] = amount_paisa
 
-    masked = mask_payment_details(method, wallet)
     confirm_text = get_message(
         "ref_withdraw_confirm_summary",
         lang,
         amount_bdt=f"{amount_paisa / 100.0:.2f}",
         method=method,
-        masked_wallet=masked,
+        wallet=wallet,
+        masked_wallet=wallet,
         available_bdt=f"{avail_bdt:.2f}",
         min_payout_bdt=f"{min_payout_bdt:.2f}",
     )

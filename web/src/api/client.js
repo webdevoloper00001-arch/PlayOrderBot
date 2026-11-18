@@ -412,6 +412,10 @@ export const usersApi = {
     return apiClient(`/api/admin/users/${encodeURIComponent(userId)}`);
   },
 
+  async getFullProfile(userId) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/full-profile`);
+  },
+
   async getOrders(userId, limit = 20) {
     return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/orders${buildQuery({ limit })}`);
   },
@@ -426,6 +430,28 @@ export const usersApi = {
 
   async setStatus(userId, payload = {}) {
     return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getStatus(userId) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/status`);
+  },
+
+  async adjustBalance(userId, payload = {}) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/balance-adjustment`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getNotes(userId, params = {}) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/notes${buildQuery(params)}`);
+  },
+
+  async addNote(userId, payload = {}) {
+    return apiClient(`/api/admin/users/${encodeURIComponent(userId)}/notes`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -464,4 +490,66 @@ export const withdrawalsApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  async revealAccount(payoutCode) {
+    return apiClient(`/api/admin/withdrawals/${encodeURIComponent(payoutCode)}/reveal-account`, {
+      method: 'POST',
+    });
+  },
 };
+
+/**
+ * Financial Double-Entry Ledger API (Phase 2, Milestone 2.4.2)
+ * Strictly read-only access to immutable ledger transactions.
+ */
+export const ledgerApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/ledger${buildQuery(params)}`);
+  },
+
+  async get(entryCode) {
+    return apiClient(`/api/admin/ledger/${encodeURIComponent(entryCode)}`);
+  },
+};
+
+/**
+ * Authoritative Security & Audit Trail API (Phase 2, Milestone 2.4.2)
+ * Strictly read-only access to PII-sanitized audit log events.
+ */
+export const auditApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/audit-logs${buildQuery(params)}`);
+  },
+
+  async get(logId) {
+    return apiClient(`/api/admin/audit-logs/${encodeURIComponent(logId)}`);
+  },
+};
+
+/**
+ * Dispute Management API (Phase 3, Milestone 3.2)
+ */
+export const disputesApi = {
+  async list(params = {}) {
+    return apiClient(`/api/admin/disputes${buildQuery(params)}`);
+  },
+
+  async get(disputeCode) {
+    return apiClient(`/api/admin/disputes/${encodeURIComponent(disputeCode)}`);
+  },
+
+  async create(payload = {}) {
+    return apiClient('/api/admin/disputes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateStatus(disputeCode, payload = {}) {
+    return apiClient(`/api/admin/disputes/${encodeURIComponent(disputeCode)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+};
+

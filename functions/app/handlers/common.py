@@ -197,15 +197,22 @@ async def admin_command_handler(update: Update, context: ContextTypes.DEFAULT_TY
     lang = get_user_lang(update, context)
 
     is_admin = False
+    if cfg is None:
+        try:
+            from config import get_config
+            cfg = get_config()
+        except Exception:
+            cfg = None
+
     if cfg is not None and user is not None and hasattr(cfg, "is_admin"):
         is_admin = cfg.is_admin(user.id)
     elif user is not None:
-        import os
-        from config import parse_admin_ids
-        env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
         try:
+            from config import parse_admin_ids
+            import os
+            env_admin_ids = parse_admin_ids(os.getenv("TELEGRAM_ADMIN_IDS", ""))
             is_admin = int(user.id) in env_admin_ids
-        except (ValueError, TypeError):
+        except Exception:
             is_admin = False
 
     from app.handlers.keyboards import (
@@ -229,7 +236,9 @@ async def admin_command_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     admin_url = None
-    if cfg is not None:
+    if cfg is not None and hasattr(cfg, "get_admin_webapp_url"):
+        admin_url = cfg.get_admin_webapp_url()
+    elif cfg is not None:
         admin_url = getattr(cfg, "admin_webapp_url", None)
     if not admin_url:
         import os
