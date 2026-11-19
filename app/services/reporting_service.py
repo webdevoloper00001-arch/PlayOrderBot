@@ -58,17 +58,17 @@ class ReportingService:
         """Dispatches and builds report data for the given category."""
         rtype = str(report_type or "daily_summary").strip().lower()
 
-        if rtype == "daily_summary":
+        if rtype in ("daily_summary", "daily"):
             return self._build_daily_summary(start_date, end_date)
-        if rtype == "order_performance":
+        if rtype in ("order_performance", "orders_reconciliation", "order_settlement"):
             return self._build_order_performance(start_date, end_date)
         if rtype == "gpc_vs_coupon":
             return self._build_gpc_vs_coupon(start_date, end_date)
-        if rtype == "user_activity":
+        if rtype in ("user_activity", "users"):
             return self._build_user_activity(start_date, end_date)
-        if rtype == "withdrawals_settlement":
+        if rtype in ("withdrawals_settlement", "withdrawals"):
             return self._build_withdrawals_settlement(start_date, end_date)
-        if rtype == "ledger_reconciliation":
+        if rtype in ("ledger_reconciliation", "ledger"):
             return self._build_ledger_reconciliation(start_date, end_date)
 
         return {
@@ -87,58 +87,122 @@ class ReportingService:
     def _get_orders(self) -> List[Dict[str, Any]]:
         if not self.repo:
             return []
-        if hasattr(self.repo, "list_all_orders"):
+        if hasattr(self.repo, "list_all_orders") and callable(self.repo.list_all_orders):
             return self.repo.list_all_orders()
-        if hasattr(self.repo, "_mock_data"):
+        if hasattr(self.repo, "get_all_orders") and callable(self.repo.get_all_orders):
+            return self.repo.get_all_orders()
+        if hasattr(self.repo, "client") and self.repo.client is not None and not getattr(self.repo, "use_mock", False):
+            col = self.repo.get_collection_name("orders") if hasattr(self.repo, "get_collection_name") else "orders"
+            return [d.to_dict() for d in self.repo.client.collection(col).order_by("created_at", direction="DESCENDING").stream()]
+        if hasattr(self.repo, "_mock_data") and isinstance(self.repo._mock_data, dict):
             return list(self.repo._mock_data.get("orders", {}).values())
         return []
 
     def _get_withdrawals(self) -> List[Dict[str, Any]]:
         if not self.repo:
             return []
-        if hasattr(self.repo, "list_all_withdrawals"):
+        if hasattr(self.repo, "list_all_withdrawals") and callable(self.repo.list_all_withdrawals):
             return self.repo.list_all_withdrawals()
-        if hasattr(self.repo, "_mock_data"):
+        if hasattr(self.repo, "get_all_withdrawals") and callable(self.repo.get_all_withdrawals):
+            return self.repo.get_all_withdrawals()
+        if hasattr(self.repo, "client") and self.repo.client is not None and not getattr(self.repo, "use_mock", False):
+            col = self.repo.get_collection_name("withdrawals") if hasattr(self.repo, "get_collection_name") else "withdrawals"
+            return [d.to_dict() for d in self.repo.client.collection(col).order_by("created_at", direction="DESCENDING").stream()]
+        if hasattr(self.repo, "_mock_data") and isinstance(self.repo._mock_data, dict):
             return list(self.repo._mock_data.get("withdrawals", {}).values())
         return []
 
     def _get_users(self) -> List[Dict[str, Any]]:
         if not self.repo:
             return []
-        if hasattr(self.repo, "list_users"):
+        if hasattr(self.repo, "get_all_users") and callable(self.repo.get_all_users):
+            return self.repo.get_all_users()
+        if hasattr(self.repo, "list_users") and callable(self.repo.list_users):
             res = self.repo.list_users(limit=1000)
             if isinstance(res, tuple):
                 return list(res[0])
             if isinstance(res, list):
                 return list(res)
             return []
-        if hasattr(self.repo, "_mock_data"):
+        if hasattr(self.repo, "client") and self.repo.client is not None and not getattr(self.repo, "use_mock", False):
+            col = self.repo.get_collection_name("users") if hasattr(self.repo, "get_collection_name") else "users"
+            return [d.to_dict() for d in self.repo.client.collection(col).stream()]
+        if hasattr(self.repo, "_mock_data") and isinstance(self.repo._mock_data, dict):
             return list(self.repo._mock_data.get("users", {}).values())
         return []
 
+    @staticmethod
+    def _filter_by_date(
+        records: List[Dict[str, Any]],
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        date_key: str = "created_at",
+    ) -> List[Dict[str, Any]]:
+        """Filters records within [start_date, end_date] in Asia/Dhaka time if specified."""
+        if not start_date and not end_date:
+            return records
+        try:
+            s_dt = datetime.strptime(start_date.strip(), "%Y-%m-%d").replace(tzinfo=BD_TZ) if start_date else None
+            e_dt = datetime.strptime(end_date.strip(), "%Y-%m-%d").replace(
+                hour=23, minute=59, second=59, microsecond=999999, tzinfo=BD_TZ
+            ) if end_date else None
+        except Exception:
+            return records
+
+        filtered = []
+        for r in records:
+            raw_ts = r.get(date_key) or r.get("submitted_at") or r.get("timestamp")
+            if not raw_ts:
+                filtered.append(r)
+                continue
+            try:
+                if isinstance(raw_ts, datetime):
+                    dt = raw_ts.astimezone(BD_TZ) if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc).astimezone(BD_TZ)
+                else:
+                    iso_str = str(raw_ts).replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(iso_str).astimezone(BD_TZ)
+                if s_dt and dt < s_dt:
+                    continue
+                if e_dt and dt > e_dt:
+                    continue
+                filtered.append(r)
+            except Exception:
+                filtered.append(r)
+        return filtered
+
     def _build_daily_summary(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        orders = self._get_orders()
-        withdrawals = self._get_withdrawals()
+        orders = self._filter_by_date(self._get_orders(), start_date, end_date)
+        withdrawals = self._filter_by_date(self._get_withdrawals(), start_date, end_date)
 
         total_orders = len(orders)
-        verified_orders = [o for o in orders if o.get("status") in ("VERIFIED", "COMPLETED", "APPROVED")]
-        rejected_orders = [o for o in orders if o.get("status") in ("REJECTED", "ORDER_EXPIRED", "NOT_ELIGIBLE")]
+        verified_orders = [
+            o for o in orders
+            if str(o.get("submission_status") or o.get("status") or "").upper() in ("VERIFIED", "COMPLETED", "APPROVED")
+        ]
+        rejected_orders = [
+            o for o in orders
+            if str(o.get("submission_status") or o.get("status") or "").upper() in ("REJECTED", "ORDER_EXPIRED", "NOT_ELIGIBLE", "CANCELLED")
+        ]
 
         # Integer Paisa Calculation
-        total_order_paisa = sum(int(o.get("amount_paisa") or o.get("amount_minor") or 0) for o in verified_orders)
+        total_order_paisa = sum(
+            int(o.get("reward_amount_minor") or o.get("amount_paisa") or o.get("amount_minor") or 0)
+            for o in verified_orders
+        )
         total_payout_paisa = sum(
             int(w.get("amount_paisa") or w.get("amount_minor") or 0)
             for w in withdrawals
-            if w.get("status") in ("COMPLETED", "PAID", "APPROVED")
+            if str(w.get("status") or "").upper() in ("COMPLETED", "PAID", "APPROVED")
         )
 
         rows = []
         for o in orders[:50]:
-            amt_paisa = int(o.get("amount_paisa") or o.get("amount_minor") or 0)
+            amt_paisa = int(o.get("reward_amount_minor") or o.get("amount_paisa") or o.get("amount_minor") or 0)
+            st = str(o.get("submission_status") or o.get("status") or "PENDING").upper()
             rows.append({
                 "code": o.get("order_code") or o.get("id") or "N/A",
                 "type": o.get("item_type") or "GPC",
-                "status": o.get("status") or "PENDING",
+                "status": st,
                 "amount_bdt": f"{amt_paisa / 100:.2f}",
                 "user_id": o.get("user_id") or o.get("telegram_id") or "N/A",
                 "date": get_bd_time_str(o.get("created_at")),
@@ -162,19 +226,26 @@ class ReportingService:
         }
 
     def _build_order_performance(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        orders = self._get_orders()
+        orders = self._filter_by_date(self._get_orders(), start_date, end_date)
         total = len(orders)
-        verified = sum(1 for o in orders if o.get("status") in ("VERIFIED", "COMPLETED", "APPROVED"))
-        rejected = sum(1 for o in orders if o.get("status") in ("REJECTED", "ORDER_EXPIRED", "NOT_ELIGIBLE"))
-        pending = total - verified - rejected
+        verified = sum(
+            1 for o in orders
+            if str(o.get("submission_status") or o.get("status") or "").upper() in ("VERIFIED", "COMPLETED", "APPROVED")
+        )
+        rejected = sum(
+            1 for o in orders
+            if str(o.get("submission_status") or o.get("status") or "").upper() in ("REJECTED", "ORDER_EXPIRED", "NOT_ELIGIBLE", "CANCELLED")
+        )
+        pending = max(0, total - verified - rejected)
 
         success_rate = f"{(verified / total * 100):.1f}%" if total > 0 else "0.0%"
 
         rows = []
         for o in orders[:50]:
+            st = str(o.get("submission_status") or o.get("status") or "PENDING").upper()
             rows.append({
                 "code": o.get("order_code") or o.get("id") or "N/A",
-                "status": o.get("status") or "PENDING",
+                "status": st,
                 "item_type": o.get("item_type") or "GPC",
                 "is_auto_verified": "Yes" if o.get("auto_verified") else "Manual",
                 "created_at": get_bd_time_str(o.get("created_at")),
@@ -196,12 +267,12 @@ class ReportingService:
         }
 
     def _build_gpc_vs_coupon(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        orders = self._get_orders()
+        orders = self._filter_by_date(self._get_orders(), start_date, end_date)
         gpc_orders = [o for o in orders if (o.get("item_type") or o.get("category") or "").upper() == "GPC"]
         coupon_orders = [o for o in orders if (o.get("item_type") or o.get("category") or "").upper() == "COUPON"]
 
-        gpc_paisa = sum(int(o.get("amount_paisa") or o.get("amount_minor") or 0) for o in gpc_orders)
-        coupon_paisa = sum(int(o.get("amount_paisa") or o.get("amount_minor") or 0) for o in coupon_orders)
+        gpc_paisa = sum(int(o.get("reward_amount_minor") or o.get("amount_paisa") or o.get("amount_minor") or 0) for o in gpc_orders)
+        coupon_paisa = sum(int(o.get("reward_amount_minor") or o.get("amount_paisa") or o.get("amount_minor") or 0) for o in coupon_orders)
 
         rows = [
             {
@@ -235,7 +306,7 @@ class ReportingService:
         }
 
     def _build_user_activity(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        users = self._get_users()
+        users = self._filter_by_date(self._get_users(), start_date, end_date)
         total_users = len(users)
         active_users = sum(1 for u in users if u.get("account_status", "ACTIVE") == "ACTIVE")
         suspended_users = sum(1 for u in users if u.get("account_status") in ("SUSPENDED", "BLOCKED"))
@@ -264,12 +335,12 @@ class ReportingService:
         }
 
     def _build_withdrawals_settlement(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
-        withdrawals = self._get_withdrawals()
+        withdrawals = self._filter_by_date(self._get_withdrawals(), start_date, end_date)
         total_payout_paisa = sum(int(w.get("amount_paisa") or w.get("amount_minor") or 0) for w in withdrawals)
         completed_paisa = sum(
             int(w.get("amount_paisa") or w.get("amount_minor") or 0)
             for w in withdrawals
-            if w.get("status") in ("COMPLETED", "PAID", "APPROVED")
+            if str(w.get("status") or "").upper() in ("COMPLETED", "PAID", "APPROVED")
         )
 
         rows = []
@@ -299,16 +370,31 @@ class ReportingService:
 
     def _build_ledger_reconciliation(self, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
         ledger_entries: List[Dict[str, Any]] = []
-        if self.repo and hasattr(self.repo, "_mock_data"):
+        if self.ledger_service and hasattr(self.ledger_service, "list_entries"):
+            try:
+                ledger_entries = self.ledger_service.list_entries(limit=1000)
+            except Exception:
+                ledger_entries = []
+        if not ledger_entries and self.repo and hasattr(self.repo, "list_all_ledger_entries") and callable(self.repo.list_all_ledger_entries):
+            try:
+                ledger_entries = self.repo.list_all_ledger_entries(limit=1000)
+            except Exception:
+                ledger_entries = []
+        if not ledger_entries and self.repo and hasattr(self.repo, "client") and self.repo.client is not None and not getattr(self.repo, "use_mock", False):
+            col = self.repo.get_collection_name("ledger_transactions") if hasattr(self.repo, "get_collection_name") else "ledger_transactions"
+            ledger_entries = [d.to_dict() for d in self.repo.client.collection(col).order_by("created_at", direction="DESCENDING").limit(1000).stream()]
+        if not ledger_entries and self.repo and hasattr(self.repo, "_mock_data") and isinstance(self.repo._mock_data, dict):
             ledger_entries = list(self.repo._mock_data.get("ledger_transactions", {}).values())
 
+        ledger_entries = self._filter_by_date(ledger_entries, start_date, end_date)
+
         total_txns = len(ledger_entries)
-        total_debit_paisa = sum(int(e.get("amount_minor") or e.get("amount_paisa") or 0) for e in ledger_entries)
+        total_debit_paisa = sum(abs(int(e.get("amount_minor") or e.get("amount_paisa") or 0)) for e in ledger_entries)
         total_credit_paisa = total_debit_paisa  # Double-entry invariant
 
         rows = []
         for e in ledger_entries[:50]:
-            amt = int(e.get("amount_minor") or e.get("amount_paisa") or 0)
+            amt = abs(int(e.get("amount_minor") or e.get("amount_paisa") or 0))
             rows.append({
                 "entry_code": e.get("entry_code") or e.get("id") or "N/A",
                 "source": e.get("source_account") or "ASSET:VOUCHER_POOL",

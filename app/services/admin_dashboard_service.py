@@ -157,6 +157,8 @@ def _extract_order_reward_bdt(ord_dict: Dict[str, Any]) -> Decimal:
             return Decimal(str(ord_dict["reward_amount_paisa"])) / Decimal("100")
         if ord_dict.get("amount_minor") is not None:
             return Decimal(str(ord_dict["amount_minor"])) / Decimal("100")
+        if ord_dict.get("amount_paisa") is not None:
+            return Decimal(str(ord_dict["amount_paisa"])) / Decimal("100")
     except Exception:
         pass
     return Decimal("0.0")
@@ -225,20 +227,13 @@ class AdminDashboardService:
         balances: List[Dict[str, Any]] = []
         users: List[Dict[str, Any]] = []
 
-        if hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
-            # Hermetic test mock repository
-            mock_data = repo._mock_data
-            orders = list(mock_data.get("orders", {}).values())
-            withdrawals = list(mock_data.get("withdrawals", {}).values())
-            balances = list(mock_data.get("balances", {}).values())
-            users = list(mock_data.get("users", {}).values())
-        elif hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
-            # Repository get_all_* interface
+        if hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
+            # Authoritative repository platform retrieval methods
             try:
                 orders = repo.get_all_orders() or []
-                withdrawals = repo.get_all_withdrawals() or []
-                balances = repo.get_all_balances() or []
-                users = repo.get_all_users() or []
+                withdrawals = repo.get_all_withdrawals() or [] if hasattr(repo, "get_all_withdrawals") else []
+                balances = repo.get_all_balances() or [] if hasattr(repo, "get_all_balances") else []
+                users = repo.get_all_users() or [] if hasattr(repo, "get_all_users") else []
             except Exception as exc:
                 logger.error("Error querying repository collections for dashboard: %s", exc)
                 return {
@@ -246,7 +241,7 @@ class AdminDashboardService:
                     "error": "query_failed",
                     "message": f"Failed to query repository collections: {exc}",
                 }
-        elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
+        elif hasattr(repo, "client") and repo.client is not None and not getattr(repo, "use_mock", False):
             # Cloud Firestore (Dynamic Collection Resolution)
             try:
                 col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
@@ -261,6 +256,13 @@ class AdminDashboardService:
                     "error": "query_failed",
                     "message": f"Failed to query collections: {exc}",
                 }
+        elif hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
+            # Hermetic test mock repository fallback
+            mock_data = repo._mock_data
+            orders = list(mock_data.get("orders", {}).values())
+            withdrawals = list(mock_data.get("withdrawals", {}).values())
+            balances = list(mock_data.get("balances", {}).values())
+            users = list(mock_data.get("users", {}).values())
 
         # 1. User aggregations
         total_registered_users = len(users)
@@ -482,26 +484,26 @@ class AdminDashboardService:
         orders: List[Dict[str, Any]] = []
         withdrawals: List[Dict[str, Any]] = []
 
-        if hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
-            mock_data = repo._mock_data
-            orders = list(mock_data.get("orders", {}).values())
-            withdrawals = list(mock_data.get("withdrawals", {}).values())
-        elif hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
+        if hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
             try:
                 orders = repo.get_all_orders() or []
             except Exception:
                 orders = []
             try:
-                withdrawals = repo.get_all_withdrawals() or []
+                withdrawals = repo.get_all_withdrawals() or [] if hasattr(repo, "get_all_withdrawals") else []
             except Exception:
                 withdrawals = []
-        elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
+        elif hasattr(repo, "client") and repo.client is not None and not getattr(repo, "use_mock", False):
             try:
                 col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
                 orders = [d.to_dict() for d in repo.client.collection(col("orders")).stream()]
                 withdrawals = [d.to_dict() for d in repo.client.collection(col("withdrawals")).stream()]
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
+        elif hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
+            mock_data = repo._mock_data
+            orders = list(mock_data.get("orders", {}).values())
+            withdrawals = list(mock_data.get("withdrawals", {}).values())
 
         # Build list of days in Asia/Dhaka
         cur_day = start_utc.astimezone(DHAKA_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -604,11 +606,28 @@ class AdminDashboardService:
         mock_withdrawals: List[Dict[str, Any]] = []
         mock_audits: List[Dict[str, Any]] = []
 
-        if hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
-            mock_orders = list(repo._mock_data.get("orders", {}).values())
-            mock_withdrawals = list(repo._mock_data.get("withdrawals", {}).values())
-            mock_audits = list(repo._mock_data.get("audit_logs", {}).values())
-        elif hasattr(repo, "client") and repo.client is not None and not isinstance(repo.client, MagicMock if "MagicMock" in globals() else object):
+        if hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
+            try:
+                res = repo.get_all_orders(limit=limit)
+                if isinstance(res, list):
+                    mock_orders = res[:limit]
+            except Exception:
+                pass
+            if hasattr(repo, "get_all_withdrawals") and callable(repo.get_all_withdrawals):
+                try:
+                    res = repo.get_all_withdrawals(limit=limit)
+                    if isinstance(res, list):
+                        mock_withdrawals = res[:limit]
+                except Exception:
+                    pass
+            if hasattr(repo, "get_recent_audit_logs") and callable(repo.get_recent_audit_logs):
+                try:
+                    res = repo.get_recent_audit_logs(limit=limit)
+                    if isinstance(res, list):
+                        mock_audits = res[:limit]
+                except Exception:
+                    pass
+        elif hasattr(repo, "client") and repo.client is not None and not getattr(repo, "use_mock", False):
             try:
                 col = repo.get_collection_name if hasattr(repo, "get_collection_name") else (lambda x: x)
                 mock_orders = [d.to_dict() for d in repo.client.collection(col("orders")).order_by("created_at", direction="DESCENDING").limit(limit).stream()]
@@ -616,21 +635,10 @@ class AdminDashboardService:
                 mock_audits = [d.to_dict() for d in repo.client.collection(col("audit_logs")).order_by("created_at", direction="DESCENDING").limit(limit).stream()]
             except Exception as exc:
                 logger.error("Error fetching recent activity: %s", exc)
-        else:
-            if hasattr(repo, "get_all_orders") and callable(repo.get_all_orders):
-                try:
-                    res = repo.get_all_orders()
-                    if isinstance(res, list):
-                        mock_orders = res[:limit]
-                except Exception:
-                    pass
-            if hasattr(repo, "get_all_withdrawals") and callable(repo.get_all_withdrawals):
-                try:
-                    res = repo.get_all_withdrawals()
-                    if isinstance(res, list):
-                        mock_withdrawals = res[:limit]
-                except Exception:
-                    pass
+        elif hasattr(repo, "_mock_data") and isinstance(repo._mock_data, dict):
+            mock_orders = list(repo._mock_data.get("orders", {}).values())[:limit]
+            mock_withdrawals = list(repo._mock_data.get("withdrawals", {}).values())[:limit]
+            mock_audits = list(repo._mock_data.get("audit_logs", {}).values())[:limit]
 
         for o in mock_orders:
             code = o.get("order_code") or f"ORD-{str(o.get('id', ''))}"

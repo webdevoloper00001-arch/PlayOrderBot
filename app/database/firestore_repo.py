@@ -2812,6 +2812,73 @@ class FirestoreRepository:
         entries.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return entries[:limit]
 
+    def get_all_orders(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Lists all orders across platform. Queries live Firestore or fallback mock."""
+        if not self.use_mock and self.client is not None:
+            col = self.get_collection_name("orders") if hasattr(self, "get_collection_name") else "orders"
+            query = self.client.collection(col).order_by("created_at", direction=firestore.Query.DESCENDING)
+            if limit is not None and limit > 0:
+                query = query.limit(limit)
+            return [d.to_dict() for d in query.stream()]
+        orders = list(self._mock_data.get("orders", {}).values())
+        orders.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return orders[:limit] if limit is not None else orders
+
+    def list_all_orders(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Alias for get_all_orders."""
+        return self.get_all_orders(limit=limit)
+
+    def get_all_withdrawals(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Lists all withdrawals across platform. Queries live Firestore or fallback mock."""
+        if not self.use_mock and self.client is not None:
+            col = self.get_collection_name("withdrawals") if hasattr(self, "get_collection_name") else "withdrawals"
+            query = self.client.collection(col).order_by("created_at", direction=firestore.Query.DESCENDING)
+            if limit is not None and limit > 0:
+                query = query.limit(limit)
+            return [d.to_dict() for d in query.stream()]
+        withdrawals = list(self._mock_data.get("withdrawals", {}).values())
+        withdrawals.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return withdrawals[:limit] if limit is not None else withdrawals
+
+    def list_all_withdrawals(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Alias for get_all_withdrawals."""
+        return self.get_all_withdrawals(limit=limit)
+
+    def get_all_users(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Lists all users across platform. Queries live Firestore or fallback mock."""
+        if not self.use_mock and self.client is not None:
+            col = self.get_collection_name("users") if hasattr(self, "get_collection_name") else "users"
+            query = self.client.collection(col).order_by("created_at", direction=firestore.Query.DESCENDING)
+            if limit is not None and limit > 0:
+                query = query.limit(limit)
+            return [d.to_dict() for d in query.stream()]
+        users = list(self._mock_data.get("users", {}).values())
+        users.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return users[:limit] if limit is not None else users
+
+    def get_all_balances(self) -> List[Dict[str, Any]]:
+        """Lists all balance records across platform. Queries live Firestore or fallback mock."""
+        if not self.use_mock and self.client is not None:
+            col = self.get_collection_name("balances") if hasattr(self, "get_collection_name") else "balances"
+            return [d.to_dict() for d in self.client.collection(col).stream()]
+        return list(self._mock_data.get("balances", {}).values())
+
+    def get_recent_audit_logs(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """Lists recent audit logs across platform. Delegates to AuditDAO or live Firestore."""
+        if hasattr(self, "audit_dao") and self.audit_dao is not None:
+            return self.audit_dao.list_logs(limit=limit)
+        if not self.use_mock and self.client is not None:
+            col = self.get_collection_name("audit_logs") if hasattr(self, "get_collection_name") else "audit_logs"
+            query = (
+                self.client.collection(col)
+                .order_by("created_at", direction=firestore.Query.DESCENDING)
+                .limit(limit)
+            )
+            return [d.to_dict() for d in query.stream()]
+        logs = list(self._mock_data.get("audit_logs", {}).values())
+        logs.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return logs[:limit]
+
     # -------------------------------------------------------------------------
     # CONNECTIVITY, WEBHOOK DEDUPLICATION & BOT STATE PERSISTENCE
     # -------------------------------------------------------------------------

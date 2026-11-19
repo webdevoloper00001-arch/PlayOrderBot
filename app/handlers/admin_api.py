@@ -300,6 +300,43 @@ def is_super_admin(
     return True
 
 
+def resolve_admin_role_display(
+    telegram_id: int,
+    repo: Optional[Any] = None,
+    admin_ids: Optional[Set[int]] = None,
+    user_data: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolves authoritative role display name for an administrator."""
+    if user_data and isinstance(user_data, dict) and user_data.get("role"):
+        r = str(user_data["role"]).strip()
+        r_norm = r.lower().replace(" ", "_").replace("-", "_")
+        if r_norm in ("super_admin", "superadmin", "owner"):
+            return "Super Admin"
+        if r_norm in ("support_agent", "support", "operator"):
+            return "Support Agent"
+        if r_norm in ("auditor", "compliance"):
+            return "Auditor"
+        return r
+
+    # Check AdminDAO if available
+    if repo and hasattr(repo, "admin_dao") and repo.admin_dao:
+        try:
+            acc = repo.admin_dao.get(telegram_id)
+            if acc and acc.get("status") == "active":
+                r_norm = str(acc.get("role") or "").lower().replace(" ", "_").replace("-", "_")
+                if r_norm in ("super_admin", "superadmin", "owner"):
+                    return "Super Admin"
+                if r_norm in ("support_agent", "support", "operator"):
+                    return "Support Agent"
+                if r_norm in ("auditor", "compliance"):
+                    return "Auditor"
+                return acc.get("role") or "Admin"
+        except Exception:
+            pass
+
+    return "Super Admin" if is_super_admin(telegram_id, admin_ids=admin_ids) else "Support Agent"
+
+
 def has_admin_permission(
     admin_id: int,
     permission: str,
@@ -1777,6 +1814,14 @@ def handle_admin_api_request(
         rem_idle = max(0, int(mgr._idle_timeout - (now - session.last_activity)))
         rem_abs = max(0, int((session.created_at + mgr._absolute_lifetime) - now))
 
+        u_data = dict(session.user_data or {})
+        if not u_data.get("role_display"):
+            u_data["role_display"] = resolve_admin_role_display(
+                session.user_id, repo=firestore_repo, admin_ids=admin_ids, user_data=u_data
+            )
+            u_data.setdefault("role", u_data["role_display"])
+            session.user_data = u_data
+
         resp_headers = dict(base_headers)
         resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
         return (
@@ -1787,7 +1832,7 @@ def handle_admin_api_request(
                 "authenticated": True,
                 "password_verified": bool(session.password_verified),
                 "user_id": session.user_id,
-                "user": session.user_data,
+                "user": u_data,
                 "csrf_token": session.csrf_token,
                 "expires_in": rem_idle,
                 "absolute_expires_in": rem_abs,
@@ -1909,13 +1954,14 @@ def handle_admin_api_request(
         # Password verified! Reset rate limiter
         pwd_mgr.rate_limiter.record_success(rate_key)
 
-        user_role = "Super Admin" if is_super_admin(resolved_admin_id, admin_ids=admin_ids) else "Support Agent"
+        user_role = resolve_admin_role_display(resolved_admin_id, repo=firestore_repo, admin_ids=admin_ids)
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
             "role": user_role,
+            "role_display": user_role,
             "auth_source": "login",
         }
 
@@ -2031,13 +2077,14 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
-        user_role = "Super Admin" if is_super_admin(resolved_admin_id, admin_ids=admin_ids) else "Support Agent"
+        user_role = resolve_admin_role_display(resolved_admin_id, repo=firestore_repo, admin_ids=admin_ids)
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
             "role": user_role,
+            "role_display": user_role,
             "auth_source": "setup",
         }
         raw_token, session = mgr.create_session(
@@ -2445,10 +2492,13 @@ def handle_admin_api_request(
 
         # Step 7: Atomically revoke prior session and create new session
         tma_user_data = dict(verified.user or {})
-        tma_user_data.setdefault(
-            "role",
-            "Super Admin" if is_super_admin(verified.user_id, admin_ids=admin_ids) else "Support Agent",
+        tma_user_data["role"] = resolve_admin_role_display(
+            verified.user_id,
+            repo=firestore_repo,
+            admin_ids=admin_ids,
+            user_data=tma_user_data,
         )
+        tma_user_data["role_display"] = tma_user_data["role"]
         raw_token, session = mgr.create_session(
             user_id=verified.user_id,
             user_data=tma_user_data,
