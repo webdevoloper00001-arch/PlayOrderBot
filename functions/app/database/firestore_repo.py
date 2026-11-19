@@ -30,6 +30,9 @@ from app.database.daos.ledger_dao import LedgerDAO
 from app.database.daos.audit_dao import AuditDAO
 from app.database.daos.balance_dao import BalanceDAO
 from app.database.daos.settings_dao import SettingsDAO
+from app.database.daos.payment_method_dao import PaymentMethodDAO
+from app.database.daos.broadcast_dao import BroadcastDAO
+from app.database.daos.admin_dao import AdminDAO
 
 logger = logging.getLogger("PlayOrderBot.Firestore")
 
@@ -278,6 +281,9 @@ class FirestoreRepository:
             "withdrawals",
             "payment_methods",
             "settings",
+            "system_payment_methods",
+            "broadcast_campaigns",
+            "admin_accounts",
             "support_records",
             "disputes",
             "admin_notes",
@@ -335,6 +341,22 @@ class FirestoreRepository:
             mock_storage=self._mock_data.get("settings"),
             config=self.config,
         )
+        self.payment_method_dao = PaymentMethodDAO(
+            client=self.client,
+            collection_resolver=self.get_collection_name,
+            mock_storage=self._mock_data.get("system_payment_methods"),
+            config=self.config,
+        )
+        self.broadcast_dao = BroadcastDAO(
+            client=self.client,
+            collection_resolver=self.get_collection_name,
+            mock_storage=self._mock_data.get("broadcast_campaigns"),
+        )
+        self.admin_dao = AdminDAO(
+            client=self.client,
+            collection_resolver=self.get_collection_name,
+            mock_storage=self._mock_data.get("admin_accounts"),
+        )
 
         if not self.use_mock and HAS_FIRESTORE:
             try:
@@ -375,6 +397,9 @@ class FirestoreRepository:
                     self.audit_dao.client = self.client
                     self.balance_dao.client = self.client
                     self.settings_dao.client = self.client
+                    self.payment_method_dao.client = self.client
+                    self.broadcast_dao.client = self.client
+                    self.admin_dao.client = self.client
 
                 logger.info(
                     "Connected to Firestore via Firebase Admin SDK (project=%s, emulator=%s, auth=%s)",
@@ -394,6 +419,7 @@ class FirestoreRepository:
                 self.audit_dao.client = None
                 self.balance_dao.client = None
                 self.settings_dao.client = None
+                self.payment_method_dao.client = None
         else:
             if require_real and not HAS_FIRESTORE:
                 raise RuntimeError("google-cloud-firestore is not installed while USE_FIRESTORE=true.")
@@ -402,6 +428,7 @@ class FirestoreRepository:
             self.audit_dao.client = None
             self.balance_dao.client = None
             self.settings_dao.client = None
+            self.payment_method_dao.client = None
 
     def get_collection_name(self, base_name: str) -> str:
         """
@@ -3094,5 +3121,46 @@ class FirestoreRepository:
             return results
         bucket = self._mock_data.setdefault("bot_state", {})
         return {k: dict(v) for k, v in bucket.items() if k.startswith(prefix)}
+
+    # ---------------------------------------------------------
+    # System Payment Methods
+    # ---------------------------------------------------------
+
+    def list_system_payment_methods(self, include_inactive: bool = True) -> List[Dict[str, Any]]:
+        """Retrieves system payment methods via payment_method_dao."""
+        return self.payment_method_dao.list_payment_methods(include_inactive=include_inactive)
+
+    def get_system_payment_method(self, method_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a system payment method by ID."""
+        return self.payment_method_dao.get_payment_method(method_id)
+
+    def set_system_payment_method(self, method_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates or updates a system payment method."""
+        return self.payment_method_dao.set_payment_method(method_id, data)
+
+    def delete_system_payment_method(self, method_id: str) -> bool:
+        """Deletes a system payment method."""
+        return self.payment_method_dao.delete_payment_method(method_id)
+
+    # ---------------------------------------------------------
+    # Broadcast Campaigns
+    # ---------------------------------------------------------
+
+    def create_broadcast_campaign(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates a new broadcast campaign record."""
+        return self.broadcast_dao.create(data)
+
+    def get_broadcast_campaign(self, campaign_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a broadcast campaign by ID."""
+        return self.broadcast_dao.get(campaign_id)
+
+    def list_broadcast_campaigns(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Lists broadcast campaigns in reverse chronological order."""
+        return self.broadcast_dao.list_all(limit=limit)
+
+    def update_broadcast_campaign(self, campaign_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Updates attributes of a broadcast campaign."""
+        return self.broadcast_dao.update(campaign_id, fields)
+
 
 

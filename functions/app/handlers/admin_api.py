@@ -324,17 +324,27 @@ def has_admin_permission(
     if user_data and isinstance(user_data, dict):
         role = str(user_data.get("role") or "").strip().lower().replace(" ", "_").replace("-", "_")
 
-    # Auditor / compliance role has strictly read-only access to audit trail, ledger, user profiles, notes, disputes, settings
+    # Auditor / compliance role has strictly read-only access to audit trail, ledger, user profiles, notes, disputes, settings, payment methods, reports, broadcast, roles
     if role in ("auditor", "compliance", "compliance_officer"):
-        return permission in ("audit:read", "ledger:read", "reports:read", "users:read", "notes:read", "disputes:read", "settings:read")
+        return permission in (
+            "audit:read", "ledger:read", "reports:read", "users:read", "notes:read",
+            "disputes:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read"
+        )
 
     # Operational roles: support, support_agent, operator
     if role in ("support", "support_agent", "operator", "agent"):
-        return permission in ("orders:read", "orders:write", "disputes:read", "disputes:write", "notes:read", "notes:write", "users:read", "settings:read")
+        return permission in (
+            "orders:read", "orders:write", "disputes:read", "disputes:write",
+            "notes:read", "notes:write", "users:read", "settings:read",
+            "payment_methods:read", "broadcast:read", "roles:read"
+        )
 
     # Viewer role has read-only access
     if role in ("viewer", "readonly", "observer"):
-        return permission in ("users:read", "orders:read", "disputes:read", "notes:read", "reports:read", "settings:read")
+        return permission in (
+            "users:read", "orders:read", "disputes:read", "notes:read",
+            "reports:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read"
+        )
 
     # Other non-super roles lack operational permissions
     return False
@@ -1521,6 +1531,10 @@ def _resolve_admin_services(
     audit_service: Optional[Any] = None,
     settings_service: Optional[Any] = None,
     ledger_service: Optional[Any] = None,
+    payment_method_service: Optional[Any] = None,
+    reporting_service: Optional[Any] = None,
+    broadcast_service: Optional[Any] = None,
+    admin_role_service: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Resolves backend services, reusing bot_data instances or creating lightweight service wrappers."""
     repo = firestore_repo
@@ -1530,6 +1544,10 @@ def _resolve_admin_services(
     aud_svc = audit_service
     set_svc = settings_service
     led_svc = ledger_service
+    pm_svc = payment_method_service
+    rep_svc = reporting_service
+    bc_svc = broadcast_service
+    role_svc = admin_role_service
 
     try:
         from app.webhook import _bot_app, get_webhook_repository
@@ -1542,6 +1560,10 @@ def _resolve_admin_services(
             aud_svc = aud_svc or bd.get("audit_service")
             set_svc = set_svc or bd.get("settings_service")
             led_svc = led_svc or bd.get("ledger_service")
+            pm_svc = pm_svc or bd.get("payment_method_service")
+            rep_svc = rep_svc or bd.get("reporting_service")
+            bc_svc = bc_svc or bd.get("broadcast_service")
+            role_svc = role_svc or bd.get("admin_role_service")
         if repo is None:
             repo = get_webhook_repository()
     except Exception:
@@ -1566,6 +1588,34 @@ def _resolve_admin_services(
     if led_svc is None:
         led_svc = LedgerService(firestore_repo=repo)
 
+    if pm_svc is None:
+        try:
+            from app.services.payment_method_service import PaymentMethodService
+            pm_svc = PaymentMethodService(firestore_repo=repo, audit_service=aud_svc)
+        except Exception:
+            pm_svc = None
+
+    if rep_svc is None:
+        try:
+            from app.services.reporting_service import ReportingService
+            rep_svc = ReportingService(firestore_repo=repo, ledger_service=led_svc, audit_service=aud_svc)
+        except Exception:
+            rep_svc = None
+
+    if bc_svc is None:
+        try:
+            from app.services.broadcast_service import BroadcastService
+            bc_svc = BroadcastService(firestore_repo=repo, audit_service=aud_svc)
+        except Exception:
+            bc_svc = None
+
+    if role_svc is None:
+        try:
+            from app.services.admin_role_service import AdminRoleService
+            role_svc = AdminRoleService(firestore_repo=repo, audit_service=aud_svc, admin_ids=admin_ids)
+        except Exception:
+            role_svc = None
+
     return {
         "repo": repo,
         "order_service": ord_svc,
@@ -1574,6 +1624,10 @@ def _resolve_admin_services(
         "audit_service": aud_svc,
         "settings_service": set_svc,
         "ledger_service": led_svc,
+        "payment_method_service": pm_svc,
+        "reporting_service": rep_svc,
+        "broadcast_service": bc_svc,
+        "admin_role_service": role_svc,
     }
 
 
@@ -1598,6 +1652,10 @@ def handle_admin_api_request(
     audit_service: Optional[Any] = None,
     settings_service: Optional[Any] = None,
     ledger_service: Optional[Any] = None,
+    payment_method_service: Optional[Any] = None,
+    reporting_service: Optional[Any] = None,
+    broadcast_service: Optional[Any] = None,
+    admin_role_service: Optional[Any] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """
     Admin API request dispatcher for all authenticated Admin Control Center endpoints.
@@ -1665,6 +1723,10 @@ def handle_admin_api_request(
         "/api/admin/disputes",
         "/api/admin/dispute",
         "/api/admin/settings",
+        "/api/admin/payment-methods",
+        "/api/admin/reports",
+        "/api/admin/broadcast",
+        "/api/admin/roles",
     )
     if not any(norm_path == pfx or norm_path.startswith(pfx + "/") for pfx in known_route_prefixes):
         return (
@@ -2666,6 +2728,10 @@ def handle_admin_api_request(
         audit_service=audit_service,
         settings_service=settings_service,
         ledger_service=ledger_service,
+        payment_method_service=payment_method_service,
+        reporting_service=reporting_service,
+        broadcast_service=broadcast_service,
+        admin_role_service=admin_role_service,
     )
     repo = services["repo"]
     ord_svc = services["order_service"]
@@ -5804,6 +5870,805 @@ def handle_admin_api_request(
                 base_headers,
                 json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
             )
+
+    # -------------------------------------------------------------------------
+    # Phase 4.2: Payment Methods Endpoints (/api/admin/payment-methods)
+    # -------------------------------------------------------------------------
+    if norm_path == "/api/admin/payment-methods" or norm_path.startswith("/api/admin/payment-methods/"):
+        pm_svc = services.get("payment_method_service")
+        if pm_svc is None:
+            from app.services.payment_method_service import PaymentMethodService
+            pm_svc = PaymentMethodService(firestore_repo=repo, audit_service=aud_svc)
+
+        # GET /api/admin/payment-methods
+        # POST /api/admin/payment-methods
+        if norm_path == "/api/admin/payment-methods":
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "payment_methods:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view payment methods.",
+                        }).encode("utf-8"),
+                    )
+
+                active_only_param = query_params.get("active_only", ["false"])[0].lower() in ("true", "1")
+                methods = pm_svc.list_methods(active_only=active_only_param)
+                can_edit = is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids)
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "payment_methods": methods,
+                        "can_edit": can_edit,
+                    }),
+                )
+
+            if norm_method == "POST":
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can create payment methods.",
+                        }).encode("utf-8"),
+                    )
+
+                method_id = str(json_payload.get("id") or "").strip().lower()
+                if not method_id:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "missing_method_id",
+                            "message": "Payment method id is required.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Created payment method via Admin Control Center").strip()
+                ok, err_msg, created = pm_svc.create_method(
+                    method_id=method_id,
+                    payload=json_payload,
+                    actor_id=f"admin_{auth_user_id}",
+                    reason=reason,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "invalid_payment_method",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    201,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Payment method '{method_id}' created successfully.",
+                        "payment_method": created,
+                    }),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+            )
+
+        # POST /api/admin/payment-methods/initialize — Explicit bootstrap of default payout rails
+        if norm_path == "/api/admin/payment-methods/initialize":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Only Super Administrators can initialize payment methods.",
+                    }).encode("utf-8"),
+                )
+
+            reason = str(json_payload.get("reason") or "Explicit setup of standard payout rails").strip()
+            seeded = pm_svc.initialize_default_methods(actor_id=f"admin_{auth_user_id}", reason=reason)
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "message": "Standard payout rails initialized successfully.",
+                    "payment_methods": seeded,
+                }),
+            )
+
+        # Parameterized: /api/admin/payment-methods/{id}
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) == 4:
+            method_id = parts[3].strip()
+
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "payment_methods:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view payment method.",
+                        }).encode("utf-8"),
+                    )
+
+                method = pm_svc.get_method(method_id)
+                if not method:
+                    return (
+                        404,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "not_found",
+                            "message": f"Payment method '{method_id}' not found.",
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "payment_method": method,
+                    }),
+                )
+
+            if norm_method in ("PATCH", "PUT", "POST"):
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can modify payment methods.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Updated payment method via Admin Control Center").strip()
+                ok, err_msg, updated = pm_svc.update_method(
+                    method_id=method_id,
+                    payload=json_payload,
+                    actor_id=f"admin_{auth_user_id}",
+                    reason=reason,
+                )
+                if not ok:
+                    status_code = 404 if "not found" in err_msg.lower() else 400
+                    return (
+                        status_code,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "update_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Payment method '{method_id}' updated successfully.",
+                        "payment_method": updated,
+                    }),
+                )
+
+            if norm_method == "DELETE":
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can delete payment methods.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Deleted payment method via Admin Control Center").strip()
+                ok, err_msg = pm_svc.delete_method(
+                    method_id=method_id,
+                    actor_id=f"admin_{auth_user_id}",
+                    reason=reason,
+                )
+                if not ok:
+                    status_code = 404 if "not found" in err_msg.lower() else 400
+                    return (
+                        status_code,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "delete_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Payment method '{method_id}' deleted successfully.",
+                    }),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+            )
+
+    # -------------------------------------------------------------------------
+    # Phase 4.4: Reports & Analytics Endpoints (/api/admin/reports)
+    # -------------------------------------------------------------------------
+    if norm_path == "/api/admin/reports" or norm_path.startswith("/api/admin/reports/"):
+        rep_svc = services.get("reporting_service")
+        if rep_svc is None:
+            from app.services.reporting_service import ReportingService
+            rep_svc = ReportingService(firestore_repo=repo, ledger_service=led_svc, audit_service=aud_svc)
+
+        # GET /api/admin/reports/export — Export CSV or PDF
+        if norm_path == "/api/admin/reports/export":
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not has_admin_permission(auth_user_id, "reports:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to export reports.",
+                    }).encode("utf-8"),
+                )
+
+            report_type = str(query_params.get("type", ["daily_summary"])[0]).strip().lower()
+            export_fmt = str(query_params.get("format", ["csv"])[0]).strip().lower()
+            start_d = query_params.get("start_date", [None])[0]
+            end_d = query_params.get("end_date", [None])[0]
+
+            date_tag = datetime.now(timezone.utc).strftime("%Y%m%d")
+
+            # Audit event
+            if aud_svc and hasattr(aud_svc, "log"):
+                try:
+                    aud_svc.log(
+                        actor_telegram_id=auth_user_id,
+                        actor_id=f"telegram:{auth_user_id}",
+                        action="REPORT_EXPORTED",
+                        category="SYSTEM_AND_CONFIGURATION",
+                        entity_type="report",
+                        entity_id=report_type,
+                        details={"format": export_fmt, "type": report_type},
+                        status="SUCCESS",
+                    )
+                except Exception:
+                    pass
+
+            if export_fmt == "pdf":
+                pdf_data = rep_svc.export_pdf(report_type, start_date=start_d, end_date=end_d)
+                pdf_headers = {
+                    "Content-Type": "application/pdf",
+                    "Content-Disposition": f'attachment; filename="report_{report_type}_{date_tag}.pdf"',
+                    "Content-Length": str(len(pdf_data)),
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                }
+                return (200, pdf_headers, pdf_data)
+            else:
+                csv_data = rep_svc.export_csv(report_type, start_date=start_d, end_date=end_d)
+                csv_bytes = csv_data.encode("utf-8")
+                csv_headers = {
+                    "Content-Type": "text/csv; charset=utf-8",
+                    "Content-Disposition": f'attachment; filename="report_{report_type}_{date_tag}.csv"',
+                    "Content-Length": str(len(csv_bytes)),
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                }
+                return (200, csv_headers, csv_bytes)
+
+        # GET /api/admin/reports — Live report data preview
+        if norm_path == "/api/admin/reports":
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not has_admin_permission(auth_user_id, "reports:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to view reports.",
+                    }).encode("utf-8"),
+                )
+
+            report_type = str(query_params.get("type", ["daily_summary"])[0]).strip().lower()
+            start_d = query_params.get("start_date", [None])[0]
+            end_d = query_params.get("end_date", [None])[0]
+
+            report_data = rep_svc.generate_report(report_type, start_date=start_d, end_date=end_d)
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "report": report_data,
+                }),
+            )
+
+    # -------------------------------------------------------------------------
+    # Phase 4.5: Telegram Broadcast System Endpoints (/api/admin/broadcast)
+    # -------------------------------------------------------------------------
+    if norm_path == "/api/admin/broadcast" or norm_path.startswith("/api/admin/broadcast/"):
+        bc_svc = services.get("broadcast_service")
+        if bc_svc is None:
+            from app.services.broadcast_service import BroadcastService
+            bc_svc = BroadcastService(firestore_repo=repo, audit_service=aud_svc, admin_ids=admin_ids)
+
+        # GET /api/admin/broadcast/audience — Calculate eligible recipients
+        if norm_path == "/api/admin/broadcast/audience":
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not has_admin_permission(auth_user_id, "broadcast:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to view broadcast audience.",
+                    }).encode("utf-8"),
+                )
+
+            target_val = str(query_params.get("target", ["all"])[0]).strip().lower()
+            audience_info = bc_svc.estimate_audience(target_val)
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "audience": audience_info,
+                }),
+            )
+
+        # POST /api/admin/broadcast/send-test — Send test announcement to logged-in admin
+        if norm_path == "/api/admin/broadcast/send-test":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Only Super Administrators can test broadcast dispatch.",
+                    }).encode("utf-8"),
+                )
+
+            test_msg = str(json_payload.get("message") or "").strip()
+            p_mode = str(json_payload.get("parse_mode") or "HTML").strip()
+            ok, msg_res = bc_svc.send_test_message(
+                message=test_msg,
+                parse_mode=p_mode,
+                admin_telegram_id=auth_user_id,
+                actor_id=f"admin_{auth_user_id}",
+            )
+            if not ok:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "test_send_failed",
+                        "message": msg_res,
+                    }).encode("utf-8"),
+                )
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "message": msg_res,
+                }),
+            )
+
+        # GET / POST /api/admin/broadcast/campaigns
+        if norm_path == "/api/admin/broadcast/campaigns":
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "broadcast:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view campaigns.",
+                        }).encode("utf-8"),
+                    )
+
+                campaigns = bc_svc.list_campaigns()
+                can_dispatch = is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids)
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "campaigns": campaigns,
+                        "can_dispatch": can_dispatch,
+                    }),
+                )
+
+            if norm_method == "POST":
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can create broadcast campaigns.",
+                        }).encode("utf-8"),
+                    )
+
+                target_aud = str(json_payload.get("target_audience") or "all").strip().lower()
+                c_msg = str(json_payload.get("message") or "").strip()
+                p_mode = str(json_payload.get("parse_mode") or "HTML").strip()
+
+                ok, err_msg, campaign = bc_svc.create_campaign(
+                    target_audience=target_aud,
+                    message=c_msg,
+                    parse_mode=p_mode,
+                    actor_id=f"admin_{auth_user_id}",
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "campaign_creation_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    201,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": "Broadcast campaign successfully created and queued.",
+                        "campaign": campaign,
+                    }),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+            )
+
+        # Parameterized: /api/admin/broadcast/campaigns/{id}/dispatch and /cancel
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) >= 5 and parts[3] == "campaigns":
+            campaign_id = parts[4].strip()
+            action_name = parts[5].strip().lower() if len(parts) >= 6 else "dispatch"
+
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Only Super Administrators can dispatch or cancel broadcasts.",
+                    }).encode("utf-8"),
+                )
+
+            if action_name == "dispatch":
+                ok, err_msg, updated = bc_svc.dispatch_campaign(campaign_id, actor_id=f"admin_{auth_user_id}")
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "dispatch_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Broadcast campaign '{campaign_id}' dispatched successfully.",
+                        "campaign": updated,
+                    }),
+                )
+
+            if action_name == "cancel":
+                ok, err_msg = bc_svc.cancel_campaign(campaign_id, actor_id=f"admin_{auth_user_id}")
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "cancel_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Broadcast campaign '{campaign_id}' cancelled.",
+                    }),
+                )
+
+    # -------------------------------------------------------------------------
+    # Phase 4.6: Admin Roles & RBAC Endpoints (/api/admin/roles)
+    # -------------------------------------------------------------------------
+    if norm_path == "/api/admin/roles" or norm_path.startswith("/api/admin/roles/"):
+        role_svc = services.get("admin_role_service")
+        if role_svc is None:
+            from app.services.admin_role_service import AdminRoleService
+            role_svc = AdminRoleService(firestore_repo=repo, audit_service=aud_svc, admin_ids=admin_ids)
+
+        # GET /api/admin/roles — List defined roles
+        if norm_path == "/api/admin/roles":
+            if norm_method != "GET":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not has_admin_permission(auth_user_id, "roles:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Insufficient permissions to view system roles.",
+                    }).encode("utf-8"),
+                )
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "roles": role_svc.get_defined_roles(),
+                }),
+            )
+
+        # GET / POST /api/admin/roles/admins
+        if norm_path == "/api/admin/roles/admins":
+            if norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "roles:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Insufficient permissions to view admin accounts.",
+                        }).encode("utf-8"),
+                    )
+
+                admins_list = role_svc.list_admins()
+                can_edit = is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids)
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "admins": admins_list,
+                        "can_edit": can_edit,
+                        "current_admin_id": auth_user_id,
+                    }),
+                )
+
+            if norm_method == "POST":
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can create admin accounts.",
+                        }).encode("utf-8"),
+                    )
+
+                target_tid = json_payload.get("telegram_id")
+                try:
+                    target_tid = int(target_tid)
+                except (ValueError, TypeError):
+                    target_tid = 0
+
+                name = str(json_payload.get("name") or "").strip()
+                role_val = str(json_payload.get("role") or "support_agent").strip().lower()
+                reason = str(json_payload.get("reason") or "Created admin account via Admin Panel").strip()
+
+                ok, err_msg, created = role_svc.create_admin(
+                    telegram_id=target_tid,
+                    name=name,
+                    role=role_val,
+                    actor_id=f"admin_{auth_user_id}",
+                    reason=reason,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "admin_creation_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    201,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Administrator account {target_tid} successfully created.",
+                        "admin": created,
+                    }),
+                )
+
+            return (
+                405,
+                base_headers,
+                json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+            )
+
+        # Parameterized: /api/admin/roles/admins/{telegram_id}
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) == 5 and parts[3] == "admins":
+            try:
+                target_tid = int(parts[4])
+            except (ValueError, TypeError):
+                target_tid = 0
+
+            if norm_method in ("PATCH", "PUT", "POST"):
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can update admin accounts.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Updated admin account via Admin Panel").strip()
+                ok, err_msg, updated = role_svc.update_admin(
+                    telegram_id=target_tid,
+                    payload=json_payload,
+                    actor_id=f"admin_{auth_user_id}",
+                    actor_telegram_id=auth_user_id,
+                    reason=reason,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "admin_update_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Administrator account {target_tid} successfully updated.",
+                        "admin": updated,
+                    }),
+                )
+
+            if norm_method == "DELETE":
+                if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "forbidden_insufficient_permissions",
+                            "message": "Access denied: Only Super Administrators can delete admin accounts.",
+                        }).encode("utf-8"),
+                    )
+
+                reason = str(json_payload.get("reason") or "Deleted admin account via Admin Panel").strip()
+                ok, err_msg = role_svc.delete_admin(
+                    telegram_id=target_tid,
+                    actor_id=f"admin_{auth_user_id}",
+                    actor_telegram_id=auth_user_id,
+                    reason=reason,
+                )
+                if not ok:
+                    return (
+                        400,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "admin_delete_failed",
+                            "message": err_msg,
+                        }).encode("utf-8"),
+                    )
+
+                return (
+                    200,
+                    base_headers,
+                    _safe_json_dumps({
+                        "success": True,
+                        "message": f"Administrator account {target_tid} successfully removed.",
+                    }),
+                )
+
 
     # For unknown / unsupported endpoints under /api/admin/*
     return (
