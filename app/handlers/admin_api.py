@@ -3273,7 +3273,7 @@ def handle_admin_api_request(
     # 6. ORDER MANAGEMENT MODULE
     # -------------------------------------------------------------------------
     def _normalize_order_record(o: Any) -> Any:
-        """Ensures consistent status, submission_status, and reward_amount_bdt for order records."""
+        """Ensures consistent status, submission_status, reward_amount_bdt, order_value_usd, and expiration for order records."""
         if not isinstance(o, dict):
             return o
         doc = dict(o)
@@ -3281,6 +3281,35 @@ def handle_admin_api_request(
         doc["submission_status"] = raw_status
         doc["status"] = raw_status
 
+        # Item type normalization (uppercase GPC or COUPON)
+        raw_type = str(doc.get("item_type") or "").strip().upper()
+        if not raw_type:
+            try:
+                lp = float(doc.get("list_price") or 0.0)
+                tp = float(doc.get("total_price") or 0.0)
+                if lp > 0 or tp > 0:
+                    raw_type = "GPC" if abs(lp - tp) <= 0.20 else "COUPON"
+                else:
+                    raw_type = "GPC"
+            except Exception:
+                raw_type = "GPC"
+        doc["item_type"] = raw_type
+
+        # Order value USD normalization
+        if doc.get("order_value_usd") is None:
+            val = doc.get("total_price")
+            if val is None or float(val) == 0.0:
+                val = doc.get("list_price")
+            if val is None or float(val) == 0.0:
+                val = doc.get("rounded_amount")
+            if val is None or float(val) == 0.0:
+                val = doc.get("amount_usd")
+            try:
+                doc["order_value_usd"] = float(val) if val is not None else 0.0
+            except Exception:
+                doc["order_value_usd"] = 0.0
+
+        # Reward amount BDT normalization
         if doc.get("reward_amount_bdt") is None:
             amt_minor = doc.get("reward_amount_minor")
             if amt_minor is None:
@@ -3299,11 +3328,47 @@ def handle_admin_api_request(
                     doc["reward_amount_bdt"] = 0.0
             else:
                 doc["reward_amount_bdt"] = 0.0
+
+        # 2-calendar-month eligibility & expiration check with month-end clamping
+        p_date_raw = doc.get("purchase_date")
+        if p_date_raw:
+            p_dt = parse_purchase_datetime(p_date_raw)
+            if p_dt:
+                ref_now = datetime.now(timezone.utc)
+                if hasattr(ord_svc, "get_now") and callable(ord_svc.get_now):
+                    try:
+                        cand = ord_svc.get_now()
+                        if isinstance(cand, datetime):
+                            ref_now = cand
+                    except Exception:
+                        pass
+                is_exp, exp_dt = check_order_expiration(p_dt, ref_now, months=2)
+                doc["is_expired"] = is_exp
+                if exp_dt:
+                    doc["expiration_date"] = exp_dt.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                doc["is_expired"] = False
+        else:
+            doc["is_expired"] = False
+            doc["missing_purchase_date"] = True
+
         return doc
 
     if section == "orders":
         # GET /api/admin/orders — Paginated order list
         if len(parts) == 3 and norm_method == "GET":
+            # RBAC Permission Check
+            if not has_admin_permission(auth_user_id, "orders:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'orders:read' permission required.",
+                    }).encode("utf-8"),
+                )
+
             status = query_params.get("status", ["ALL"])[0]
             item_type = query_params.get("item_type", ["ALL"])[0]
             search = query_params.get("search", [""])[0]
@@ -3313,12 +3378,24 @@ def handle_admin_api_request(
             except (ValueError, TypeError):
                 limit, offset = 20, 0
 
+            # Optional filter & sort parameters
+            extra_kwargs = {}
+            if "start_date" in query_params:
+                extra_kwargs["start_date"] = query_params["start_date"][0]
+            if "end_date" in query_params:
+                extra_kwargs["end_date"] = query_params["end_date"][0]
+            if "sort_by" in query_params:
+                extra_kwargs["sort_by"] = query_params["sort_by"][0]
+            if "sort_dir" in query_params:
+                extra_kwargs["sort_dir"] = query_params["sort_dir"][0]
+
             orders_list, total = repo.list_orders_paginated(
                 status=status,
                 item_type=item_type,
                 search=search,
                 limit=limit,
                 offset=offset,
+                **extra_kwargs,
             )
             normalized_orders = [_normalize_order_record(o) for o in orders_list]
             return (
@@ -3335,6 +3412,18 @@ def handle_admin_api_request(
 
         # GET /api/admin/orders/{order_code} — Order details
         if len(parts) == 4 and norm_method == "GET":
+            # RBAC Permission Check
+            if not has_admin_permission(auth_user_id, "orders:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'orders:read' permission required.",
+                    }).encode("utf-8"),
+                )
+
             order_code = parts[3]
             order = repo.get_order_by_code(order_code)
             if not order:
@@ -3353,6 +3442,14 @@ def handle_admin_api_request(
                 if isinstance(u_cand, dict):
                     user_profile = u_cand
 
+            order_history = []
+            if aud_svc and hasattr(aud_svc, "list_logs_paginated"):
+                try:
+                    h_logs, _ = aud_svc.list_logs_paginated(entity_type="order", entity_id=order_code, limit=20)
+                    order_history = h_logs
+                except Exception:
+                    order_history = []
+
             return (
                 200,
                 base_headers,
@@ -3360,11 +3457,24 @@ def handle_admin_api_request(
                     "success": True,
                     "order": order,
                     "user": user_profile,
+                    "history": order_history,
                 }).encode("utf-8"),
             )
 
         # POST /api/admin/orders/{order_code}/approve — Order approval
         if len(parts) == 5 and parts[4] == "approve" and norm_method == "POST":
+            # RBAC Permission Check
+            if not has_admin_permission(auth_user_id, "orders:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'orders:write' permission required.",
+                    }).encode("utf-8"),
+                )
+
             order_code = parts[3]
             order = repo.get_order_by_code(order_code)
             if not order:
@@ -3385,30 +3495,51 @@ def handle_admin_api_request(
                     }).encode("utf-8"),
                 )
 
-            # Enforce 60-day (2-calendar-month) purchase eligibility
+            # Enforce authoritative purchase date presence
             p_date_raw = order.get("purchase_date")
-            if p_date_raw:
-                p_dt = parse_purchase_datetime(p_date_raw)
-                if p_dt:
-                    ref_now = datetime.now(timezone.utc)
-                    if hasattr(ord_svc, "get_now") and callable(ord_svc.get_now):
-                        try:
-                            cand = ord_svc.get_now()
-                            if isinstance(cand, datetime):
-                                ref_now = cand
-                        except Exception:
-                            pass
-                    is_expired, _ = check_order_expiration(p_dt, ref_now, months=2)
-                    if is_expired:
-                        return (
-                            400,
-                            base_headers,
-                            json.dumps({
-                                "success": False,
-                                "error": "order_expired",
-                                "message": "Order has exceeded the 60-day (2-calendar-month) eligibility limit and cannot be approved.",
-                            }).encode("utf-8"),
-                        )
+            if not p_date_raw or not str(p_date_raw).strip():
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "missing_purchase_date",
+                        "message": "Authoritative purchase date is missing. Order must remain in PENDING_REVIEW and cannot be approved.",
+                    }).encode("utf-8"),
+                )
+
+            # Enforce 60-day (2-calendar-month) purchase eligibility with month-end clamping
+            p_dt = parse_purchase_datetime(p_date_raw)
+            if not p_dt:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "invalid_purchase_date",
+                        "message": "Authoritative purchase date cannot be parsed. Order must remain in PENDING_REVIEW.",
+                    }).encode("utf-8"),
+                )
+
+            ref_now = datetime.now(timezone.utc)
+            if hasattr(ord_svc, "get_now") and callable(ord_svc.get_now):
+                try:
+                    cand = ord_svc.get_now()
+                    if isinstance(cand, datetime):
+                        ref_now = cand
+                except Exception:
+                    pass
+            is_expired, _ = check_order_expiration(p_dt, ref_now, months=2)
+            if is_expired:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "order_expired",
+                        "message": "Order has exceeded the 60-day (2-calendar-month) eligibility limit and cannot be approved.",
+                    }).encode("utf-8"),
+                )
 
             review_note = str(json_payload.get("review_note") or "").strip()
             reward_bdt = json_payload.get("reward_amount_bdt")
@@ -3457,6 +3588,18 @@ def handle_admin_api_request(
 
         # POST /api/admin/orders/{order_code}/reject — Order rejection
         if len(parts) == 5 and parts[4] == "reject" and norm_method == "POST":
+            # RBAC Permission Check
+            if not has_admin_permission(auth_user_id, "orders:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'orders:write' permission required.",
+                    }).encode("utf-8"),
+                )
+
             order_code = parts[3]
             order = repo.get_order_by_code(order_code)
             if not order:

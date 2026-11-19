@@ -12,6 +12,8 @@ import {
   ExternalLink,
   ChevronLeft,
   ChevronRight,
+  ArrowUpDown,
+  History,
 } from 'lucide-react';
 import { Card } from '../components/common/Card';
 import { Table, TableHead, TableBody, TableRow, TableCell } from '../components/common/Table';
@@ -36,6 +38,10 @@ export function OrdersPage() {
   const [itemTypeFilter, setItemTypeFilter] = useState('ALL');
   const [searchInput, setSearchInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [sortBy, setSortBy] = useState('created_at');
+  const [sortDir, setSortDir] = useState('desc');
 
   const [orders, setOrders] = useState([]);
   const [total, setTotal] = useState(0);
@@ -48,6 +54,7 @@ export function OrdersPage() {
 
   // Detail & Action Modal state
   const [selectedOrder, setSelectedOrder] = useState(null);
+  const [selectedHistory, setSelectedHistory] = useState([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [rewardInput, setRewardInput] = useState('');
@@ -58,13 +65,19 @@ export function OrdersPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await ordersApi.list({
+      const params = {
         status: statusFilter,
         item_type: itemTypeFilter,
         search: searchTerm,
+        sort_by: sortBy,
+        sort_dir: sortDir,
         limit,
         offset,
-      });
+      };
+      if (startDate) params.start_date = startDate;
+      if (endDate) params.end_date = endDate;
+
+      const res = await ordersApi.list(params);
 
       if (res.ok) {
         setOrders(Array.isArray(res.orders) ? res.orders : []);
@@ -77,7 +90,7 @@ export function OrdersPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, itemTypeFilter, searchTerm, offset]);
+  }, [statusFilter, itemTypeFilter, searchTerm, startDate, endDate, sortBy, sortDir, offset]);
 
   useEffect(() => {
     fetchOrders();
@@ -89,16 +102,34 @@ export function OrdersPage() {
     setSearchTerm(searchInput.trim());
   };
 
+  const handleResetFilters = () => {
+    setStatusFilter('ALL');
+    setItemTypeFilter('ALL');
+    setSearchInput('');
+    setSearchTerm('');
+    setStartDate('');
+    setEndDate('');
+    setSortBy('created_at');
+    setSortDir('desc');
+    setOffset(0);
+  };
+
   const handleOpenDetail = async (orderCode) => {
     setSelectedOrder(null);
+    setSelectedHistory([]);
     setDetailLoading(true);
     setActionError(null);
     try {
       const res = await ordersApi.get(orderCode);
       if (res.ok && res.order) {
         setSelectedOrder(res.order);
+        setSelectedHistory(Array.isArray(res.history) ? res.history : []);
         // Pre-fill suggested reward if present
-        const amt = res.order.reward_amount_bdt || res.order.amount_bdt || (res.order.reward_amount_minor ? res.order.reward_amount_minor / 100 : 0) || (res.order.reward_amount_paisa ? res.order.reward_amount_paisa / 100 : 0);
+        const amt =
+          res.order.reward_amount_bdt ||
+          res.order.amount_bdt ||
+          (res.order.reward_amount_minor ? res.order.reward_amount_minor / 100 : 0) ||
+          (res.order.reward_amount_paisa ? res.order.reward_amount_paisa / 100 : 0);
         setRewardInput(amt > 0 ? String(amt) : '60.00');
         setReviewNote(res.order.review_note || '');
       } else {
@@ -184,29 +215,19 @@ export function OrdersPage() {
     }
   };
 
-  // 60-day eligibility check helper (2 calendar months)
-  const isOrderExpired = (purchaseDateStr) => {
-    if (!purchaseDateStr) return false;
+  // 2-calendar-month eligibility check helper
+  const isOrderExpired = (order) => {
+    if (!order) return false;
+    if (typeof order.is_expired === 'boolean') return order.is_expired;
+    if (!order.purchase_date) return false;
     try {
-      const pDate = new Date(purchaseDateStr);
+      const pDate = new Date(order.purchase_date);
       if (isNaN(pDate.getTime())) return false;
       const diffMs = Date.now() - pDate.getTime();
       const diffDays = diffMs / (1000 * 60 * 60 * 24);
       return diffDays > 60;
     } catch {
       return false;
-    }
-  };
-
-  const getDaysAgo = (dateStr) => {
-    if (!dateStr) return 'N/A';
-    try {
-      const d = new Date(dateStr);
-      if (isNaN(d.getTime())) return dateStr;
-      const days = Math.floor((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24));
-      return `${days}d ago`;
-    } catch {
-      return dateStr;
     }
   };
 
@@ -217,7 +238,7 @@ export function OrdersPage() {
         <div>
           <h2 className="text-xl font-bold text-slate-900 tracking-tight">Order Management</h2>
           <p className="text-xs text-slate-500 mt-1">
-            Server-side search, 60-day eligibility boundary enforcement, and double-entry ledger credits.
+            Server-side search, 2-calendar-month eligibility enforcement, and double-entry ledger credits.
           </p>
         </div>
         <Button
@@ -251,8 +272,8 @@ export function OrdersPage() {
 
       <Card>
         {/* Filters and Search Bar */}
-        <div className="p-4 border-b border-slate-100 flex flex-col md:flex-row gap-3 items-center justify-between">
-          <div className="flex flex-wrap gap-2 w-full md:w-auto">
+        <div className="p-4 border-b border-slate-100 flex flex-col gap-3">
+          <div className="flex flex-wrap gap-2 items-center justify-between">
             {/* Status tabs */}
             <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
               {STATUS_TABS.map((tab) => (
@@ -263,10 +284,11 @@ export function OrdersPage() {
                     setOffset(0);
                     setStatusFilter(tab.key);
                   }}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${statusFilter === tab.key
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                    statusFilter === tab.key
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
-                    }`}
+                  }`}
                 >
                   {tab.label}
                 </button>
@@ -286,20 +308,83 @@ export function OrdersPage() {
               <option value="GPC">Google Play Coupon (GPC)</option>
               <option value="COUPON">Promotional Coupon</option>
             </select>
+
+            {/* Sort Selector */}
+            <select
+              value={`${sortBy}_${sortDir}`}
+              onChange={(e) => {
+                const [by, dir] = e.target.value.split('_');
+                setSortBy(by);
+                setSortDir(dir);
+                setOffset(0);
+              }}
+              className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700 font-medium"
+            >
+              <option value="created_at_desc">Newest Submitted First</option>
+              <option value="created_at_asc">Oldest Submitted First</option>
+              <option value="purchase_date_desc">Newest Purchase First</option>
+              <option value="purchase_date_asc">Oldest Purchase First</option>
+              <option value="reward_amount_bdt_desc">Highest Reward</option>
+              <option value="order_value_usd_desc">Highest Value ($ USD)</option>
+            </select>
           </div>
 
-          {/* Search form */}
-          <form onSubmit={handleSearchSubmit} className="w-full md:w-72 flex gap-2">
-            <Input
-              icon={Search}
-              placeholder="Order code or User ID..."
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-            <Button size="sm" type="submit" variant="primary">
-              Filter
-            </Button>
-          </form>
+          {/* Date Range and Search Bar */}
+          <div className="flex flex-col md:flex-row gap-3 items-center justify-between pt-2 border-t border-slate-50">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-500 font-medium flex items-center gap-1">
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                Date Range:
+              </span>
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => {
+                  setOffset(0);
+                  setStartDate(e.target.value);
+                }}
+                className="border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-700 bg-white"
+                title="Start Date"
+              />
+              <span className="text-slate-400">to</span>
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => {
+                  setOffset(0);
+                  setEndDate(e.target.value);
+                }}
+                className="border border-slate-200 rounded-md px-2 py-1 text-xs text-slate-700 bg-white"
+                title="End Date"
+              />
+              {(startDate || endDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                    setOffset(0);
+                  }}
+                  className="text-xs text-brand-600 hover:text-brand-700 font-medium underline"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {/* Search form */}
+            <form onSubmit={handleSearchSubmit} className="w-full md:w-80 flex gap-2">
+              <Input
+                icon={Search}
+                placeholder="Order code, GPA ID, or User ID..."
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+              />
+              <Button size="sm" type="submit" variant="primary">
+                Search
+              </Button>
+            </form>
+          </div>
         </div>
 
         {/* Orders Table */}
@@ -310,15 +395,15 @@ export function OrdersPage() {
         ) : (!Array.isArray(orders) || orders.length === 0) ? (
           <EmptyState
             title="No orders found"
-            description={searchTerm ? `No orders matched search term "${searchTerm}".` : 'No orders in this category.'}
+            description={
+              searchTerm
+                ? `No orders matched search term "${searchTerm}".`
+                : startDate || endDate
+                ? 'No orders in selected date range.'
+                : 'No orders in this category.'
+            }
             actionLabel="Reset Filters"
-            onAction={() => {
-              setStatusFilter('ALL');
-              setItemTypeFilter('ALL');
-              setSearchInput('');
-              setSearchTerm('');
-              setOffset(0);
-            }}
+            onAction={handleResetFilters}
           />
         ) : (
           <>
@@ -338,7 +423,8 @@ export function OrdersPage() {
               <TableBody>
                 {orders.map((order) => {
                   const orderStatus = order.status || order.submission_status;
-                  const expired = orderStatus === 'PENDING_REVIEW' && isOrderExpired(order.purchase_date);
+                  const expired = orderStatus === 'PENDING_REVIEW' && isOrderExpired(order);
+                  const missingDate = orderStatus === 'PENDING_REVIEW' && (!order.purchase_date || order.missing_purchase_date);
                   return (
                     <TableRow key={order.order_code}>
                       <TableCell className="font-mono font-medium text-slate-900">
@@ -366,9 +452,21 @@ export function OrdersPage() {
                           <Calendar className="w-3.5 h-3.5 text-slate-400" />
                           <span>{order.purchase_date || 'N/A'}</span>
                           {expired && (
-                            <span className="text-rose-600 font-semibold ml-1 inline-flex items-center" title="Older than 60 days eligibility boundary">
+                            <span
+                              className="text-rose-600 font-semibold ml-1 inline-flex items-center"
+                              title="Older than 2 calendar months eligibility boundary"
+                            >
                               <AlertTriangle className="w-3 h-3 mr-0.5" />
-                              &gt;60d
+                              &gt;2m
+                            </span>
+                          )}
+                          {missingDate && (
+                            <span
+                              className="text-amber-600 font-semibold ml-1 inline-flex items-center"
+                              title="Missing authoritative purchase date"
+                            >
+                              <AlertTriangle className="w-3 h-3 mr-0.5" />
+                              No Date
                             </span>
                           )}
                         </div>
@@ -440,12 +538,21 @@ export function OrdersPage() {
               />
             )}
 
-            {/* 60-day purchase date alert */}
-            {selectedOrder.status === 'PENDING_REVIEW' && isOrderExpired(selectedOrder.purchase_date) && (
+            {/* 2-calendar-month eligibility alert */}
+            {selectedOrder.status === 'PENDING_REVIEW' && isOrderExpired(selectedOrder) && (
               <AlertBanner
                 variant="warning"
-                title="60-Day Eligibility Boundary Exceeded"
-                message="This purchase date is older than 60 days (2 calendar months). According to policy, expired receipts must be rejected."
+                title="Two-Calendar-Month Eligibility Boundary Exceeded"
+                message="This purchase date is older than two calendar months (with month-end clamping). According to policy, expired receipts must not be approved."
+              />
+            )}
+
+            {/* Missing purchase date alert */}
+            {selectedOrder.status === 'PENDING_REVIEW' && (!selectedOrder.purchase_date || selectedOrder.missing_purchase_date) && (
+              <AlertBanner
+                variant="warning"
+                title="Authoritative Purchase Date Missing"
+                message="This order lacks an authoritative original purchase date. Business rules require the order to remain in PENDING_REVIEW and never be automatically credited."
               />
             )}
 
@@ -458,6 +565,12 @@ export function OrdersPage() {
               <div>
                 <span className="text-slate-400 block">Current Status</span>
                 <div>{getStatusBadge(selectedOrder.status)}</div>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Google Play Order ID</span>
+                <span className="font-mono text-xs text-slate-800">
+                  {selectedOrder.order_id_normalized || 'N/A'}
+                </span>
               </div>
               <div>
                 <span className="text-slate-400 block">Item Classification</span>
@@ -479,12 +592,16 @@ export function OrdersPage() {
                 <span className="text-slate-400 block">Submitted At</span>
                 <span className="text-slate-600">{selectedOrder.created_at || 'N/A'}</span>
               </div>
+              <div>
+                <span className="text-slate-400 block">Eligibility Expiry</span>
+                <span className="text-slate-600">{selectedOrder.expiration_date || 'Calculated at review'}</span>
+              </div>
             </div>
 
             {/* Attachment preview if present */}
             {selectedOrder.screenshot_url && (
               <div className="border border-slate-200 rounded-xl p-3 bg-white">
-                <span className="text-xs font-semibold text-slate-700 block mb-2 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700 mb-2 flex items-center justify-between">
                   Receipt / Proof Image
                   <a
                     href={selectedOrder.screenshot_url}
@@ -500,6 +617,35 @@ export function OrdersPage() {
                   alt="Order Receipt"
                   className="max-h-56 w-auto mx-auto rounded-lg object-contain border border-slate-100"
                 />
+              </div>
+            )}
+
+            {/* Audit History / Timeline */}
+            {selectedHistory && selectedHistory.length > 0 && (
+              <div className="border border-slate-200 rounded-xl p-3 bg-white space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <History className="w-3.5 h-3.5 text-brand-600" />
+                  Audit Trail & History ({selectedHistory.length} events)
+                </div>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto text-xs">
+                  {selectedHistory.map((h, idx) => (
+                    <div key={h.id || idx} className="p-2 rounded-lg bg-slate-50 border border-slate-100 flex items-start justify-between">
+                      <div>
+                        <span className="font-semibold text-slate-800">{h.action}</span>
+                        {h.actor_id && <span className="text-slate-500 ml-1">by {h.actor_id}</span>}
+                        {h.details && typeof h.details === 'object' && (
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {h.details.review_note && <span>Note: "{h.details.review_note}" </span>}
+                            {h.details.reward_paisa && <span>Reward: ৳{h.details.reward_paisa / 100} </span>}
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-slate-400 whitespace-nowrap ml-2">
+                        {h.created_at || 'N/A'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -551,7 +697,12 @@ export function OrdersPage() {
                     size="sm"
                     variant="primary"
                     onClick={handleApprove}
-                    disabled={submitting || isOrderExpired(selectedOrder.purchase_date)}
+                    disabled={
+                      submitting ||
+                      isOrderExpired(selectedOrder) ||
+                      !selectedOrder.purchase_date ||
+                      selectedOrder.missing_purchase_date
+                    }
                   >
                     <CheckCircle2 className="w-4 h-4 mr-1.5" />
                     {submitting ? 'Processing...' : 'Approve & Credit BDT'}
@@ -564,7 +715,8 @@ export function OrdersPage() {
                 <p className="mt-1">
                   Status: <strong>{selectedOrder.status || selectedOrder.submission_status}</strong>
                   {selectedOrder.review_note && ` • Note: "${selectedOrder.review_note}"`}
-                  {selectedOrder.reviewed_by && ` • Reviewer ID: ${selectedOrder.reviewed_by}`}
+                  {selectedOrder.reviewed_by !== undefined && ` • Reviewer ID: ${selectedOrder.reviewed_by}`}
+                  {selectedOrder.reviewed_at && ` • Date: ${selectedOrder.reviewed_at}`}
                 </p>
               </div>
             )}

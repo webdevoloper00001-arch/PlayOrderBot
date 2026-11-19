@@ -1869,7 +1869,7 @@ class OrderService:
                             if is_exp:
                                 return False, "ORDER_EXPIRED: Order has exceeded the 2-month limit and cannot be approved."
                     stored_paisa = int(order.get("reward_amount_minor") or 0)
-                    final_paisa = stored_paisa if stored_paisa > 0 else reward_amount_paisa
+                    final_paisa = reward_amount_paisa if reward_amount_paisa > 0 else (stored_paisa if stored_paisa > 0 else 6000)
                     item_type = order.get("item_type") or "GPC"
                     credit_ok = self.firestore_repo.atomic_credit_order(
                         user_id=user_id,
@@ -1895,8 +1895,10 @@ class OrderService:
                     self.firestore_repo.update_order(
                         order_code,
                         submission_status="REJECTED",
+                        status="REJECTED",
                         verification_status="INSUFFICIENT_EVIDENCE",
                         financial_status="NOT_ELIGIBLE",
+                        reward_amount_minor=0,
                         reviewed_by=int(admin_telegram_id),
                         reviewed_at=datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
                         review_note=review_note,
@@ -1905,6 +1907,7 @@ class OrderService:
                         self._runtime_orders[order_code]["submission_status"] = "REJECTED"
                         self._runtime_orders[order_code]["verification_status"] = "INSUFFICIENT_EVIDENCE"
                         self._runtime_orders[order_code]["financial_status"] = "NOT_ELIGIBLE"
+                        self._runtime_orders[order_code]["reward_amount_minor"] = 0
                     return True, "REJECTED"
                 elif decision == "NEEDS_INFO":
                     self.firestore_repo.update_order(
@@ -1953,7 +1956,7 @@ class OrderService:
                                 if is_exp:
                                     return False, "ORDER_EXPIRED: Order has exceeded the 2-month limit and cannot be approved."
                         stored_paisa = int(order["reward_amount_minor"] or 0) if "reward_amount_minor" in order.keys() else 0
-                        final_paisa = stored_paisa if stored_paisa > 0 else reward_amount_paisa
+                        final_paisa = reward_amount_paisa if reward_amount_paisa > 0 else (stored_paisa if stored_paisa > 0 else 6000)
 
                         conn.execute(
                             """
@@ -1997,6 +2000,7 @@ class OrderService:
                             SET submission_status = 'REJECTED',
                                 verification_status = 'INSUFFICIENT_EVIDENCE',
                                 financial_status = 'NOT_ELIGIBLE',
+                                reward_amount_minor = 0,
                                 reviewed_by = ?,
                                 reviewed_at = CURRENT_TIMESTAMP,
                                 review_note = ?,
@@ -2009,6 +2013,7 @@ class OrderService:
                             self._runtime_orders[order_code]["submission_status"] = "REJECTED"
                             self._runtime_orders[order_code]["verification_status"] = "INSUFFICIENT_EVIDENCE"
                             self._runtime_orders[order_code]["financial_status"] = "NOT_ELIGIBLE"
+                            self._runtime_orders[order_code]["reward_amount_minor"] = 0
                         return True, "REJECTED"
 
                     elif decision == "NEEDS_INFO":

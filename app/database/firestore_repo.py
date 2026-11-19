@@ -2587,49 +2587,100 @@ class FirestoreRepository:
         status: Optional[str] = None,
         item_type: Optional[str] = None,
         search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: Optional[str] = "desc",
         limit: int = 20,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """Lists orders with server-side filtering, searching, and pagination."""
+        """Lists orders with server-side filtering, searching, date filtering, sorting, and pagination."""
         limit = max(1, min(limit, 100))
         offset = max(0, offset)
 
         if not self.use_mock and self.client is not None:
             coll = self.client.collection("orders")
-            query = coll
-            if status and status.upper() not in ("ALL", ""):
-                query = query.where("submission_status", "==", status.upper())
-            if item_type and item_type.upper() not in ("ALL", ""):
-                query = query.where("item_type", "==", item_type.upper())
+            try:
+                all_docs = [d.to_dict() for d in coll.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+            except Exception as exc:
+                logger.warning("Firestore order_by('created_at') query fallback to unindexed stream: %s", exc)
+                try:
+                    all_docs = [d.to_dict() for d in coll.stream()]
+                except Exception as exc2:
+                    logger.error("Firestore stream failed in list_orders_paginated: %s", exc2)
+                    all_docs = []
+        else:
+            with self._mock_lock:
+                all_docs = [dict(o) for o in self._mock_data.get("orders", {}).values()]
 
-            all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
-            if search and search.strip():
-                s_term = search.strip().lower()
-                all_docs = [
-                    d for d in all_docs
-                    if s_term in str(d.get("order_code", "")).lower()
-                    or s_term in str(d.get("user_id", "")).lower()
-                    or s_term in str(d.get("developer_reference", "")).lower()
-                ]
-            total = len(all_docs)
-            return all_docs[offset : offset + limit], total
-
-        orders = list(self._mock_data["orders"].values())
+        # Filter by status (case-insensitive across submission_status and status fields)
         if status and status.upper() not in ("ALL", ""):
-            orders = [o for o in orders if str(o.get("submission_status") or o.get("status", "")).upper() == status.upper()]
+            target_status = status.upper()
+            all_docs = [
+                o for o in all_docs
+                if str(o.get("submission_status") or o.get("status") or "").upper() == target_status
+            ]
+
+        # Filter by item_type (case-insensitive: GPC, COUPON)
         if item_type and item_type.upper() not in ("ALL", ""):
-            orders = [o for o in orders if str(o.get("item_type", "")).upper() == item_type.upper()]
+            target_type = item_type.upper()
+            all_docs = [
+                o for o in all_docs
+                if str(o.get("item_type") or "").upper() == target_type
+            ]
+
+        # Filter by date range (start_date, end_date) against created_at or purchase_date
+        if start_date and str(start_date).strip():
+            s_date = str(start_date).strip()
+            all_docs = [
+                o for o in all_docs
+                if str(o.get("created_at") or o.get("purchase_date") or "")[:10] >= s_date
+            ]
+        if end_date and str(end_date).strip():
+            e_date = str(end_date).strip()
+            all_docs = [
+                o for o in all_docs
+                if str(o.get("created_at") or o.get("purchase_date") or "")[:10] <= e_date
+            ]
+
+        # Filter by search term
         if search and search.strip():
             s_term = search.strip().lower()
-            orders = [
-                o for o in orders
+            all_docs = [
+                o for o in all_docs
                 if s_term in str(o.get("order_code", "")).lower()
                 or s_term in str(o.get("user_id", "")).lower()
+                or s_term in str(o.get("telegram_id", "")).lower()
+                or s_term in str(o.get("order_id_normalized", "")).lower()
                 or s_term in str(o.get("developer_reference", "")).lower()
             ]
-        orders.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
-        total = len(orders)
-        return orders[offset : offset + limit], total
+
+        # Sorting
+        sort_field = (sort_by or "created_at").strip().lower()
+        reverse = (sort_dir or "desc").strip().lower() == "desc"
+
+        def _sort_key(doc: Dict[str, Any]) -> Any:
+            if sort_field in ("created_at", "updated_at", "purchase_date"):
+                return str(doc.get(sort_field) or "")
+            if sort_field in ("order_value_usd", "total_price", "list_price"):
+                try:
+                    val = doc.get("total_price") or doc.get("list_price") or doc.get("rounded_amount") or doc.get("order_value_usd") or 0
+                    return float(val)
+                except Exception:
+                    return 0.0
+            if sort_field in ("reward_amount_bdt", "reward_amount_minor", "amount_minor"):
+                try:
+                    val = doc.get("reward_amount_minor") or doc.get("reward_amount_paisa") or 0
+                    return int(val)
+                except Exception:
+                    return 0
+            if sort_field == "order_code":
+                return str(doc.get("order_code") or "")
+            return str(doc.get("created_at") or "")
+
+        all_docs.sort(key=_sort_key, reverse=reverse)
+        total = len(all_docs)
+        return all_docs[offset : offset + limit], total
 
     def list_withdrawals_paginated(
         self,
