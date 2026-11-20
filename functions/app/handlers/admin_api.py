@@ -3885,6 +3885,97 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
+        # POST /api/admin/orders/{order_code}/refund — Execute authoritative order refund & reversal
+        if len(parts) == 5 and parts[4] == "refund" and norm_method == "POST":
+            if not has_admin_permission(auth_user_id, "orders:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'orders:write' permission required.",
+                    }).encode("utf-8"),
+                )
+
+            order_code = parts[3]
+            order = repo.get_order_by_code(order_code)
+            if not order:
+                return (
+                    404,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "order_not_found",
+                        "message": f"Order '{order_code}' not found.",
+                    }).encode("utf-8"),
+                )
+
+            review_note = str(json_payload.get("review_note") or json_payload.get("reason") or "").strip()
+            if not review_note or len(review_note) < 3:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "missing_review_note",
+                        "message": "A descriptive review note (minimum 3 characters) is required when refunding an order.",
+                    }).encode("utf-8"),
+                )
+
+            if ord_svc and hasattr(ord_svc, "process_order_refund"):
+                ok, res_tag, updated = ord_svc.process_order_refund(
+                    order_code=order_code,
+                    admin_telegram_id=auth_user_id,
+                    reason=review_note,
+                )
+            else:
+                ok, res_tag = repo.atomic_refund_order(
+                    order_code=order_code,
+                    admin_telegram_id=auth_user_id,
+                    review_note=review_note,
+                )
+                updated = repo.get_order_by_code(order_code)
+
+            if not ok:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "refund_failed",
+                        "message": f"Order refund failed: {res_tag}",
+                    }).encode("utf-8"),
+                )
+
+            if aud_svc and hasattr(aud_svc, "log"):
+                try:
+                    aud_svc.log(
+                        actor_telegram_id=auth_user_id,
+                        action="ORDER_REFUND",
+                        entity_type="order",
+                        entity_id=order_code,
+                        details={"review_note": review_note, "result": res_tag},
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to record order refund audit log: %s", exc)
+
+            if order.get("user_id"):
+                _safe_send_telegram_notification(
+                    int(order["user_id"]),
+                    f"↩️ *Order Refunded*\n\nYour order `{order_code}` has been refunded/reversed.\nReason: {review_note}",
+                )
+
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "order": _normalize_order_record(updated) if updated else None,
+                    "message": "Order refunded and ledger reversal recorded successfully.",
+                }),
+            )
+
     # -------------------------------------------------------------------------
     # 7. USER MANAGEMENT MODULE
     # -------------------------------------------------------------------------
@@ -6024,6 +6115,20 @@ def handle_admin_api_request(
             resolved_order_code = str(target_order.get("order_code") or order_code)
             resolved_order_id = target_order.get("order_id") or target_order.get("id")
 
+            # Check if an active dispute is already open for this order
+            if hasattr(repo, "get_dispute_by_order"):
+                existing_dispute = repo.get_dispute_by_order(resolved_order_code)
+                if existing_dispute and str(existing_dispute.get("status") or "").upper() in ("OPEN", "UNDER_REVIEW", "IN_REVIEW"):
+                    return (
+                        409,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "dispute_already_exists",
+                            "message": f"An active dispute ({existing_dispute.get('dispute_code')}) already exists for order '{resolved_order_code}'.",
+                        }).encode("utf-8"),
+                    )
+
             dispute_payload = {
                 "order_code": resolved_order_code,
                 "order_id": resolved_order_id,
@@ -6092,16 +6197,20 @@ def handle_admin_api_request(
                 limit, offset = 20, 0
 
             disputes_list, total = repo.list_disputes_paginated(status=status_filter, limit=limit, offset=offset)
+            stats = repo.get_dispute_stats() if hasattr(repo, "get_dispute_stats") else None
+            resp_payload = {
+                "success": True,
+                "disputes": disputes_list,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+            if stats:
+                resp_payload["stats"] = stats
             return (
                 200,
                 base_headers,
-                _safe_json_dumps({
-                    "success": True,
-                    "disputes": disputes_list,
-                    "total": total,
-                    "limit": limit,
-                    "offset": offset,
-                }),
+                _safe_json_dumps(resp_payload),
             )
 
         # Dispute-specific endpoints
@@ -6200,7 +6309,7 @@ def handle_admin_api_request(
                         }).encode("utf-8"),
                     )
 
-                # Audit event (DISPUTE_STATUS_CHANGED / DISPUTE_RESOLVED) — Strictly zero financial side effects
+                # Audit event (DISPUTE_STATUS_CHANGED / DISPUTE_RESOLVED)
                 audit_action = "DISPUTE_RESOLVED" if target_status in ("RESOLVED", "UPHELD", "REVERSED", "DISMISSED") else "DISPUTE_STATUS_CHANGED"
                 if aud_svc and hasattr(aud_svc, "log"):
                     try:
@@ -6221,6 +6330,42 @@ def handle_admin_api_request(
                         )
                     except Exception as exc:
                         logger.warning("Failed to record dispute status change audit log: %s", exc)
+
+                # Optional automatic order refund execution if requested with REVERSED status
+                if target_status == "REVERSED" and (json_payload.get("refund_order") or json_payload.get("execute_refund")):
+                    target_order_code = str(dispute.get("order_code") or "")
+                    if target_order_code:
+                        try:
+                            if ord_svc and hasattr(ord_svc, "process_order_refund"):
+                                ord_svc.process_order_refund(
+                                    order_code=target_order_code,
+                                    admin_telegram_id=auth_user_id,
+                                    reason=f"Dispute {dispute_code} resolved as REVERSED: {reason}",
+                                )
+                            elif hasattr(repo, "atomic_refund_order"):
+                                repo.atomic_refund_order(
+                                    order_code=target_order_code,
+                                    admin_telegram_id=auth_user_id,
+                                    review_note=f"Dispute {dispute_code} resolved as REVERSED: {reason}",
+                                )
+                        except Exception as refund_err:
+                            logger.warning("Automatic refund execution for dispute %s failed: %s", dispute_code, refund_err)
+
+                # Send safe customer Telegram notification if user identifier is present
+                target_uid = (updated_dispute or dispute).get("user_id") or (updated_dispute or dispute).get("telegram_id")
+                if target_uid:
+                    ord_code = (updated_dispute or dispute).get("order_code") or "N/A"
+                    if target_status in ("RESOLVED", "UPHELD"):
+                        notif_msg = f"✅ *অভিযোগ সমাধান হয়েছে*\n\nআপনার অর্ডার `{ord_code}` এর বিরোধ নিষ্পত্তি হয়েছে।\n\n📝 নোট: {reason}"
+                    elif target_status == "DISMISSED":
+                        notif_msg = f"ℹ️ *অভিযোগ খারিজ করা হয়েছে*\n\nআপনার অর্ডার `{ord_code}` এর অভিযোগটি পর্যালোচনা করে খারিজ করা হয়েছে।\n\n📝 কারণ: {reason}"
+                    elif target_status == "REVERSED":
+                        notif_msg = f"⚠️ *অর্ডার রিভার্সাল*\n\nআপনার অর্ডার `{ord_code}` এর বিরোধের প্রেক্ষিতে লেনদেনটি রিভার্স করা হয়েছে।\n\n📝 নোট: {reason}"
+                    elif target_status in ("IN_REVIEW", "UNDER_REVIEW"):
+                        notif_msg = f"🔍 *অভিযোগ পর্যালোচনায় আছে*\n\nআপনার অর্ডার `{ord_code}` এর অভিযোগটি অ্যাডমিন কর্তৃক পর্যালোচনায় রাখা হয়েছে।"
+                    else:
+                        notif_msg = f"ℹ️ *অভিযোগ আপডেট*\n\nআপনার অর্ডার `{ord_code}` এর অবস্থা: *{target_status}*।"
+                    _safe_send_telegram_notification(int(target_uid), notif_msg)
 
                 return (
                     200,

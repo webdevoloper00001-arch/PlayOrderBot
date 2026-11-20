@@ -1556,7 +1556,7 @@ class FirestoreRepository:
             try:
                 return _txn(transaction)
             except Exception as exc:
-                logger.warning("Transaction error in atomic_reserve_payout (%s): %s", payout_code, exc)
+                logger.warning("Transaction error in atomic_refund_order (%s): %s", order_code, exc)
                 return False, "TRANSACTION_CONCURRENCY_ERROR"
 
         # Mock Mode
@@ -2246,6 +2246,53 @@ class FirestoreRepository:
         raw = self._mock_data.get("disputes", {}).get(code)
         return dict(raw) if raw is not None else None
 
+    def get_dispute_stats(self) -> Dict[str, int]:
+        """Returns aggregated counts of disputes across lifecycle statuses."""
+        stats = {
+            "total": 0,
+            "open": 0,
+            "in_review": 0,
+            "resolved": 0,
+            "reversed": 0,
+            "dismissed": 0,
+        }
+        col = self.get_collection_name("disputes")
+        if not self.use_mock and self.client is not None:
+            try:
+                for doc in self.client.collection(col).stream():
+                    d = doc.to_dict() or {}
+                    st = str(d.get("status") or "OPEN").upper()
+                    stats["total"] += 1
+                    if st == "OPEN":
+                        stats["open"] += 1
+                    elif st in ("IN_REVIEW", "UNDER_REVIEW"):
+                        stats["in_review"] += 1
+                    elif st in ("RESOLVED", "UPHELD"):
+                        stats["resolved"] += 1
+                    elif st == "REVERSED":
+                        stats["reversed"] += 1
+                    elif st == "DISMISSED":
+                        stats["dismissed"] += 1
+                return stats
+            except Exception as exc:
+                logger.warning("Error fetching dispute stats: %s", exc)
+                return stats
+
+        for d in self._mock_data.get("disputes", {}).values():
+            st = str(d.get("status") or "OPEN").upper()
+            stats["total"] += 1
+            if st == "OPEN":
+                stats["open"] += 1
+            elif st in ("IN_REVIEW", "UNDER_REVIEW"):
+                stats["in_review"] += 1
+            elif st in ("RESOLVED", "UPHELD"):
+                stats["resolved"] += 1
+            elif st == "REVERSED":
+                stats["reversed"] += 1
+            elif st == "DISMISSED":
+                stats["dismissed"] += 1
+        return stats
+
     def list_disputes_paginated(
         self,
         status: Optional[str] = None,
@@ -2254,22 +2301,44 @@ class FirestoreRepository:
     ) -> Tuple[List[Dict[str, Any]], int]:
         """Lists disputes with optional status filtering and pagination."""
         col = self.get_collection_name("disputes")
+        st_filter = str(status).upper() if status else "ALL"
+        target_statuses: Optional[Set[str]] = None
+        if st_filter != "ALL":
+            if st_filter in ("IN_REVIEW", "UNDER_REVIEW"):
+                target_statuses = {"IN_REVIEW", "UNDER_REVIEW"}
+            elif st_filter in ("RESOLVED", "UPHELD"):
+                target_statuses = {"RESOLVED", "UPHELD"}
+            else:
+                target_statuses = {st_filter}
+
         if not self.use_mock and self.client is not None:
             try:
                 query = self.client.collection(col)
-                if status and status.upper() != "ALL":
-                    query = query.where("status", "==", status.upper())
+                if target_statuses:
+                    if len(target_statuses) == 1:
+                        query = query.where("status", "==", next(iter(target_statuses)))
+                    else:
+                        query = query.where("status", "in", list(target_statuses))
                 docs = [d.to_dict() for d in query.stream()]
                 docs.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
                 total = len(docs)
                 return docs[offset : offset + limit], total
             except Exception as exc:
                 logger.warning("Error listing disputes paginated: %s", exc)
-                return [], 0
+                # Resilient fallback to stream all and filter in memory
+                try:
+                    all_docs = [d.to_dict() for d in self.client.collection(col).stream()]
+                    if target_statuses:
+                        all_docs = [d for d in all_docs if str(d.get("status") or "").upper() in target_statuses]
+                    all_docs.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+                    return all_docs[offset : offset + limit], len(all_docs)
+                except Exception as inner_exc:
+                    logger.warning("Fallback dispute stream failed: %s", inner_exc)
+                    return [], 0
 
         disputes = list(self._mock_data.get("disputes", {}).values())
-        if status and status.upper() != "ALL":
-            disputes = [d for d in disputes if str(d.get("status") or "").upper() == status.upper()]
+        if target_statuses:
+            disputes = [d for d in disputes if str(d.get("status") or "").upper() in target_statuses]
         disputes.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
         total = len(disputes)
         return [dict(d) for d in disputes[offset : offset + limit]], total
@@ -2289,18 +2358,19 @@ class FirestoreRepository:
         cur_status = str(d.get("status") or "OPEN").upper()
         target_status = str(new_status or "").strip().upper()
 
-        allowed_statuses = {"OPEN", "UNDER_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"}
+        allowed_statuses = {"OPEN", "UNDER_REVIEW", "IN_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"}
         if target_status not in allowed_statuses:
             return False, f"Invalid dispute status '{new_status}'. Allowed: {', '.join(sorted(allowed_statuses))}.", None
 
         # State transition validation
         valid_transitions = {
-            "OPEN": {"UNDER_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"},
-            "UNDER_REVIEW": {"OPEN", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"},
-            "RESOLVED": {"UNDER_REVIEW", "OPEN"},
-            "UPHELD": {"UNDER_REVIEW", "OPEN"},
-            "REVERSED": {"UNDER_REVIEW", "OPEN"},
-            "DISMISSED": {"UNDER_REVIEW", "OPEN"},
+            "OPEN": {"UNDER_REVIEW", "IN_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"},
+            "UNDER_REVIEW": {"OPEN", "IN_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"},
+            "IN_REVIEW": {"OPEN", "UNDER_REVIEW", "RESOLVED", "UPHELD", "REVERSED", "DISMISSED"},
+            "RESOLVED": {"UNDER_REVIEW", "IN_REVIEW", "OPEN"},
+            "UPHELD": {"UNDER_REVIEW", "IN_REVIEW", "OPEN"},
+            "REVERSED": {"UNDER_REVIEW", "IN_REVIEW", "OPEN"},
+            "DISMISSED": {"UNDER_REVIEW", "IN_REVIEW", "OPEN"},
         }
 
         if target_status == cur_status:
