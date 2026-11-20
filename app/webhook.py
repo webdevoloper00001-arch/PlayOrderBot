@@ -30,6 +30,7 @@ from telegram import Update
 logger = logging.getLogger("PlayOrderBot.Webhook")
 
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
+MAX_ADMIN_BODY_BYTES = 10 * 1024 * 1024   # 10 MiB safety cap for admin payloads (e.g. proof screenshots)
 
 ADMIN_CSP_HEADER = (
     "default-src 'self'; "
@@ -758,7 +759,9 @@ class WebhookHTTPRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             content_len = 0
 
-        if content_len > MAX_WEBHOOK_BODY_BYTES:
+        req_path = getattr(self, "path", "/")
+        limit_bytes = MAX_ADMIN_BODY_BYTES if (req_path.startswith("/api/admin/") or req_path.startswith("/admin/")) else MAX_WEBHOOK_BODY_BYTES
+        if content_len > limit_bytes:
             body = b""
             status = 413
             resp_headers = {"Content-Type": "application/json; charset=utf-8"}

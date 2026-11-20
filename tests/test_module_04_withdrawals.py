@@ -455,13 +455,12 @@ class TestModule04Withdrawals(unittest.TestCase):
         self.assertEqual(len(paid_txs), 1)
         self.assertEqual(paid_txs[0]["amount_minor"], 20000)
 
-    def test_17_withdrawal_mark_paid_missing_reference_rejected(self) -> None:
-        """POST /api/admin/withdrawals/{payout_code}/mark-paid strictly requires a payment reference."""
+    def test_17_withdrawal_mark_paid_missing_reference_allowed(self) -> None:
+        """POST /api/admin/withdrawals/{payout_code}/mark-paid allows missing payment reference (optional per updated business rules)."""
         payload = {"payment_reference": "", "review_note": "Paid cash"}
         status, _, body = self._dispatch("POST", "/api/admin/withdrawals/PAY-APPROVED-01/mark-paid", token=self.super_token, body=payload)
-        self.assertEqual(status, 400)
-        self.assertFalse(body.get("success"))
-        self.assertEqual(body.get("error"), "missing_payment_reference")
+        self.assertEqual(status, 200)
+        self.assertTrue(body.get("success"))
 
     def test_18_withdrawal_mark_paid_duplicate_rejected(self) -> None:
         """POST /api/admin/withdrawals/{payout_code}/mark-paid rejects re-marking already completed payout."""

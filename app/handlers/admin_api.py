@@ -40,6 +40,7 @@ Implements:
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+import base64
 import hashlib
 import hmac
 import json
@@ -1664,18 +1665,113 @@ def get_authenticated_admin_session(
 # Phase 6: Service Resolution & Notification Utilities
 # -----------------------------------------------------------------------------
 
-def _safe_send_telegram_notification(chat_id: int, message_text: str) -> None:
-    """Attempts to deliver a Telegram notification safely without failing the calling transaction."""
+def _validate_payment_screenshot(raw_base64: Optional[str]) -> Tuple[bool, Optional[str], Optional[bytes], Optional[str]]:
+    """
+    Validates optional base64-encoded payment screenshot:
+    - Strips data URI prefix if present (e.g. 'data:image/jpeg;base64,...')
+    - Decodes base64 safely
+    - Enforces max size 5 MB (5 * 1024 * 1024 bytes)
+    - Validates magic bytes for JPEG, PNG, or WEBP
+    Returns (is_valid, error_message, photo_bytes, detected_mime_type).
+    """
+    if not raw_base64 or not str(raw_base64).strip():
+        return True, None, None, None
+
+    cleaned = str(raw_base64).strip()
+    if "," in cleaned and cleaned.startswith("data:"):
+        cleaned = cleaned.split(",", 1)[1]
+
+    try:
+        data = base64.b64decode(cleaned, validate=True)
+    except Exception:
+        return False, "Invalid base64 encoding for payment screenshot.", None, None
+
+    max_size = 5 * 1024 * 1024
+    if len(data) > max_size:
+        return False, f"Screenshot file size exceeds 5 MB limit ({len(data)} bytes).", None, None
+
+    if len(data) < 12:
+        return False, "File is too small to be a valid image.", None, None
+
+    detected_mime: Optional[str] = None
+    if data.startswith(b"\xff\xd8\xff"):
+        detected_mime = "image/jpeg"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_mime = "image/png"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        detected_mime = "image/webp"
+
+    if not detected_mime:
+        return False, "Unsupported image format. Allowed formats: JPG, PNG, WEBP.", None, None
+
+    return True, None, data, detected_mime
+
+
+def _safe_send_telegram_notification(
+    chat_id: int,
+    message_text: str,
+    photo_bytes: Optional[bytes] = None,
+    photo_filename: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Attempts to deliver a Telegram notification safely without failing the calling transaction.
+    If photo_bytes is provided:
+        Delivers exactly ONE Telegram photo message via send_photo with message_text as caption.
+        Does NOT send a separate text message.
+    If photo_bytes is None:
+        Delivers standard text message via send_message.
+    Returns (delivered: bool, error_message: Optional[str]).
+    """
+    delivered = False
+    err_msg: Optional[str] = None
     try:
         from app.webhook import _bot_app, _run_coro
+        caption = message_text
+        if photo_bytes is not None and len(caption) > 1024:
+            caption = caption[:1020] + "..."
+
         if _bot_app is not None and hasattr(_bot_app, "bot") and _bot_app.bot:
-            _run_coro(_bot_app.bot.send_message(chat_id=chat_id, text=message_text, parse_mode="Markdown"))
+            bot = _bot_app.bot
+            if photo_bytes is not None:
+                import io
+                bio = io.BytesIO(photo_bytes)
+                bio.name = photo_filename or "payment_proof.jpg"
+                _run_coro(bot.send_photo(chat_id=chat_id, photo=bio, caption=caption, parse_mode="Markdown"))
+            else:
+                _run_coro(bot.send_message(chat_id=chat_id, text=message_text, parse_mode="Markdown"))
+            delivered = True
+        else:
+            bot_token = os.getenv("BOT_TOKEN", "").strip()
+            if bot_token:
+                import httpx
+                if photo_bytes is not None:
+                    url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+                    files = {"photo": (photo_filename or "payment_proof.jpg", photo_bytes, "image/jpeg")}
+                    data = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "Markdown"}
+                    resp = httpx.post(url, data=data, files=files, timeout=15.0)
+                    if resp.status_code == 200 and resp.json().get("ok"):
+                        delivered = True
+                    else:
+                        err_msg = f"HTTP {resp.status_code}: {resp.text}"
+                else:
+                    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+                    data = {"chat_id": str(chat_id), "text": message_text, "parse_mode": "Markdown"}
+                    resp = httpx.post(url, json=data, timeout=15.0)
+                    if resp.status_code == 200 and resp.json().get("ok"):
+                        delivered = True
+                    else:
+                        err_msg = f"HTTP {resp.status_code}: {resp.text}"
+            else:
+                logger.info("Telegram notification skipped: bot application not initialized.")
+                delivered = True
     except Exception as exc:
+        err_msg = str(exc)
         logger.warning(
             "Telegram notification to chat_id=%s failed: %s (financial transaction remains committed)",
             chat_id,
             exc,
         )
+    return delivered, err_msg
 
 
 def _resolve_admin_services(
@@ -5314,19 +5410,24 @@ def handle_admin_api_request(
                         "message": "Cannot mark withdrawal as paid: request was rejected and refunded.",
                     }).encode("utf-8"),
                 )
-            ref = str(json_payload.get("payment_reference") or "").strip()
-            if not ref:
+            screenshot_b64 = json_payload.get("screenshot_base64")
+            screenshot_fn = str(json_payload.get("screenshot_filename") or "payment_proof.jpg").strip()
+            valid_img, img_err, photo_bytes, photo_mime = _validate_payment_screenshot(screenshot_b64)
+            if not valid_img:
                 return (
                     400,
                     base_headers,
                     json.dumps({
                         "success": False,
-                        "error": "missing_payment_reference",
-                        "message": "Payment transaction reference is required to mark a payout as PAID.",
+                        "error": "invalid_screenshot",
+                        "message": img_err or "Invalid payment screenshot format or size.",
                     }).encode("utf-8"),
                 )
 
+            # MFS Transaction ID and Completion Note are strictly OPTIONAL
+            ref = str(json_payload.get("payment_reference") or "").strip()
             review_note = str(json_payload.get("review_note") or "").strip()
+
             ok, reason = pay_svc.admin_process_payout(
                 payout_code=payout_code,
                 admin_telegram_id=auth_user_id,
@@ -5341,25 +5442,55 @@ def handle_admin_api_request(
                     json.dumps({"success": False, "error": "mark_paid_failed", "message": reason}).encode("utf-8"),
                 )
 
+            aud_details: Dict[str, Any] = {
+                "payment_reference": ref or None,
+                "review_note": review_note or None,
+                "has_screenshot": bool(photo_bytes),
+            }
+            if photo_bytes:
+                aud_details["screenshot_filename"] = screenshot_fn
+                aud_details["screenshot_size_bytes"] = len(photo_bytes)
+                aud_details["screenshot_mime"] = photo_mime
+
             aud_svc.log(
                 actor_telegram_id=auth_user_id,
                 action="WITHDRAWAL_PAID",
                 entity_type="withdrawal",
                 entity_id=payout_code,
-                details={"payment_reference": ref, "review_note": review_note},
+                details=aud_details,
             )
 
+            notif_delivered = True
+            notif_err = None
             if payout.get("user_id"):
                 amt_bdt = float(Decimal(str(payout.get("amount_minor", 0))) / Decimal("100"))
-                _safe_send_telegram_notification(
+                msg_lines = [
+                    "💸 **Payment Disbursed!**",
+                    "",
+                    f"Your withdrawal request `{payout_code}` for ৳{amt_bdt:.2f} BDT has been sent!",
+                ]
+                if ref:
+                    msg_lines.append(f"Ref: `{ref}`")
+                if review_note:
+                    msg_lines.append(f"Note: {review_note}")
+                notif_text = "\n".join(msg_lines)
+
+                notif_delivered, notif_err = _safe_send_telegram_notification(
                     int(payout["user_id"]),
-                    f"💸 **Payment Disbursed!**\n\nYour withdrawal request `{payout_code}` for ৳{amt_bdt:.2f} BDT has been sent! Ref: `{ref}`.",
+                    notif_text,
+                    photo_bytes=photo_bytes,
+                    photo_filename=screenshot_fn,
                 )
 
             return (
                 200,
                 base_headers,
-                json.dumps({"success": True, "message": "Withdrawal marked as PAID successfully."}).encode("utf-8"),
+                json.dumps({
+                    "success": True,
+                    "message": "Withdrawal marked as PAID successfully.",
+                    "notification_delivered": notif_delivered,
+                    "has_screenshot": bool(photo_bytes),
+                }).encode("utf-8"),
             )
 
     # -------------------------------------------------------------------------

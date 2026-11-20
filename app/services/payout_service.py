@@ -505,12 +505,11 @@ class PayoutService:
         if self.firestore_repo is not None:
             try:
                 if decision == "PAID":
-                    if not payment_reference or not payment_reference.strip():
-                        return False, "TRANSACTION_REFERENCE_REQUIRED"
+                    clean_ref = payment_reference.strip() if payment_reference else ""
                     ok, reason = self.firestore_repo.atomic_complete_payout(
                         payout_code=payout_code,
                         admin_telegram_id=admin_telegram_id,
-                        payment_reference=payment_reference.strip(),
+                        payment_reference=clean_ref,
                         review_note=review_note,
                     )
                     return ok, "PAID" if ok else reason
@@ -546,9 +545,7 @@ class PayoutService:
                     amount_paisa = int(payout["amount_minor"])
 
                     if decision == "PAID":
-                        if not payment_reference or not payment_reference.strip():
-                            return False, "TRANSACTION_REFERENCE_REQUIRED"
-
+                        clean_ref = payment_reference.strip() if payment_reference else ""
                         conn.execute(
                             """
                             UPDATE payout_requests
@@ -560,7 +557,7 @@ class PayoutService:
                                 updated_at = CURRENT_TIMESTAMP
                             WHERE id = ?;
                             """,
-                            (payment_reference.strip(), admin_telegram_id, review_note, payout_id),
+                            (clean_ref, admin_telegram_id, review_note, payout_id),
                         )
 
                         if self.ledger_service:
@@ -620,21 +617,23 @@ class PayoutService:
         amount_paisa = mem_target["amount_minor"]
 
         if decision == "PAID":
-            if not payment_reference or not payment_reference.strip():
-                return False, "TRANSACTION_REFERENCE_REQUIRED"
+            clean_ref = payment_reference.strip() if payment_reference else ""
             mem_target["status"] = "PAID"
-            mem_target["payment_reference"] = payment_reference.strip()
+            mem_target["payment_reference"] = clean_ref
             mem_target["reviewed_by"] = admin_telegram_id
             mem_target["reviewed_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
             mem_target["review_note"] = review_note
             if self.ledger_service:
+                reason_str = f"Disbursed via {mem_target['payment_method']}"
+                if clean_ref:
+                    reason_str += f" TrxID: {clean_ref}"
                 self.ledger_service.append_entry(
                     user_id=user_id,
                     entry_type="PAYOUT_COMPLETED",
                     amount_minor=0,
                     created_by=str(admin_telegram_id),
                     related_payout_id=mem_target["id"],
-                    reason=f"Disbursed via {mem_target['payment_method']} TrxID: {payment_reference.strip()}",
+                    reason=reason_str,
                     idempotency_key=f"payout_completed_{mem_target['id']}",
                 )
             return True, "PAID"
