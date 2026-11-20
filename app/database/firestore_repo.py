@@ -582,26 +582,57 @@ class FirestoreRepository:
                 data = doc.to_dict() or {}
                 if "id" not in data:
                     data["id"] = int(data.get("telegram_id") or doc_id)
+                if "user_id" not in data:
+                    data["user_id"] = int(data.get("telegram_id") or doc_id)
+                if "status" not in data:
+                    data["status"] = data.get("account_status", "ACTIVE")
+                if "account_status" not in data:
+                    data["account_status"] = data.get("status", "ACTIVE")
                 return data
             return None
-        res = self._mock_data["users"].get(doc_id)
-        if res and isinstance(res, dict) and "id" not in res:
-            res["id"] = int(res.get("telegram_id") or doc_id)
-        return res
+        with self._mock_lock:
+            res = self._mock_data["users"].get(doc_id)
+            if res and isinstance(res, dict):
+                res = dict(res)
+                if "id" not in res:
+                    res["id"] = int(res.get("telegram_id") or doc_id)
+                if "user_id" not in res:
+                    res["user_id"] = int(res.get("telegram_id") or doc_id)
+                if "status" not in res:
+                    res["status"] = res.get("account_status", "ACTIVE")
+                if "account_status" not in res:
+                    res["account_status"] = res.get("status", "ACTIVE")
+            return res
 
     def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Retrieves user profile by system ID."""
         return self.get_user_by_telegram_id(user_id)
+
+    def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Alias for get_user_by_id."""
+        return self.get_user_by_id(user_id)
 
     def update_user(self, telegram_id: int, **fields: Any) -> None:
         """Updates arbitrary user attributes."""
         doc_id = str(int(telegram_id))
         fields["updated_at"] = _get_utc_now_str()
         if not self.use_mock and self.client is not None:
-            self.client.collection("users").document(doc_id).update(fields)
+            self.client.collection("users").document(doc_id).set(fields, merge=True)
             return
-        if doc_id in self._mock_data["users"]:
-            self._mock_data["users"][doc_id].update(fields)
+        with self._mock_lock:
+            if doc_id in self._mock_data["users"]:
+                self._mock_data["users"][doc_id].update(fields)
+            else:
+                new_u = {
+                    "id": int(telegram_id),
+                    "telegram_id": int(telegram_id),
+                    "user_id": int(telegram_id),
+                    "status": "ACTIVE",
+                    "account_status": "ACTIVE",
+                    "created_at": _get_utc_now_str(),
+                    **fields,
+                }
+                self._mock_data["users"][doc_id] = new_u
 
     def set_user_display_name(self, telegram_id: int, display_name: str) -> None:
         """Sets user display name."""
@@ -2755,62 +2786,103 @@ class FirestoreRepository:
         self,
         status: Optional[str] = None,
         search: Optional[str] = None,
+        sort_by: Optional[str] = "created_at",
+        sort_dir: Optional[str] = "desc",
         limit: int = 20,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """Lists users with server-side filtering, searching, and pagination."""
+        """Lists users with server-side filtering, searching, sorting, and pagination."""
         limit = max(1, min(limit, 100))
         offset = max(0, offset)
 
         if not self.use_mock and self.client is not None:
             coll = self.client.collection("users")
-            query = coll
-            if status and status.upper() not in ("ALL", ""):
-                query = query.where("account_status", "==", status.upper())
+            try:
+                all_docs = [d.to_dict() for d in coll.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+            except Exception as exc:
+                logger.warning("Firestore order_by('created_at') query fallback: %s", exc)
+                try:
+                    all_docs = [d.to_dict() for d in coll.stream()]
+                except Exception as exc2:
+                    logger.error("Firestore stream failed in list_users_paginated: %s", exc2)
+                    all_docs = []
+        else:
+            with self._mock_lock:
+                all_docs = [dict(u) for u in self._mock_data.get("users", {}).values()]
 
-            all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
-            if search and search.strip():
-                s_term = search.strip().lower()
-                all_docs = [
-                    d for d in all_docs
-                    if s_term in str(d.get("user_id", "")).lower()
-                    or s_term in str(d.get("telegram_id", "")).lower()
-                    or s_term in str(d.get("username", "")).lower()
-                    or s_term in str(d.get("first_name", "")).lower()
-                    or s_term in str(d.get("display_name", "")).lower()
-                ]
-            total = len(all_docs)
-            paged = all_docs[offset : offset + limit]
-            for u in paged:
-                uid = int(u.get("user_id") or u.get("telegram_id") or 0)
-                bal = self.get_user_balance(uid)
-                u["available_bdt"] = float(Decimal(str(bal.get("available_paisa", 0))) / Decimal("100"))
-                u["reserved_bdt"] = float(Decimal(str(bal.get("reserved_paisa", 0))) / Decimal("100"))
-                u["total_orders"] = self.count_orders_for_user(uid)
-            return paged, total
-
-        users = list(self._mock_data["users"].values())
+        # Filter by status (case-insensitive across account_status and status fields)
         if status and status.upper() not in ("ALL", ""):
-            users = [u for u in users if str(u.get("account_status", "ACTIVE")).upper() == status.upper()]
+            target_status = status.upper()
+            filtered = []
+            for u in all_docs:
+                u_st = str(u.get("account_status") or u.get("status") or "ACTIVE").upper()
+                if target_status == "ACTIVE":
+                    if u_st == "ACTIVE" and not u.get("is_blocked"):
+                        filtered.append(u)
+                elif target_status == "SUSPENDED":
+                    if u_st == "SUSPENDED":
+                        filtered.append(u)
+                elif target_status == "BLOCKED":
+                    if u_st in ("BLOCKED", "BANNED") or (u_st != "SUSPENDED" and u.get("is_blocked")):
+                        filtered.append(u)
+                else:
+                    if u_st == target_status:
+                        filtered.append(u)
+            all_docs = filtered
+
+        # Search filter across user_id, telegram_id, username, first_name, last_name, display_name
         if search and search.strip():
             s_term = search.strip().lower()
-            users = [
-                u for u in users
+            all_docs = [
+                u for u in all_docs
                 if s_term in str(u.get("user_id", "")).lower()
                 or s_term in str(u.get("telegram_id", "")).lower()
                 or s_term in str(u.get("username", "")).lower()
                 or s_term in str(u.get("first_name", "")).lower()
+                or s_term in str(u.get("last_name", "")).lower()
                 or s_term in str(u.get("display_name", "")).lower()
             ]
-        users.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
-        total = len(users)
-        paged = users[offset : offset + limit]
+
+        # Sorting
+        reverse = (sort_dir or "desc").lower() != "asc"
+        sort_field = (sort_by or "created_at").lower()
+        if sort_field in ("balance_minor", "available_bdt", "balance"):
+            for u in all_docs:
+                uid = int(u.get("user_id") or u.get("telegram_id") or 0)
+                if "balance_minor" not in u and uid > 0:
+                    bal = self.get_user_balance(uid) if hasattr(self, "get_user_balance") else {}
+                    u["balance_minor"] = bal.get("available_paisa", 0) if bal.get("available_paisa") is not None else bal.get("balance_minor", 0)
+            all_docs.sort(key=lambda x: int(x.get("balance_minor", 0)), reverse=reverse)
+        elif sort_field in ("user_id", "id", "telegram_id"):
+            all_docs.sort(key=lambda x: int(x.get("user_id") or x.get("telegram_id") or 0), reverse=reverse)
+        elif sort_field in ("status", "account_status"):
+            all_docs.sort(key=lambda x: str(x.get("account_status") or x.get("status") or "ACTIVE"), reverse=reverse)
+        else:
+            all_docs.sort(key=lambda x: str(x.get("created_at", "")), reverse=reverse)
+
+        total = len(all_docs)
+        paged = all_docs[offset : offset + limit]
+
         for u in paged:
             uid = int(u.get("user_id") or u.get("telegram_id") or 0)
-            bal = self.get_user_balance(uid)
-            u["available_bdt"] = float(Decimal(str(bal.get("available_paisa", 0))) / Decimal("100"))
-            u["reserved_bdt"] = float(Decimal(str(bal.get("reserved_paisa", 0))) / Decimal("100"))
-            u["total_orders"] = self.count_orders_for_user(uid)
+            if uid > 0:
+                bal = self.get_user_balance(uid) if hasattr(self, "get_user_balance") else {}
+                avail = bal.get("available_paisa") if bal.get("available_paisa") is not None else bal.get("balance_minor", 0)
+                pend = bal.get("reserved_paisa") if bal.get("reserved_paisa") is not None else bal.get("pending_minor", 0)
+                u["available_paisa"] = int(avail or 0)
+                u["balance_minor"] = int(avail or 0)
+                u["reserved_paisa"] = int(pend or 0)
+                u["pending_minor"] = int(pend or 0)
+                u["available_bdt"] = float(Decimal(str(avail or 0)) / Decimal("100"))
+                u["reserved_bdt"] = float(Decimal(str(pend or 0)) / Decimal("100"))
+                u["total_orders"] = self.count_orders_for_user(uid) if hasattr(self, "count_orders_for_user") else 0
+            else:
+                u.setdefault("balance_minor", 0)
+                u.setdefault("pending_minor", 0)
+                u.setdefault("available_bdt", 0.0)
+                u.setdefault("reserved_bdt", 0.0)
+                u.setdefault("total_orders", 0)
+
         return paged, total
 
     # -------------------------------------------------------------------------

@@ -12,6 +12,8 @@ import {
   ChevronRight,
   UserX,
   FileText,
+  ArrowUpDown,
+  Users,
 } from 'lucide-react';
 import { Card } from '../components/common/Card';
 import { Table, TableHead, TableBody, TableRow, TableCell } from '../components/common/Table';
@@ -35,6 +37,8 @@ export function UsersPage() {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [searchInput, setSearchInput] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [sortBy, setSortBy] = useState('created_at');
+  const [sortDir, setSortDir] = useState('desc');
 
   const [users, setUsers] = useState([]);
   const [total, setTotal] = useState(0);
@@ -56,6 +60,8 @@ export function UsersPage() {
       const res = await usersApi.list({
         status: statusFilter,
         search: searchTerm,
+        sort_by: sortBy,
+        sort_dir: sortDir,
         limit,
         offset,
       });
@@ -71,7 +77,7 @@ export function UsersPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, searchTerm, offset]);
+  }, [statusFilter, searchTerm, sortBy, sortDir, offset]);
 
   useEffect(() => {
     fetchUsers();
@@ -81,6 +87,16 @@ export function UsersPage() {
     e.preventDefault();
     setOffset(0);
     setSearchTerm(searchInput.trim());
+  };
+
+  const handleSort = (field) => {
+    if (sortBy === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(field);
+      setSortDir('desc');
+    }
+    setOffset(0);
   };
 
   const handleOpenUser = (userId) => {
@@ -189,6 +205,8 @@ export function UsersPage() {
               setStatusFilter('ALL');
               setSearchInput('');
               setSearchTerm('');
+              setSortBy('created_at');
+              setSortDir('desc');
               setOffset(0);
             }}
           />
@@ -197,12 +215,48 @@ export function UsersPage() {
             <Table>
               <TableHead>
                 <tr>
-                  <TableCell isHeader>Telegram ID</TableCell>
+                  <TableCell isHeader>
+                    <button
+                      type="button"
+                      onClick={() => handleSort('user_id')}
+                      className="flex items-center gap-1 font-semibold hover:text-slate-900 transition-colors"
+                    >
+                      Telegram ID
+                      <ArrowUpDown className={`w-3 h-3 ${sortBy === 'user_id' ? 'text-brand-600 font-bold' : 'text-slate-400'}`} />
+                    </button>
+                  </TableCell>
                   <TableCell isHeader>Name / Handle</TableCell>
-                  <TableCell isHeader>Available Balance</TableCell>
+                  <TableCell isHeader>
+                    <button
+                      type="button"
+                      onClick={() => handleSort('balance_minor')}
+                      className="flex items-center gap-1 font-semibold hover:text-slate-900 transition-colors"
+                    >
+                      Available Balance
+                      <ArrowUpDown className={`w-3 h-3 ${sortBy === 'balance_minor' ? 'text-brand-600 font-bold' : 'text-slate-400'}`} />
+                    </button>
+                  </TableCell>
                   <TableCell isHeader>Pending Balance</TableCell>
-                  <TableCell isHeader>Status</TableCell>
-                  <TableCell isHeader>Joined</TableCell>
+                  <TableCell isHeader>
+                    <button
+                      type="button"
+                      onClick={() => handleSort('status')}
+                      className="flex items-center gap-1 font-semibold hover:text-slate-900 transition-colors"
+                    >
+                      Status
+                      <ArrowUpDown className={`w-3 h-3 ${sortBy === 'status' ? 'text-brand-600 font-bold' : 'text-slate-400'}`} />
+                    </button>
+                  </TableCell>
+                  <TableCell isHeader>
+                    <button
+                      type="button"
+                      onClick={() => handleSort('created_at')}
+                      className="flex items-center gap-1 font-semibold hover:text-slate-900 transition-colors"
+                    >
+                      Joined
+                      <ArrowUpDown className={`w-3 h-3 ${sortBy === 'created_at' ? 'text-brand-600 font-bold' : 'text-slate-400'}`} />
+                    </button>
+                  </TableCell>
                   <TableCell isHeader className="text-right">Actions</TableCell>
                 </tr>
               </TableHead>
@@ -229,7 +283,7 @@ export function UsersPage() {
                       <TableCell className="text-xs text-slate-500">
                         {pendBdt > 0 ? `৳${pendBdt.toFixed(2)} BDT` : '৳0.00'}
                       </TableCell>
-                      <TableCell>{getStatusBadge(u.status || 'ACTIVE')}</TableCell>
+                      <TableCell>{getStatusBadge(u.account_status || u.status || 'ACTIVE')}</TableCell>
                       <TableCell className="text-xs text-slate-400">
                         {u.created_at ? u.created_at.split('T')[0] : 'N/A'}
                       </TableCell>

@@ -3677,8 +3677,22 @@ def handle_admin_api_request(
     if section == "users":
         # GET /api/admin/users — Paginated user directory
         if len(parts) == 3 and norm_method == "GET":
+            # RBAC Permission Check
+            if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: 'users:read' permission required.",
+                    }).encode("utf-8"),
+                )
+
             status = query_params.get("status", ["ALL"])[0]
             search = query_params.get("search", [""])[0]
+            sort_by = query_params.get("sort_by", ["created_at"])[0]
+            sort_dir = query_params.get("sort_dir", ["desc"])[0]
             try:
                 limit = int(query_params.get("limit", [20])[0])
                 offset = int(query_params.get("offset", [0])[0])
@@ -3688,6 +3702,8 @@ def handle_admin_api_request(
             users_list, total = repo.list_users_paginated(
                 status=status,
                 search=search,
+                sort_by=sort_by,
+                sort_dir=sort_dir,
                 limit=limit,
                 offset=offset,
             )
@@ -3733,6 +3749,17 @@ def handle_admin_api_request(
 
             # GET /api/admin/users/{user_id} — User profile
             if len(parts) == 4 and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
+                        }).encode("utf-8"),
+                    )
+
                 user = None
                 if hasattr(repo, "get_user_by_telegram_id"):
                     user = repo.get_user_by_telegram_id(target_user_id)
@@ -3784,6 +3811,16 @@ def handle_admin_api_request(
 
             # GET /api/admin/users/{user_id}/orders
             if len(parts) == 5 and parts[4] == "orders" and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
+                        }).encode("utf-8"),
+                    )
                 try:
                     limit = int(query_params.get("limit", [20])[0])
                 except (ValueError, TypeError):
@@ -3799,6 +3836,16 @@ def handle_admin_api_request(
 
             # GET /api/admin/users/{user_id}/withdrawals
             if len(parts) == 5 and parts[4] == "withdrawals" and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
+                        }).encode("utf-8"),
+                    )
                 try:
                     limit = int(query_params.get("limit", [20])[0])
                 except (ValueError, TypeError):
@@ -3853,6 +3900,16 @@ def handle_admin_api_request(
 
             # GET /api/admin/users/{user_id}/transactions
             if len(parts) == 5 and parts[4] == "transactions" and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
+                        }).encode("utf-8"),
+                    )
                 try:
                     limit = int(query_params.get("limit", [20])[0])
                 except (ValueError, TypeError):
@@ -3877,6 +3934,17 @@ def handle_admin_api_request(
                             "success": False,
                             "error": "method_not_allowed",
                             "message": f"Method '{norm_method}' not allowed for full-profile endpoint.",
+                        }).encode("utf-8"),
+                    )
+
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
                         }).encode("utf-8"),
                     )
 
@@ -4135,6 +4203,17 @@ def handle_admin_api_request(
 
             # GET /api/admin/users/{user_id}/status — Current account status retrieval
             if len(parts) == 5 and parts[4] == "status" and norm_method == "GET":
+                if not has_admin_permission(auth_user_id, "users:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                    return (
+                        403,
+                        base_headers,
+                        json.dumps({
+                            "success": False,
+                            "error": "permission_denied",
+                            "message": "Access denied: 'users:read' permission required.",
+                        }).encode("utf-8"),
+                    )
+
                 user = None
                 if hasattr(repo, "get_user_by_telegram_id"):
                     user = repo.get_user_by_telegram_id(target_user_id)
