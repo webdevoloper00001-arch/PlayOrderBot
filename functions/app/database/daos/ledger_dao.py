@@ -213,6 +213,8 @@ class LedgerDAO:
     def deserialize_entry(self, raw_data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """
         Deserializes a Firestore document snapshot dictionary into a clean python dict.
+        Guarantees integer amounts, bidirectional account_id / user_id normalization,
+        and backward compatibility.
         """
         if raw_data is None:
             return None
@@ -222,11 +224,26 @@ class LedgerDAO:
                 d["amount_minor"] = int(d["amount_minor"])
             except (ValueError, TypeError):
                 pass
-        if "user_id" in d and d["user_id"] is not None:
+        
+        # User ID and Account ID normalization
+        raw_uid = d.get("user_id") or d.get("telegram_id")
+        if raw_uid is not None:
             try:
-                d["user_id"] = int(d["user_id"])
+                uid_int = int(raw_uid)
+                d["user_id"] = uid_int
+                d["telegram_id"] = uid_int
+                if "account_id" not in d or not d["account_id"]:
+                    d["account_id"] = f"telegram:{uid_int}"
             except (ValueError, TypeError):
                 pass
+        elif d.get("account_id") and str(d["account_id"]).startswith("telegram:"):
+            try:
+                uid_int = int(str(d["account_id"]).split(":", 1)[1])
+                d["user_id"] = uid_int
+                d["telegram_id"] = uid_int
+            except (ValueError, TypeError):
+                pass
+
         return d
 
     # -------------------------------------------------------------------------
@@ -329,6 +346,7 @@ class LedgerDAO:
         """
         Queries ledger entries with filtering and pagination.
         Enforces maximum limit bounds from configuration.
+        Provides resilient in-memory filter fallback when Firestore compound indexes are absent.
         """
         # Clamp pagination bounds
         max_limit = getattr(self.config, "pagination_max_limit", 100) or 100
@@ -343,64 +361,152 @@ class LedgerDAO:
                 target_uid = None
 
         if self.client is not None:
-            query = self.get_collection_ref()
-
+            # Direct ID lookup bypass if transaction_id / entry_code is specified
             if transaction_id:
-                query = query.where("entry_code", "==", str(transaction_id).strip())
-            elif target_uid is not None:
+                clean_tid = str(transaction_id).strip()
+                try:
+                    doc = self.get_entry_ref(clean_tid).get()
+                    if doc.exists:
+                        item = self.deserialize_entry(doc.to_dict())
+                        return [item] if item else []
+                except Exception:
+                    pass
+                try:
+                    q = self.get_collection_ref().where("entry_code", "==", clean_tid).limit(1)
+                    docs = list(q.stream())
+                    if docs:
+                        item = self.deserialize_entry(docs[0].to_dict())
+                        return [item] if item else []
+                except Exception as exc:
+                    logger.warning("Error fetching ledger entry by entry_code=%s: %s", clean_tid, exc)
+
+            query = self.get_collection_ref()
+            has_filter = False
+
+            if target_uid is not None:
                 query = query.where("user_id", "==", target_uid)
+                has_filter = True
             elif account_id:
                 query = query.where("account_id", "==", str(account_id).strip())
+                has_filter = True
 
             if entry_type:
                 query = query.where("entry_type", "==", str(entry_type).strip())
+                has_filter = True
 
             if status:
                 query = query.where("status", "==", str(status).strip())
+                has_filter = True
 
             if start_date:
                 query = query.where("created_at", ">=", str(start_date).strip())
+                has_filter = True
 
             if end_date:
                 query = query.where("created_at", "<=", str(end_date).strip())
+                has_filter = True
 
-            if HAS_FIRESTORE and firestore is not None:
-                query = query.order_by("created_at", direction=firestore.Query.DESCENDING)
-            else:
-                query = query.order_by("created_at", direction="DESCENDING")
+            # If no filters, single-field order_by works natively
+            if not has_filter:
+                try:
+                    if HAS_FIRESTORE and firestore is not None:
+                        query = query.order_by("created_at", direction=firestore.Query.DESCENDING)
+                    else:
+                        query = query.order_by("created_at", direction="DESCENDING")
 
-            if safe_offset > 0:
-                query = query.offset(safe_offset)
+                    if safe_offset > 0:
+                        query = query.offset(safe_offset)
 
-            query = query.limit(safe_limit)
-            return [self.deserialize_entry(doc.to_dict()) for doc in query.stream() if doc.exists]
+                    query = query.limit(safe_limit)
+                    return [self.deserialize_entry(doc.to_dict()) for doc in query.stream() if doc.exists]
+                except Exception as exc:
+                    logger.warning("Firestore list_entries failed without filters: %s", exc)
+
+            # When filters are applied, try compound query; if index missing, fall back to streaming
+            try:
+                comp_query = query
+                if HAS_FIRESTORE and firestore is not None:
+                    comp_query = comp_query.order_by("created_at", direction=firestore.Query.DESCENDING)
+                else:
+                    comp_query = comp_query.order_by("created_at", direction="DESCENDING")
+                if safe_offset > 0:
+                    comp_query = comp_query.offset(safe_offset)
+                comp_query = comp_query.limit(safe_limit)
+                return [self.deserialize_entry(doc.to_dict()) for doc in comp_query.stream() if doc.exists]
+            except Exception as exc:
+                if "requires an index" in str(exc) or "FailedPrecondition" in type(exc).__name__:
+                    logger.warning("Firestore compound query requires index on ledger_transactions; falling back to resilient stream and in-memory filter: %s", exc)
+                else:
+                    logger.warning("Firestore query failed on ledger_transactions: %s", exc)
+
+            # Resilient in-memory filter fallback
+            try:
+                col_ref = self.get_collection_ref()
+                if HAS_FIRESTORE and firestore is not None:
+                    ordered_col = col_ref.order_by("created_at", direction=firestore.Query.DESCENDING)
+                else:
+                    ordered_col = col_ref.order_by("created_at", direction="DESCENDING")
+                raw_docs = [self.deserialize_entry(doc.to_dict()) for doc in ordered_col.stream() if doc.exists]
+
+                filtered: List[Dict[str, Any]] = []
+                for r in raw_docs:
+                    if not r:
+                        continue
+                    if target_uid is not None:
+                        ruid = r.get("user_id") or r.get("telegram_id")
+                        raid = str(r.get("account_id") or "")
+                        if ruid != target_uid and f"telegram:{target_uid}" not in raid:
+                            continue
+                    elif account_id:
+                        raid = str(r.get("account_id") or "")
+                        if raid != str(account_id).strip():
+                            continue
+                    if entry_type and str(r.get("entry_type") or "").upper() != str(entry_type).strip().upper():
+                        continue
+                    if status and str(r.get("status") or "POSTED").upper() != str(status).strip().upper():
+                        continue
+                    c_at = str(r.get("created_at") or "")
+                    if start_date and c_at < str(start_date).strip():
+                        continue
+                    if end_date and c_at > str(end_date).strip():
+                        continue
+                    filtered.append(r)
+
+                paginated = filtered[safe_offset : safe_offset + safe_limit]
+                return paginated
+            except Exception as exc:
+                logger.error("Resilient in-memory filter failed for ledger_transactions: %s", exc)
+                return []
 
         # In-Memory mock storage query evaluation
         records = list(self._mock_storage.values())
-        filtered: List[Dict[str, Any]] = []
+        filtered_mock: List[Dict[str, Any]] = []
 
         for r in records:
             if transaction_id and r.get("entry_code") != str(transaction_id).strip():
                 continue
-            if target_uid is not None and r.get("user_id") != target_uid:
+            if target_uid is not None:
+                ruid = r.get("user_id") or r.get("telegram_id")
+                raid = str(r.get("account_id") or "")
+                if ruid != target_uid and f"telegram:{target_uid}" not in raid:
+                    continue
+            elif account_id and r.get("account_id") != str(account_id).strip():
                 continue
-            if not target_uid and account_id and r.get("account_id") != str(account_id).strip():
+            if entry_type and str(r.get("entry_type") or "").upper() != str(entry_type).strip().upper():
                 continue
-            if entry_type and r.get("entry_type") != str(entry_type).strip():
-                continue
-            if status and r.get("status") != str(status).strip():
+            if status and str(r.get("status") or "POSTED").upper() != str(status).strip().upper():
                 continue
             c_at = str(r.get("created_at", ""))
             if start_date and c_at < str(start_date).strip():
                 continue
             if end_date and c_at > str(end_date).strip():
                 continue
-            filtered.append(r)
+            filtered_mock.append(r)
 
         # Sort descending by created_at
-        filtered.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
-        paginated = filtered[safe_offset : safe_offset + safe_limit]
-        return [self.deserialize_entry(dict(p)) for p in paginated]
+        filtered_mock.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+        paginated_mock = filtered_mock[safe_offset : safe_offset + safe_limit]
+        return [self.deserialize_entry(dict(p)) for p in paginated_mock]
 
     def count_entries(
         self,
@@ -412,7 +518,7 @@ class LedgerDAO:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
     ) -> int:
-        """Counts total ledger entries matching criteria."""
+        """Counts total ledger entries matching criteria with resilient index fallback."""
         target_uid: Optional[int] = None
         if user_id is not None:
             try:
@@ -421,39 +527,81 @@ class LedgerDAO:
                 target_uid = None
 
         if self.client is not None:
-            query = self.get_collection_ref()
             if transaction_id:
-                query = query.where("entry_code", "==", str(transaction_id).strip())
-            elif target_uid is not None:
+                clean_tid = str(transaction_id).strip()
+                try:
+                    doc = self.get_entry_ref(clean_tid).get()
+                    return 1 if doc.exists else 0
+                except Exception:
+                    pass
+                try:
+                    q = self.get_collection_ref().where("entry_code", "==", clean_tid).limit(1)
+                    return len(list(q.stream()))
+                except Exception:
+                    return 0
+
+            query = self.get_collection_ref()
+            has_filter = False
+            if target_uid is not None:
                 query = query.where("user_id", "==", target_uid)
+                has_filter = True
             elif account_id:
                 query = query.where("account_id", "==", str(account_id).strip())
+                has_filter = True
             if entry_type:
                 query = query.where("entry_type", "==", str(entry_type).strip())
+                has_filter = True
             if status:
                 query = query.where("status", "==", str(status).strip())
+                has_filter = True
             if start_date:
                 query = query.where("created_at", ">=", str(start_date).strip())
+                has_filter = True
             if end_date:
                 query = query.where("created_at", "<=", str(end_date).strip())
-            if hasattr(query, "count"):
-                res = query.count().get()
-                if res and len(res) > 0 and len(res[0]) > 0:
-                    return int(res[0][0].value)
-            return len([d for d in query.stream() if d.exists])
+                has_filter = True
+
+            try:
+                if hasattr(query, "count"):
+                    res = query.count().get()
+                    if res and len(res) > 0 and len(res[0]) > 0:
+                        return int(res[0][0].value)
+                return len([d for d in query.stream() if d.exists])
+            except Exception as exc:
+                logger.warning("Firestore count failed on ledger_transactions, falling back to stream count: %s", exc)
+
+            try:
+                # Count using in-memory filter
+                all_entries = self.list_entries(
+                    account_id=account_id,
+                    user_id=user_id,
+                    entry_type=entry_type,
+                    status=status,
+                    transaction_id=transaction_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=10000,
+                    offset=0,
+                )
+                return len(all_entries)
+            except Exception:
+                return 0
 
         # Mock count
         count = 0
         for r in self._mock_storage.values():
             if transaction_id and r.get("entry_code") != str(transaction_id).strip():
                 continue
-            if target_uid is not None and r.get("user_id") != target_uid:
+            if target_uid is not None:
+                ruid = r.get("user_id") or r.get("telegram_id")
+                raid = str(r.get("account_id") or "")
+                if ruid != target_uid and f"telegram:{target_uid}" not in raid:
+                    continue
+            elif account_id and r.get("account_id") != str(account_id).strip():
                 continue
-            if not target_uid and account_id and r.get("account_id") != str(account_id).strip():
+            if entry_type and str(r.get("entry_type") or "").upper() != str(entry_type).strip().upper():
                 continue
-            if entry_type and r.get("entry_type") != str(entry_type).strip():
-                continue
-            if status and r.get("status") != str(status).strip():
+            if status and str(r.get("status") or "POSTED").upper() != str(status).strip().upper():
                 continue
             c_at = str(r.get("created_at", ""))
             if start_date and c_at < str(start_date).strip():

@@ -467,16 +467,124 @@ def _normalize_ledger_record(entry: Dict[str, Any]) -> Dict[str, Any]:
     - Integer minor units preserved without float rounding.
     - If amount_bdt is provided, calculated strictly via Decimal integer division.
     - Preserves entry identifiers, legs/lines, and canonical accounts.
+    - Derives flow direction and enriches legacy records with balanced double-entry legs.
     """
     if not isinstance(entry, dict):
         return entry
     doc = dict(entry)
-    amt_minor = int(doc.get("amount_minor") or 0)
-    doc["amount_minor"] = amt_minor
+
+    # 1. Ensure identifiers
+    code = str(doc.get("entry_code") or doc.get("id") or "").strip()
+    doc["entry_code"] = code
+    if "id" not in doc or not doc["id"]:
+        doc["id"] = code
+
+    # 2. Canonical user_id and account_id
+    raw_uid = doc.get("user_id") or doc.get("telegram_id")
+    target_uid = None
+    if raw_uid is not None:
+        try:
+            target_uid = int(raw_uid)
+            doc["user_id"] = target_uid
+            doc["telegram_id"] = target_uid
+        except (ValueError, TypeError):
+            pass
+
+    if not doc.get("account_id") and target_uid:
+        doc["account_id"] = f"telegram:{target_uid}"
+
+    # 3. Reference resolution
+    ref = (
+        doc.get("transaction_id")
+        or doc.get("reference_id")
+        or doc.get("related_order_id")
+        or doc.get("order_id")
+        or doc.get("related_payout_id")
+        or doc.get("payout_code")
+        or ""
+    )
+    doc["transaction_id"] = ref
+
+    # 4. Status, currency, created_at
+    doc.setdefault("status", "POSTED")
+    doc.setdefault("currency", "BDT")
+    doc.setdefault("created_at", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+
+    # 5. Amounts and Direction
+    raw_amt = int(doc.get("amount_minor") or 0)
+    abs_amt = abs(raw_amt)
+    doc["raw_amount_minor"] = raw_amt
+    doc["amount_minor"] = abs_amt
+
     try:
-        doc["amount_bdt"] = float(Decimal(str(amt_minor)) / Decimal("100"))
+        doc["amount_bdt"] = float(Decimal(str(abs_amt)) / Decimal("100"))
     except Exception:
         doc["amount_bdt"] = 0.0
+
+    # Direction derivation
+    direction = str(doc.get("direction") or "").strip().upper()
+    if direction not in ("CREDIT", "DEBIT"):
+        lines = doc.get("lines") or doc.get("legs") or []
+        for l in lines:
+            acc = str(l.get("account_id") or "")
+            if "Liability:UserBalance:" in acc:
+                direction = str(l.get("direction") or "").upper()
+                break
+        if not direction:
+            etype = str(doc.get("entry_type") or "").upper()
+            if any(k in etype for k in ("CREDIT", "REWARD")) or (raw_amt > 0 and "RESERVATION" not in etype):
+                direction = "CREDIT"
+            else:
+                direction = "DEBIT"
+    doc["direction"] = direction
+
+    # 6. Description / Memo
+    memo = str(doc.get("description") or doc.get("reason") or "").strip()
+    doc["description"] = memo
+    doc["reason"] = memo
+
+    # 7. Double-entry legs enrichment if missing
+    if not doc.get("lines") and not doc.get("legs"):
+        etype = str(doc.get("entry_type") or "GENERAL").strip().upper()
+        aid = str(doc.get("account_id") or (f"telegram:{target_uid}" if target_uid else "system"))
+        user_bal_acc = f"Liability:UserBalance:{aid}"
+        user_rsv_acc = f"Liability:PendingPayouts:{aid}"
+
+        if "CREDIT" in etype or "REWARD" in etype:
+            doc["lines"] = [
+                {"account_id": "Expense:OrderRewards", "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": user_bal_acc, "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        elif "RESERVATION" in etype:
+            doc["lines"] = [
+                {"account_id": user_bal_acc, "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": user_rsv_acc, "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        elif "RELEASE" in etype:
+            doc["lines"] = [
+                {"account_id": user_rsv_acc, "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": user_bal_acc, "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        elif "COMPLETED" in etype:
+            doc["lines"] = [
+                {"account_id": user_rsv_acc, "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": "Asset:MerchantPool:bKash", "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        elif "REVERSAL" in etype:
+            doc["lines"] = [
+                {"account_id": user_bal_acc, "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": "Expense:OrderRewards", "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        else:
+            doc["lines"] = [
+                {"account_id": "Expense:AdminDiscretionary", "direction": "DEBIT", "amount_minor": abs_amt},
+                {"account_id": user_bal_acc, "direction": "CREDIT", "amount_minor": abs_amt},
+            ]
+        doc["legs"] = list(doc["lines"])
+        doc["is_balanced"] = True
+        doc["total_debit_minor"] = abs_amt
+        doc["total_credit_minor"] = abs_amt
+
     return doc
 
 

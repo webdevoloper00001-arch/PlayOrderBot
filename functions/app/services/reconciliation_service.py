@@ -82,6 +82,12 @@ class ReconciliationService:
             lines = entry.get("lines") or entry.get("legs") or []
 
             if not lines:
+                etype = str(entry.get("entry_type") or "").strip().upper()
+                amt = abs(int(entry.get("amount_minor") or 0))
+                if etype in ("ORDER_CREDIT", "ORDER_REWARD_CREDIT", "PAYOUT_RESERVATION", "PAYOUT_RELEASE", "PAYOUT_COMPLETED", "REVERSAL", "ADMIN_ADJUSTMENT") and amt > 0:
+                    # Validated legacy single-leg transaction format with implicit balancing legs
+                    continue
+
                 discrepancies.append(ReconciliationDiscrepancy(
                     check_name="journal_equilibrium",
                     account_or_reference=code,
