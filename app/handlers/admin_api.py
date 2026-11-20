@@ -361,11 +361,12 @@ def has_admin_permission(
     if user_data and isinstance(user_data, dict):
         role = str(user_data.get("role") or "").strip().lower().replace(" ", "_").replace("-", "_")
 
-    # Auditor / compliance role has strictly read-only access to audit trail, ledger, user profiles, notes, disputes, settings, payment methods, reports, broadcast, roles
+    # Auditor / compliance role has strictly read-only access to audit trail, ledger, user profiles, notes, disputes, settings, payment methods, reports, broadcast, roles, withdrawals
     if role in ("auditor", "compliance", "compliance_officer"):
         return permission in (
             "audit:read", "ledger:read", "reports:read", "users:read", "notes:read",
-            "disputes:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read"
+            "disputes:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read",
+            "withdrawals:read", "payouts:read"
         )
 
     # Operational roles: support, support_agent, operator
@@ -373,14 +374,23 @@ def has_admin_permission(
         return permission in (
             "orders:read", "orders:write", "disputes:read", "disputes:write",
             "notes:read", "notes:write", "users:read", "settings:read",
-            "payment_methods:read", "broadcast:read", "roles:read"
+            "payment_methods:read", "broadcast:read", "roles:read",
+            "withdrawals:read", "payouts:read"
         )
 
     # Viewer role has read-only access
     if role in ("viewer", "readonly", "observer"):
         return permission in (
             "users:read", "orders:read", "disputes:read", "notes:read",
-            "reports:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read"
+            "reports:read", "settings:read", "payment_methods:read", "broadcast:read", "roles:read",
+            "withdrawals:read", "payouts:read"
+        )
+
+    # Finance / accountant role has financial management and disbursement privileges
+    if role in ("finance", "accountant", "treasury"):
+        return permission in (
+            "withdrawals:read", "withdrawals:write", "payouts:read", "payouts:write",
+            "ledger:read", "reports:read", "users:read", "settings:read"
         )
 
     # Other non-super roles lack operational permissions
@@ -4731,6 +4741,16 @@ def handle_admin_api_request(
     if section == "withdrawals":
         # GET /api/admin/withdrawals — Paginated withdrawal list with FIFO ordering for pending
         if len(parts) == 3 and norm_method == "GET":
+            if not has_admin_permission(auth_user_id, "withdrawals:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: insufficient permissions to view withdrawals.",
+                    }).encode("utf-8"),
+                )
             status = query_params.get("status", ["ALL"])[0]
             search = query_params.get("search", [""])[0]
             try:
@@ -4804,6 +4824,16 @@ def handle_admin_api_request(
 
         # GET /api/admin/withdrawals/{payout_code} — Single payout detail
         if len(parts) == 4 and norm_method == "GET":
+            if not has_admin_permission(auth_user_id, "withdrawals:read", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: insufficient permissions to view withdrawal details.",
+                    }).encode("utf-8"),
+                )
             payout_code = parts[3]
             payout = repo.get_payout_by_code(payout_code)
             if not payout:
@@ -4969,6 +4999,16 @@ def handle_admin_api_request(
         # POST /api/admin/withdrawals/{payout_code}/approve
         if len(parts) == 5 and parts[4] == "approve" and norm_method == "POST":
             payout_code = parts[3]
+            if not has_admin_permission(auth_user_id, "withdrawals:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: insufficient permissions to approve withdrawals.",
+                    }).encode("utf-8"),
+                )
             payout = repo.get_payout_by_code(payout_code)
             if not payout:
                 return (
@@ -4976,7 +5016,38 @@ def handle_admin_api_request(
                     base_headers,
                     json.dumps({"success": False, "error": "payout_not_found", "message": "Withdrawal request not found."}).encode("utf-8"),
                 )
-            if (payout.get("status") or "").upper() != "REQUESTED":
+            cur_status = str(payout.get("status") or "").upper()
+            if cur_status == "APPROVED":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_approved",
+                        "message": "Withdrawal request is already approved.",
+                    }).encode("utf-8"),
+                )
+            if cur_status == "PAID":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_paid",
+                        "message": "Cannot approve withdrawal: request is already paid.",
+                    }).encode("utf-8"),
+                )
+            if cur_status == "REJECTED":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_rejected",
+                        "message": "Cannot approve withdrawal: request is already rejected.",
+                    }).encode("utf-8"),
+                )
+            if cur_status not in ("REQUESTED", "UNDER_REVIEW", "PENDING"):
                 return (
                     400,
                     base_headers,
@@ -4987,11 +5058,13 @@ def handle_admin_api_request(
                     }).encode("utf-8"),
                 )
 
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             review_note = str(json_payload.get("review_note") or "").strip()
             repo.update_payout(
                 payout_code,
                 status="APPROVED",
                 reviewed_by=auth_user_id,
+                reviewed_at=now_str,
                 review_note=review_note,
             )
             aud_svc.log(
@@ -5010,6 +5083,16 @@ def handle_admin_api_request(
         # POST /api/admin/withdrawals/{payout_code}/reject
         if len(parts) == 5 and parts[4] == "reject" and norm_method == "POST":
             payout_code = parts[3]
+            if not has_admin_permission(auth_user_id, "withdrawals:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: insufficient permissions to reject withdrawals.",
+                    }).encode("utf-8"),
+                )
             payout = repo.get_payout_by_code(payout_code)
             if not payout:
                 return (
@@ -5017,7 +5100,38 @@ def handle_admin_api_request(
                     base_headers,
                     json.dumps({"success": False, "error": "payout_not_found", "message": "Withdrawal request not found."}).encode("utf-8"),
                 )
+            cur_status = str(payout.get("status") or "").upper()
+            if cur_status == "REJECTED":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_rejected",
+                        "message": "Cannot reject withdrawal: request is already rejected.",
+                    }).encode("utf-8"),
+                )
+            if cur_status == "PAID":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_paid",
+                        "message": "Cannot reject withdrawal: request is already completed and paid.",
+                    }).encode("utf-8"),
+                )
             review_note = str(json_payload.get("review_note") or json_payload.get("reason") or "").strip()
+            if not review_note:
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "missing_rejection_reason",
+                        "message": "A rejection reason note is required to explain why funds are refunded.",
+                    }).encode("utf-8"),
+                )
             ok, reason = pay_svc.admin_process_payout(
                 payout_code=payout_code,
                 admin_telegram_id=auth_user_id,
@@ -5054,12 +5168,43 @@ def handle_admin_api_request(
         # POST /api/admin/withdrawals/{payout_code}/mark-paid
         if len(parts) == 5 and parts[4] == "mark-paid" and norm_method == "POST":
             payout_code = parts[3]
+            if not has_admin_permission(auth_user_id, "withdrawals:write", user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "permission_denied",
+                        "message": "Access denied: insufficient permissions to mark withdrawals as paid.",
+                    }).encode("utf-8"),
+                )
             payout = repo.get_payout_by_code(payout_code)
             if not payout:
                 return (
                     404,
                     base_headers,
                     json.dumps({"success": False, "error": "payout_not_found", "message": "Withdrawal request not found."}).encode("utf-8"),
+                )
+            cur_status = str(payout.get("status") or "").upper()
+            if cur_status == "PAID":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_paid",
+                        "message": "Cannot mark withdrawal as paid: request is already paid.",
+                    }).encode("utf-8"),
+                )
+            if cur_status == "REJECTED":
+                return (
+                    400,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "already_rejected",
+                        "message": "Cannot mark withdrawal as paid: request was rejected and refunded.",
+                    }).encode("utf-8"),
                 )
             ref = str(json_payload.get("payment_reference") or "").strip()
             if not ref:

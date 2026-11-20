@@ -1267,7 +1267,7 @@ class FirestoreRepository:
                 if not p_snap.exists:
                     return False, "PAYOUT_NOT_FOUND"
                 p_data = p_snap.to_dict() or {}
-                if p_data.get("status") not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING"):
+                if (p_data.get("status") or "").upper() not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
                     return False, "INVALID_STATUS"
 
                 uid = int(p_data["user_id"])
@@ -1303,7 +1303,8 @@ class FirestoreRepository:
                     "user_id": uid,
                     "telegram_id": uid,
                     "entry_type": "PAYOUT_COMPLETED",
-                    "amount_minor": 0,
+                    "amount_minor": amount_minor,
+                    "payout_amount_minor": amount_minor,
                     "currency": "BDT",
                     "related_payout_id": payout_code,
                     "idempotency_key": f"cmp_{payout_code}",
@@ -1323,7 +1324,7 @@ class FirestoreRepository:
         p = self._mock_data["withdrawals"].get(payout_code)
         if not p:
             return False, "PAYOUT_NOT_FOUND"
-        if p.get("status") not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING"):
+        if (p.get("status") or "").upper() not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
             return False, "INVALID_STATUS"
 
         uid = int(p["user_id"])
@@ -1349,7 +1350,8 @@ class FirestoreRepository:
             "user_id": uid,
             "telegram_id": uid,
             "entry_type": "PAYOUT_COMPLETED",
-            "amount_minor": 0,
+            "amount_minor": amount_minor,
+            "payout_amount_minor": amount_minor,
             "currency": "BDT",
             "related_payout_id": payout_code,
             "idempotency_key": f"cmp_{payout_code}",
@@ -1383,7 +1385,7 @@ class FirestoreRepository:
                 if not p_snap.exists:
                     return False, "PAYOUT_NOT_FOUND"
                 p_data = p_snap.to_dict() or {}
-                if p_data.get("status") not in ("REQUESTED", "UNDER_REVIEW", "PROCESSING"):
+                if (p_data.get("status") or "").upper() not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
                     return False, "INVALID_STATUS"
 
                 uid = int(p_data["user_id"])
@@ -1438,7 +1440,7 @@ class FirestoreRepository:
         p = self._mock_data["withdrawals"].get(payout_code)
         if not p:
             return False, "PAYOUT_NOT_FOUND"
-        if p.get("status") not in ("REQUESTED", "UNDER_REVIEW", "PROCESSING"):
+        if (p.get("status") or "").upper() not in ("REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"):
             return False, "INVALID_STATUS"
 
         uid = int(p["user_id"])
@@ -2461,7 +2463,7 @@ class FirestoreRepository:
         """Updates payout fields."""
         fields["updated_at"] = _get_utc_now_str()
         if not self.use_mock and self.client is not None:
-            self.client.collection("withdrawals").document(payout_code).update(fields)
+            self.client.collection("withdrawals").document(payout_code).set(fields, merge=True)
             return
         if payout_code in self._mock_data["withdrawals"]:
             self._mock_data["withdrawals"][payout_code].update(fields)
@@ -2720,67 +2722,95 @@ class FirestoreRepository:
         limit: int = 20,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """Lists withdrawals with server-side filtering, searching, and pagination. Enforces FIFO for pending."""
+        """Lists withdrawals with resilient in-memory filtering, searching, and pagination. Enforces FIFO for pending."""
         limit = max(1, min(limit, 100))
         offset = max(0, offset)
-        active_statuses = {"REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"}
 
         if not self.use_mock and self.client is not None:
             coll = self.client.collection("withdrawals")
-            query = coll
-            is_pending_filter = status and status.upper() in ("PENDING", "REQUESTED")
-            if is_pending_filter:
-                query = query.where("status", "in", list(active_statuses))
-            elif status and status.upper() not in ("ALL", ""):
-                query = query.where("status", "==", status.upper())
+            try:
+                all_docs = [d.to_dict() for d in coll.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+            except Exception as exc:
+                logger.warning("Firestore order_by('created_at') query fallback to unindexed stream: %s", exc)
+                try:
+                    all_docs = [d.to_dict() for d in coll.stream()]
+                except Exception as exc2:
+                    logger.error("Firestore stream failed in list_withdrawals_paginated: %s", exc2)
+                    all_docs = []
+        else:
+            all_docs = list(self._mock_data.get("withdrawals", {}).values())
 
-            if is_pending_filter:
-                all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.ASCENDING).stream()]
+        # Normalize and filter
+        filtered: List[Dict[str, Any]] = []
+        st_clean = (status or "ALL").strip().upper()
+        pending_statuses = {"REQUESTED", "UNDER_REVIEW", "PENDING"}
+        approved_statuses = {"APPROVED", "PROCESSING"}
+        paid_statuses = {"PAID", "COMPLETED"}
+        rejected_statuses = {"REJECTED", "CANCELLED"}
+
+        for doc in all_docs:
+            d = dict(doc)
+            p_code = str(d.get("payout_code") or d.get("id") or "").strip()
+            if p_code:
+                d["payout_code"] = p_code
+                d["id"] = p_code
+            if "user_id" not in d and "telegram_id" in d:
+                d["user_id"] = d["telegram_id"]
+            if "telegram_id" not in d and "user_id" in d:
+                d["telegram_id"] = d["user_id"]
+
+            doc_status = str(d.get("status") or "REQUESTED").strip().upper()
+
+            # Status filtering
+            if st_clean in ("ALL", ""):
+                pass
+            elif st_clean in ("REQUESTED", "PENDING", "PENDING_REVIEW"):
+                if doc_status not in pending_statuses:
+                    continue
+            elif st_clean in ("APPROVED", "PROCESSING"):
+                if doc_status not in approved_statuses:
+                    continue
+            elif st_clean in ("PAID", "COMPLETED"):
+                if doc_status not in paid_statuses:
+                    continue
+            elif st_clean in ("REJECTED", "CANCELLED"):
+                if doc_status not in rejected_statuses:
+                    continue
             else:
-                all_docs = [d.to_dict() for d in query.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+                if doc_status != st_clean:
+                    continue
 
+            # Search filtering
             if search and search.strip():
                 s_term = search.strip().lower()
-                all_docs = [
-                    d for d in all_docs
-                    if s_term in str(d.get("payout_code", "")).lower()
+                matches = (
+                    s_term in str(d.get("payout_code", "")).lower()
+                    or s_term in str(d.get("id", "")).lower()
                     or s_term in str(d.get("user_id", "")).lower()
+                    or s_term in str(d.get("telegram_id", "")).lower()
                     or s_term in str(d.get("payment_method", "")).lower()
                     or s_term in str(d.get("method", "")).lower()
                     or s_term in str(d.get("recipient_wallet", "")).lower()
                     or s_term in str(d.get("account_number", "")).lower()
                     or s_term in str(d.get("wallet_details", "")).lower()
-                ]
-            total = len(all_docs)
-            return all_docs[offset : offset + limit], total
+                    or s_term in str(d.get("payment_reference", "")).lower()
+                    or s_term in str(d.get("review_note", "")).lower()
+                )
+                if not matches:
+                    continue
 
-        withdrawals = list(self._mock_data["withdrawals"].values())
-        is_pending_filter = status and status.upper() in ("PENDING", "REQUESTED")
-        if is_pending_filter:
-            withdrawals = [w for w in withdrawals if str(w.get("status", "")).upper() in active_statuses]
-        elif status and status.upper() not in ("ALL", ""):
-            withdrawals = [w for w in withdrawals if str(w.get("status", "")).upper() == status.upper()]
+            filtered.append(d)
 
-        if search and search.strip():
-            s_term = search.strip().lower()
-            withdrawals = [
-                w for w in withdrawals
-                if s_term in str(w.get("payout_code", "")).lower()
-                or s_term in str(w.get("user_id", "")).lower()
-                or s_term in str(w.get("payment_method", "")).lower()
-                or s_term in str(w.get("method", "")).lower()
-                or s_term in str(w.get("recipient_wallet", "")).lower()
-                or s_term in str(w.get("account_number", "")).lower()
-                or s_term in str(w.get("wallet_details", "")).lower()
-            ]
-
-        if is_pending_filter:
-            withdrawals.sort(key=lambda x: str(x.get("created_at", "")))
+        # FIFO queue ordering for pending payouts: oldest first (created_at ASC)
+        # For completed / approved / all payouts: newest first (created_at DESC)
+        is_pending = st_clean in ("REQUESTED", "PENDING", "PENDING_REVIEW")
+        if is_pending:
+            filtered.sort(key=lambda x: str(x.get("created_at", "")))
         else:
-            withdrawals.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+            filtered.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
 
-        total = len(withdrawals)
-        return withdrawals[offset : offset + limit], total
+        total = len(filtered)
+        return filtered[offset : offset + limit], total
 
     def list_users_paginated(
         self,
