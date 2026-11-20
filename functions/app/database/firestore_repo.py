@@ -578,6 +578,8 @@ class FirestoreRepository:
         doc_id = str(int(telegram_id))
         if not self.use_mock and self.client is not None:
             doc = self.client.collection("users").document(doc_id).get()
+            if not doc.exists:
+                doc = self.client.collection("users").document(f"telegram:{doc_id}").get()
             if doc.exists:
                 data = doc.to_dict() or {}
                 if "id" not in data:
@@ -589,9 +591,35 @@ class FirestoreRepository:
                 if "account_status" not in data:
                     data["account_status"] = data.get("status", "ACTIVE")
                 return data
+
+            # Resilient query fallback by field
+            try:
+                for fld in ("telegram_id", "id", "user_id"):
+                    query = self.client.collection("users").where(fld, "==", int(telegram_id)).limit(1)
+                    docs = list(query.stream())
+                    if docs:
+                        data = docs[0].to_dict() or {}
+                        if "id" not in data:
+                            data["id"] = int(data.get("telegram_id") or doc_id)
+                        if "user_id" not in data:
+                            data["user_id"] = int(data.get("telegram_id") or doc_id)
+                        if "status" not in data:
+                            data["status"] = data.get("account_status", "ACTIVE")
+                        if "account_status" not in data:
+                            data["account_status"] = data.get("status", "ACTIVE")
+                        return data
+            except Exception as exc:
+                logger.warning("Query fallback in get_user_by_telegram_id failed: %s", exc)
             return None
         with self._mock_lock:
             res = self._mock_data["users"].get(doc_id)
+            if not res:
+                res = self._mock_data["users"].get(f"telegram:{doc_id}")
+            if not res:
+                for u in self._mock_data["users"].values():
+                    if str(u.get("telegram_id")) == doc_id or str(u.get("user_id")) == doc_id or str(u.get("id")) == doc_id:
+                        res = u
+                        break
             if res and isinstance(res, dict):
                 res = dict(res)
                 if "id" not in res:
@@ -2895,20 +2923,39 @@ class FirestoreRepository:
         limit = max(1, min(limit, 100))
         offset = max(0, offset)
 
+        def _normalize_user_doc(raw_doc: Any, doc_id: Optional[str] = None) -> Dict[str, Any]:
+            data = dict(raw_doc) if isinstance(raw_doc, dict) else {}
+            raw_uid = data.get("user_id") or data.get("telegram_id") or data.get("id") or doc_id
+            if isinstance(raw_uid, str) and raw_uid.startswith("telegram:"):
+                raw_uid = raw_uid.split(":", 1)[1]
+            try:
+                uid_val = int(raw_uid)
+            except (ValueError, TypeError):
+                uid_val = raw_uid
+
+            if uid_val is not None:
+                data["user_id"] = uid_val
+                data["id"] = uid_val
+                data["telegram_id"] = uid_val
+            return data
+
         if not self.use_mock and self.client is not None:
             coll = self.client.collection("users")
             try:
-                all_docs = [d.to_dict() for d in coll.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
+                all_docs = [_normalize_user_doc(d.to_dict() or {}, d.id) for d in coll.order_by("created_at", direction=firestore.Query.DESCENDING).stream()]
             except Exception as exc:
                 logger.warning("Firestore order_by('created_at') query fallback: %s", exc)
                 try:
-                    all_docs = [d.to_dict() for d in coll.stream()]
+                    all_docs = [_normalize_user_doc(d.to_dict() or {}, d.id) for d in coll.stream()]
                 except Exception as exc2:
                     logger.error("Firestore stream failed in list_users_paginated: %s", exc2)
                     all_docs = []
         else:
             with self._mock_lock:
-                all_docs = [dict(u) for u in self._mock_data.get("users", {}).values()]
+                all_docs = [
+                    _normalize_user_doc(u, k)
+                    for k, u in self._mock_data.get("users", {}).items()
+                ]
 
         # Filter by status (case-insensitive across account_status and status fields)
         if status and status.upper() not in ("ALL", ""):

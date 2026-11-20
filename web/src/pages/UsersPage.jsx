@@ -261,13 +261,18 @@ export function UsersPage() {
                 </tr>
               </TableHead>
               <TableBody>
-                {users.map((u) => {
+                {users.map((u, idx) => {
+                  const resolvedUserId = u.user_id ?? u.telegram_id ?? u.id;
                   const availBdt = (u.balance_minor || 0) / 100;
                   const pendBdt = (u.pending_minor || 0) / 100;
                   return (
-                    <TableRow key={u.user_id}>
+                    <TableRow
+                      key={resolvedUserId || `user-${idx}`}
+                      className="hover:bg-slate-50/70 cursor-pointer"
+                      onClick={() => resolvedUserId && handleOpenUser(resolvedUserId)}
+                    >
                       <TableCell className="font-mono text-xs text-slate-600 font-semibold">
-                        {u.user_id}
+                        {resolvedUserId || 'N/A'}
                       </TableCell>
                       <TableCell>
                         <div className="font-medium text-slate-900">
@@ -291,7 +296,10 @@ export function UsersPage() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => handleOpenUser(u.user_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (resolvedUserId) handleOpenUser(resolvedUserId);
+                          }}
                         >
                           Inspect Profile
                         </Button>

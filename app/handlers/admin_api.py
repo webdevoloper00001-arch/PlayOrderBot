@@ -4012,18 +4012,38 @@ def handle_admin_api_request(
                 limit=limit,
                 offset=offset,
             )
-            # Augment each user in list with balance info
+            # Augment each user in list with balance info and normalize identifiers
             augmented_users = []
             for u in users_list:
                 u_item = dict(u) if isinstance(u, dict) else {}
-                uid = u_item.get("user_id") or u_item.get("id") or u_item.get("telegram_id")
+                raw_uid = u_item.get("user_id") or u_item.get("id") or u_item.get("telegram_id")
+                if isinstance(raw_uid, str) and raw_uid.startswith("telegram:"):
+                    raw_uid = raw_uid.split(":", 1)[1]
+                try:
+                    uid = int(raw_uid)
+                except (ValueError, TypeError):
+                    uid = raw_uid
+
+                if uid is not None:
+                    u_item["user_id"] = uid
+                    u_item["id"] = uid
+                    u_item["telegram_id"] = uid
+
                 if uid and "balance_minor" not in u_item:
-                    b = repo.get_balance(int(uid)) if hasattr(repo, "get_balance") else None
-                    if not isinstance(b, dict) and hasattr(repo, "get_user_balance"):
-                        b = repo.get_user_balance(int(uid))
-                    if isinstance(b, dict):
-                        u_item["balance_minor"] = b.get("balance_minor") if b.get("balance_minor") is not None else b.get("available_paisa", 0)
-                        u_item["pending_minor"] = b.get("pending_minor") if b.get("pending_minor") is not None else b.get("reserved_paisa", 0)
+                    try:
+                        uid_int = int(uid)
+                    except (ValueError, TypeError):
+                        uid_int = 0
+                    if uid_int > 0:
+                        b = repo.get_balance(uid_int) if hasattr(repo, "get_balance") else None
+                        if not isinstance(b, dict) and hasattr(repo, "get_user_balance"):
+                            b = repo.get_user_balance(uid_int)
+                        if isinstance(b, dict):
+                            u_item["balance_minor"] = b.get("balance_minor") if b.get("balance_minor") is not None else b.get("available_paisa", 0)
+                            u_item["pending_minor"] = b.get("pending_minor") if b.get("pending_minor") is not None else b.get("reserved_paisa", 0)
+                        else:
+                            u_item["balance_minor"] = 0
+                            u_item["pending_minor"] = 0
                     else:
                         u_item["balance_minor"] = 0
                         u_item["pending_minor"] = 0
