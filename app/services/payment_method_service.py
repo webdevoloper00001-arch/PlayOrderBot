@@ -8,6 +8,7 @@ for global system payment methods in the Admin Control Center.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.database.daos.payment_method_dao import PaymentMethodDAO
@@ -124,6 +125,12 @@ class PaymentMethodService:
             except (ValueError, TypeError):
                 return False, "max_amount_paisa must be an integer.", {}
 
+        if not is_update:
+            if "min_amount_paisa" not in cleaned:
+                cleaned["min_amount_paisa"] = 0
+            if "max_amount_paisa" not in cleaned:
+                cleaned["max_amount_paisa"] = 2500000
+
         if "min_amount_paisa" in cleaned and "max_amount_paisa" in cleaned:
             if cleaned["min_amount_paisa"] > cleaned["max_amount_paisa"]:
                 return False, "min_amount_paisa cannot exceed max_amount_paisa.", {}
@@ -145,8 +152,8 @@ class PaymentMethodService:
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """Creates a new payment method with audit logging."""
         mid = str(method_id).strip().lower().replace(" ", "_")
-        if not mid or len(mid) < 2:
-            return False, "Payment method ID must be at least 2 characters.", None
+        if not mid or len(mid) < 2 or len(mid) > 32 or not re.match(r"^[a-z0-9_]{2,32}$", mid):
+            return False, "Payment method ID must be 2-32 lowercase alphanumeric characters and underscores only.", None
 
         existing = self.dao.get(mid)
         if existing:
@@ -187,6 +194,10 @@ class PaymentMethodService:
 
         updated_data = dict(existing)
         updated_data.update(cleaned)
+
+        if updated_data.get("min_amount_paisa", 0) > updated_data.get("max_amount_paisa", 2500000):
+            return False, "min_amount_paisa cannot exceed max_amount_paisa.", None
+
         saved = self.dao.set(mid, updated_data)
 
         # Audit Trail
@@ -213,6 +224,35 @@ class PaymentMethodService:
         existing = self.dao.get(mid)
         if not existing:
             return False, f"Payment method '{mid}' not found."
+
+        # Referential Integrity Guard: Check if active withdrawals reference this rail
+        if self.firestore_repo and hasattr(self.firestore_repo, "list_withdrawals_paginated"):
+            try:
+                active_statuses = {"REQUESTED", "UNDER_REVIEW", "APPROVED", "PROCESSING", "PENDING"}
+                items, _ = self.firestore_repo.list_withdrawals_paginated(status="ALL", limit=200)
+                method_names = {mid.lower(), str(existing.get("name") or "").lower()}
+                conflicts = [
+                    w for w in (items or [])
+                    if str(w.get("status", "")).upper() in active_statuses
+                    and str(w.get("payment_method") or w.get("method") or "").lower() in method_names
+                ]
+                if conflicts:
+                    return False, f"Cannot delete payment method '{mid}': {len(conflicts)} active withdrawal(s) reference this rail. Please disable the method instead."
+            except Exception as exc:
+                logger.warning("Could not check active withdrawals before deleting payment method: %s", exc)
+        elif self.firestore_repo and hasattr(self.firestore_repo, "list_payout_queue"):
+            try:
+                method_names = {mid.lower(), str(existing.get("name") or "").lower()}
+                for st in ("REQUESTED", "PENDING", "APPROVED"):
+                    queue = self.firestore_repo.list_payout_queue(status=st) or []
+                    conflicts = [
+                        p for p in queue
+                        if str(p.get("payment_method") or p.get("method") or "").lower() in method_names
+                    ]
+                    if conflicts:
+                        return False, f"Cannot delete payment method '{mid}': {len(conflicts)} active withdrawal(s) reference this rail. Please disable the method instead."
+            except Exception as exc:
+                logger.warning("Could not check payout queue before deleting payment method: %s", exc)
 
         deleted = self.dao.delete(mid)
         if deleted:

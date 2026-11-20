@@ -79,7 +79,7 @@ DEFAULT_SYSTEM_PAYMENT_METHODS: List[Dict[str, Any]] = [
         "fee_pct": 1.0,
         "min_amount_paisa": 100000,
         "max_amount_paisa": 5000000,
-        "instructions": "Admin transfers USDT payout to user's Binance Pay ID or BEP20 deposit address.",
+        "instructions": "Admin transfers USDT payout to user's Binance Pay ID or BEP20 recipient address.",
         "display_order": 4,
         "created_at": "2026-01-01 00:00:00",
         "updated_at": "2026-01-01 00:00:00",
@@ -147,6 +147,7 @@ class PaymentMethodDAO:
                     data = doc.to_dict() or {}
                     data["id"] = doc.id
                     results.append(data)
+                    self._mock_storage[data["id"]] = dict(data)
                 return sorted(results, key=lambda x: x.get("display_order", 99))
             except Exception as exc:
                 logger.warning("Firestore list_all failed in PaymentMethodDAO: %s", exc)
@@ -232,11 +233,48 @@ class PaymentMethodDAO:
         if active_client is not None:
             try:
                 col_ref = self.get_collection_ref(active_client)
-                col_ref.document(mid).delete()
+                doc_ref = col_ref.document(mid)
+                doc = doc_ref.get()
+                if not doc.exists:
+                    if mid in self._mock_storage:
+                        del self._mock_storage[mid]
+                        return True
+                    return False
+                doc_ref.delete()
+                if mid in self._mock_storage:
+                    del self._mock_storage[mid]
+                return True
             except Exception as exc:
                 logger.warning("Firestore delete failed for method_id=%s, falling back to mock: %s", mid, exc)
+                if mid in self._mock_storage:
+                    del self._mock_storage[mid]
+                    return True
+                return False
 
         if mid in self._mock_storage:
             del self._mock_storage[mid]
             return True
         return False
+
+    # -------------------------------------------------------------------------
+    # FIRESTORE REPOSITORY COMPATIBILITY ALIASES
+    # -------------------------------------------------------------------------
+
+    def list_payment_methods(self, include_inactive: bool = True, client: Optional[Any] = None) -> List[Dict[str, Any]]:
+        """Alias for list_all, optionally filtering active only."""
+        all_methods = self.list_all(client=client)
+        if not include_inactive:
+            return [m for m in all_methods if m.get("status") == "active"]
+        return all_methods
+
+    def get_payment_method(self, method_id: str, client: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        """Alias for get."""
+        return self.get(method_id, client=client)
+
+    def set_payment_method(self, method_id: str, data: Dict[str, Any], client: Optional[Any] = None) -> Dict[str, Any]:
+        """Alias for set."""
+        return self.set(method_id, data, client=client)
+
+    def delete_payment_method(self, method_id: str, client: Optional[Any] = None) -> bool:
+        """Alias for delete."""
+        return self.delete(method_id, client=client)

@@ -390,7 +390,7 @@ def has_admin_permission(
     if role in ("finance", "accountant", "treasury"):
         return permission in (
             "withdrawals:read", "withdrawals:write", "payouts:read", "payouts:write",
-            "ledger:read", "reports:read", "users:read", "settings:read"
+            "ledger:read", "reports:read", "users:read", "settings:read", "payment_methods:read"
         )
 
     # Other non-super roles lack operational permissions
@@ -6312,7 +6312,10 @@ def handle_admin_api_request(
                         }).encode("utf-8"),
                     )
 
-                active_only_param = query_params.get("active_only", ["false"])[0].lower() in ("true", "1")
+                active_param_val = query_params.get("active_only", ["false"])
+                if isinstance(active_param_val, list):
+                    active_param_val = active_param_val[0] if active_param_val else "false"
+                active_only_param = str(active_param_val).lower() in ("true", "1")
                 methods = pm_svc.list_methods(active_only=active_only_param)
                 can_edit = is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids)
                 return (
