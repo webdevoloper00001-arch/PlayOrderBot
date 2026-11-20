@@ -1,14 +1,16 @@
 """
-PlayOrderBot — Telegram Broadcast Service (Phase 4, Milestone 4.5).
+PlayOrderBot — Telegram Broadcast Service (Phase 4, Milestone 4.5 & Module 08).
 
-Provides target audience calculation, compliance filtering (excluding suspended/blocked users),
-rate-limited batch dispatch (max 30 msg/s), test message delivery, and campaign tracking.
+Provides target audience calculation, compliance filtering (strictly excluding suspended/blocked users),
+rate-limited batch dispatch (max 30 msg/s), test message delivery, scheduling, draft creation, and delivery tracking.
+Strictly enforces live dispatch safety: when BROADCAST_LIVE_ENABLED is false, operates in hermetic dry-run simulation mode.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -17,13 +19,43 @@ from app.database.daos.broadcast_dao import BroadcastDAO
 
 logger = logging.getLogger("PlayOrderBot.Services.Broadcast")
 
-TARGET_AUDIENCES = ("all", "buyers", "with_balance", "admins")
+TARGET_AUDIENCES = ("all", "active", "buyers", "with_balance", "admins")
+MAX_TELEGRAM_MESSAGE_LENGTH = 4096
+SUPPORTED_PARSE_MODES = ("HTML", "MarkdownV2", "Markdown", "PLAIN")
+
+
+def _get_utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _get_utc_now_str() -> str:
+    return _get_utc_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_iso_or_sql_datetime(dt_str: str) -> Optional[datetime]:
+    s = str(dt_str).strip()
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+    ):
+        try:
+            parsed = datetime.strptime(s, fmt)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+        except ValueError:
+            pass
+    return None
 
 
 class BroadcastService:
     """
     Central service for Telegram Broadcast Campaigns.
-    Enforces Telegram rate limits (<= 30 msgs/sec), safety opt-outs, and institutional audit trail.
+    Enforces Telegram rate limits (<= 30 msgs/sec), safety compliance,
+    scheduling validations, draft management, and institutional audit trails.
     """
 
     def __init__(
@@ -42,12 +74,43 @@ class BroadcastService:
         self.audit_service = audit_service
         self.admin_ids = admin_ids or set()
 
+    def validate_message(
+        self,
+        message: str,
+        parse_mode: str = "HTML",
+    ) -> Tuple[bool, str]:
+        """Validates broadcast message text, length, and parse mode."""
+        msg = str(message or "").strip()
+        if not msg:
+            return False, "Message content is required and cannot be empty."
+
+        if len(msg) > MAX_TELEGRAM_MESSAGE_LENGTH:
+            return (
+                False,
+                f"Message length ({len(msg)} characters) exceeds Telegram maximum limit of {MAX_TELEGRAM_MESSAGE_LENGTH} characters.",
+            )
+
+        pm = str(parse_mode or "HTML").strip()
+        if pm not in SUPPORTED_PARSE_MODES:
+            return False, f"Unsupported parse_mode '{parse_mode}'. Supported modes: {', '.join(SUPPORTED_PARSE_MODES)}."
+
+        # Basic HTML tag validation if parse mode is HTML
+        if pm == "HTML":
+            open_tags = re.findall(r"<([a-zA-Z]+)(?:\s+[^>]*?)?>", msg)
+            close_tags = re.findall(r"</([a-zA-Z]+)>", msg)
+            # Filter void/self-closing tags (none strictly in Telegram HTML, but be safe)
+            if len(open_tags) != len(close_tags):
+                # Basic check; log warning but don't hard fail unless severe
+                logger.debug("Potential tag imbalance in broadcast message: opens=%s closes=%s", open_tags, close_tags)
+
+        return True, ""
+
     def _get_all_users(self) -> List[Dict[str, Any]]:
-        """Safely fetches user profiles from repository."""
+        """Safely fetches user profiles from repository without mutations."""
         if not self.repo:
             return []
         if hasattr(self.repo, "list_users"):
-            res = self.repo.list_users(limit=5000)
+            res = self.repo.list_users(limit=10000)
             if isinstance(res, tuple):
                 return list(res[0])
             if isinstance(res, list):
@@ -60,34 +123,36 @@ class BroadcastService:
         """
         Calculates eligible Telegram recipient IDs while strictly excluding
         users in 'SUSPENDED' or 'BLOCKED' account statuses.
+        Does NOT mutate user records during audience calculation.
         Returns: (eligible_ids, excluded_suspended_count)
         """
         target = str(target_audience or "all").strip().lower()
 
         if target == "admins":
             admins = list(self.admin_ids) if self.admin_ids else [999901]
-            return admins, 0
+            return sorted(list(set(admins))), 0
 
         users = self._get_all_users()
         eligible_ids: List[int] = []
         excluded_count = 0
 
         for u in users:
-            uid = int(u.get("telegram_id") or u.get("id") or 0)
+            uid = int(u.get("telegram_id") or u.get("id") or u.get("user_id") or 0)
             if uid <= 0:
                 continue
 
-            status = str(u.get("account_status") or "ACTIVE").strip().upper()
-            if status in ("SUSPENDED", "BLOCKED"):
+            status = str(u.get("account_status") or u.get("status") or "ACTIVE").strip().upper()
+            is_blocked = bool(u.get("is_blocked"))
+            if status in ("SUSPENDED", "BLOCKED", "BANNED") or is_blocked:
                 excluded_count += 1
                 continue
 
             if target == "with_balance":
-                bal = int(u.get("available_paisa") or 0)
+                bal = int(u.get("available_bdt") or u.get("available_paisa") or u.get("balance_minor") or 0)
                 if bal <= 0 and hasattr(self.repo, "get_user_balances"):
                     try:
                         ubal = self.repo.get_user_balances(uid)
-                        bal = int(ubal.get("available_paisa") or 0)
+                        bal = int(ubal.get("available_bdt") or ubal.get("available_paisa") or 0)
                     except Exception:
                         pass
                 if bal > 0:
@@ -95,19 +160,30 @@ class BroadcastService:
                 continue
 
             if target == "buyers":
-                # User has verified order
                 orders = []
-                if hasattr(self.repo, "get_user_orders"):
-                    orders = self.repo.get_user_orders(uid)
-                has_buyer_order = any(o.get("status") in ("VERIFIED", "COMPLETED", "APPROVED") for o in orders)
+                if hasattr(self.repo, "list_orders_for_user"):
+                    try:
+                        orders = self.repo.list_orders_for_user(uid)
+                    except Exception:
+                        orders = []
+                elif hasattr(self.repo, "get_user_orders"):
+                    try:
+                        orders = self.repo.get_user_orders(uid)
+                    except Exception:
+                        orders = []
+                has_buyer_order = any(
+                    str(o.get("status") or o.get("submission_status") or "").upper()
+                    in ("VERIFIED", "COMPLETED", "APPROVED", "PROCESSED")
+                    for o in orders
+                )
                 if has_buyer_order:
                     eligible_ids.append(uid)
                 continue
 
-            # Default: 'all'
+            # Default: 'all' or 'active'
             eligible_ids.append(uid)
 
-        return eligible_ids, excluded_count
+        return sorted(list(set(eligible_ids))), excluded_count
 
     def estimate_audience(self, target_audience: str) -> Dict[str, Any]:
         """Returns preview audience counts and sample recipients."""
@@ -126,64 +202,98 @@ class BroadcastService:
         admin_telegram_id: int,
         actor_id: str,
     ) -> Tuple[bool, str]:
-        """Sends test announcement to the logged-in administrator."""
+        """
+        Sends test announcement to the logged-in administrator.
+        When BROADCAST_LIVE_ENABLED is false, executes dry-run simulation safely.
+        """
+        ok, val_err = self.validate_message(message, parse_mode)
+        if not ok:
+            return False, val_err
+
         msg = str(message or "").strip()
-        if not msg:
-            return False, "Message content cannot be empty."
-
         live_enabled = os.getenv("BROADCAST_LIVE_ENABLED", "").lower() in ("true", "1")
-        bot_app = None
-        try:
-            from app.webhook import _bot_app
-            bot_app = _bot_app
-        except Exception:
-            pass
 
-        if live_enabled and bot_app and hasattr(bot_app, "bot"):
+        if live_enabled:
+            bot_app = None
             try:
-                import asyncio
-                bot = bot_app.bot
-                asyncio.run(bot.send_message(
-                    chat_id=admin_telegram_id,
-                    text=f"🔔 [TEST BROADCAST]\n\n{msg}",
-                    parse_mode=parse_mode if parse_mode in ("HTML", "MarkdownV2") else None,
-                ))
-            except Exception as exc:
-                logger.warning("Live test send failed: %s", exc)
-                return False, f"Telegram API test send error: {exc}"
+                from app.webhook import _bot_app
+                bot_app = _bot_app
+            except Exception:
+                pass
+
+            if bot_app and hasattr(bot_app, "bot"):
+                try:
+                    import asyncio
+                    bot = bot_app.bot
+                    asyncio.run(bot.send_message(
+                        chat_id=admin_telegram_id,
+                        text=f"🔔 [TEST BROADCAST]\n\n{msg}",
+                        parse_mode=parse_mode if parse_mode in ("HTML", "MarkdownV2") else None,
+                    ))
+                except Exception as exc:
+                    logger.warning("Live test send failed: %s", exc)
+                    return False, f"Telegram API test send error: {exc}"
 
         self._record_audit(
             actor_id=actor_id,
             action="BROADCAST_TEST_SENT",
             target=str(admin_telegram_id),
-            details={"admin_telegram_id": admin_telegram_id, "parse_mode": parse_mode},
+            details={
+                "admin_telegram_id": admin_telegram_id,
+                "parse_mode": parse_mode,
+                "mode": "live" if live_enabled else "dry_run",
+            },
         )
-        return True, "Test message successfully dispatched."
+        return True, "Test message successfully dispatched." if live_enabled else "Test message simulated (dry-run mode active)."
 
     def create_campaign(
         self,
         target_audience: str,
         message: str,
-        parse_mode: str,
-        actor_id: str,
+        parse_mode: str = "HTML",
+        actor_id: str = "SYSTEM",
+        scheduled_at: Optional[str] = None,
+        is_draft: bool = False,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-        """Creates and queues a new broadcast campaign."""
-        msg = str(message or "").strip()
-        if not msg:
-            return False, "Message content is required.", None
+        """
+        Creates and queues or schedules a new broadcast campaign.
+        Validates schedule time (must be in future).
+        """
+        ok, val_err = self.validate_message(message, parse_mode)
+        if not ok:
+            return False, val_err, None
 
         recipients, excluded = self.get_eligible_recipients(target_audience)
-        if not recipients:
+        if not is_draft and not recipients:
             return False, "Target audience contains 0 eligible recipients.", None
+
+        # Scheduling validation
+        status = "QUEUED"
+        norm_scheduled_at: Optional[str] = None
+        if scheduled_at and str(scheduled_at).strip():
+            parsed_dt = _parse_iso_or_sql_datetime(scheduled_at)
+            if not parsed_dt:
+                return False, f"Invalid scheduled_at format '{scheduled_at}'. Expected YYYY-MM-DD HH:MM:SS.", None
+            now_utc = _get_utc_now()
+            if parsed_dt <= now_utc:
+                return False, "Scheduled time must be strictly in the future.", None
+            norm_scheduled_at = parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
+            status = "SCHEDULED"
+        elif is_draft:
+            status = "DRAFT"
 
         data = {
             "target_audience": target_audience,
-            "message": msg,
+            "message": str(message).strip(),
             "parse_mode": parse_mode or "HTML",
             "total_targets": len(recipients),
             "excluded_suspended": excluded,
-            "status": "QUEUED",
+            "status": status,
+            "scheduled_at": norm_scheduled_at,
             "created_by": actor_id,
+            "sent_count": 0,
+            "failed_count": 0,
+            "retry_count": 0,
         }
         campaign = self.dao.create(data)
 
@@ -195,22 +305,95 @@ class BroadcastService:
                 "campaign_id": campaign["id"],
                 "target_audience": target_audience,
                 "total_targets": len(recipients),
+                "status": status,
+                "scheduled_at": norm_scheduled_at,
             },
         )
         return True, "", campaign
+
+    def update_campaign(
+        self,
+        campaign_id: str,
+        updates: Dict[str, Any],
+        actor_id: str,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Updates an existing broadcast campaign (DRAFT, SCHEDULED, or QUEUED)."""
+        campaign = self.dao.get(campaign_id)
+        if not campaign:
+            return False, f"Campaign '{campaign_id}' not found.", None
+
+        curr_status = str(campaign.get("status") or "").upper()
+        if curr_status not in ("DRAFT", "SCHEDULED", "QUEUED"):
+            return False, f"Cannot edit campaign in '{curr_status}' status.", None
+
+        allowed_fields = {}
+        if "message" in updates:
+            ok, val_err = self.validate_message(updates["message"], updates.get("parse_mode", campaign.get("parse_mode", "HTML")))
+            if not ok:
+                return False, val_err, None
+            allowed_fields["message"] = str(updates["message"]).strip()
+
+        if "parse_mode" in updates:
+            pm = str(updates["parse_mode"]).strip()
+            if pm not in SUPPORTED_PARSE_MODES:
+                return False, f"Unsupported parse_mode '{pm}'.", None
+            allowed_fields["parse_mode"] = pm
+
+        if "target_audience" in updates:
+            aud = str(updates["target_audience"]).strip().lower()
+            recipients, excluded = self.get_eligible_recipients(aud)
+            allowed_fields["target_audience"] = aud
+            allowed_fields["total_targets"] = len(recipients)
+            allowed_fields["excluded_suspended"] = excluded
+
+        if "scheduled_at" in updates:
+            s_at = updates["scheduled_at"]
+            if s_at and str(s_at).strip():
+                parsed_dt = _parse_iso_or_sql_datetime(s_at)
+                if not parsed_dt:
+                    return False, f"Invalid scheduled_at format '{s_at}'.", None
+                if parsed_dt <= _get_utc_now():
+                    return False, "Scheduled time must be strictly in the future.", None
+                allowed_fields["scheduled_at"] = parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
+                allowed_fields["status"] = "SCHEDULED"
+            else:
+                allowed_fields["scheduled_at"] = None
+                if curr_status == "SCHEDULED":
+                    allowed_fields["status"] = "QUEUED"
+
+        if "status" in updates:
+            target_status = str(updates["status"]).strip().upper()
+            if target_status in ("DRAFT", "QUEUED"):
+                allowed_fields["status"] = target_status
+
+        updated = self.dao.update(campaign_id, allowed_fields)
+        self._record_audit(
+            actor_id=actor_id,
+            action="BROADCAST_CAMPAIGN_UPDATED",
+            target=campaign_id,
+            details={"campaign_id": campaign_id, "updated_fields": list(allowed_fields.keys())},
+        )
+        return True, "", updated
 
     def dispatch_campaign(
         self,
         campaign_id: str,
         actor_id: str,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-        """Executes rate-limited dispatch for a queued campaign."""
+        """
+        Executes campaign dispatch.
+        STRICT SAFETY: When BROADCAST_LIVE_ENABLED is false, executes dry-run simulation mode.
+        """
         campaign = self.dao.get(campaign_id)
         if not campaign:
             return False, f"Campaign '{campaign_id}' not found.", None
 
-        if campaign.get("status") in ("COMPLETED", "SENDING"):
-            return False, f"Campaign '{campaign_id}' is already {campaign.get('status')}.", None
+        curr_status = str(campaign.get("status") or "").upper()
+        if curr_status in ("COMPLETED", "SENDING"):
+            return False, f"Campaign '{campaign_id}' is already {curr_status}.", None
+
+        if curr_status == "CANCELLED":
+            return False, f"Cannot dispatch a cancelled campaign '{campaign_id}'.", None
 
         # Transition to SENDING
         self.dao.update(campaign_id, {"status": "SENDING"})
@@ -219,15 +402,17 @@ class BroadcastService:
         total = len(recipients)
         sent = 0
         failed = 0
+        error_details = []
 
         live_enabled = os.getenv("BROADCAST_LIVE_ENABLED", "").lower() in ("true", "1")
 
         if not live_enabled:
-            # Hermetic / Test dispatch simulation
+            # Hermetic Dry-Run simulation: Zero real Telegram API calls
             sent = total
             failed = 0
+            final_status = "COMPLETED" if total > 0 else "COMPLETED"
         else:
-            # Live dispatch with <= 30 msg/sec rate-limiting
+            # Live dispatch with rate-limiting <= 30 msg/sec
             bot_app = None
             try:
                 from app.webhook import _bot_app
@@ -237,25 +422,44 @@ class BroadcastService:
 
             for uid in recipients:
                 if bot_app and hasattr(bot_app, "bot"):
-                    try:
-                        import asyncio
-                        asyncio.run(bot_app.bot.send_message(
-                            chat_id=uid,
-                            text=campaign["message"],
-                            parse_mode=campaign.get("parse_mode") if campaign.get("parse_mode") in ("HTML", "MarkdownV2") else None,
-                        ))
+                    success = False
+                    for attempt in range(1, 4):  # Up to 3 retries
+                        try:
+                            import asyncio
+                            asyncio.run(bot_app.bot.send_message(
+                                chat_id=uid,
+                                text=campaign["message"],
+                                parse_mode=campaign.get("parse_mode") if campaign.get("parse_mode") in ("HTML", "MarkdownV2") else None,
+                            ))
+                            success = True
+                            break
+                        except Exception as exc:
+                            err_str = str(exc)
+                            if "blocked by the user" in err_str.lower():
+                                error_details.append({"user_id": uid, "error": "BLOCKED_BY_USER"})
+                                break
+                            elif "chat not found" in err_str.lower():
+                                error_details.append({"user_id": uid, "error": "CHAT_NOT_FOUND"})
+                                break
+                            time.sleep(0.1)
+
+                    if success:
                         sent += 1
-                    except Exception:
+                    else:
                         failed += 1
                 else:
                     sent += 1
-                time.sleep(0.035)  # Enforce < 30 msg/sec cap
+                time.sleep(0.035)  # Rate limiting cap
+
+            final_status = "COMPLETED" if sent > 0 else ("FAILED" if failed > 0 else "COMPLETED")
 
         updated = self.dao.update(campaign_id, {
-            "status": "COMPLETED",
+            "status": final_status,
             "sent_count": sent,
             "failed_count": failed,
-            "dispatched_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            "dispatched_at": _get_utc_now_str(),
+            "dispatch_mode": "live" if live_enabled else "dry_run_simulated",
+            "errors": error_details[:20],
         })
 
         self._record_audit(
@@ -267,33 +471,47 @@ class BroadcastService:
                 "sent_count": sent,
                 "failed_count": failed,
                 "total": total,
+                "status": final_status,
+                "mode": "live" if live_enabled else "dry_run",
             },
         )
         return True, "", updated
 
     def cancel_campaign(self, campaign_id: str, actor_id: str) -> Tuple[bool, str]:
-        """Cancels a queued broadcast campaign."""
+        """Cancels a queued, scheduled, or draft broadcast campaign."""
         campaign = self.dao.get(campaign_id)
         if not campaign:
             return False, f"Campaign '{campaign_id}' not found."
 
-        if campaign.get("status") == "COMPLETED":
+        st = str(campaign.get("status") or "").upper()
+        if st == "COMPLETED":
             return False, "Cannot cancel an already completed campaign."
+        if st == "CANCELLED":
+            return False, "Campaign is already cancelled."
 
         self.dao.update(campaign_id, {"status": "CANCELLED"})
         self._record_audit(
             actor_id=actor_id,
             action="BROADCAST_CANCELLED",
             target=campaign_id,
-            details={"campaign_id": campaign_id},
+            details={"campaign_id": campaign_id, "previous_status": st},
         )
         return True, ""
 
-    def list_campaigns(self, limit: int = 50) -> List[Dict[str, Any]]:
-        return self.dao.list_all(limit=limit)
+    def list_campaigns(
+        self,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        return self.dao.list_paginated(status=status, search=search, limit=limit, offset=offset)
 
     def get_campaign(self, campaign_id: str) -> Optional[Dict[str, Any]]:
         return self.dao.get(campaign_id)
+
+    def get_metrics(self) -> Dict[str, Any]:
+        return self.dao.get_metrics()
 
     def _record_audit(self, actor_id: str, action: str, target: str, details: Dict[str, Any]) -> None:
         if not self.audit_service:

@@ -12,6 +12,13 @@ import {
   Eye,
   Info,
   Radio,
+  Calendar,
+  FileText,
+  Search,
+  Filter,
+  Check,
+  Ban,
+  TrendingUp,
 } from 'lucide-react';
 import { Card, CardHeader, CardBody } from '../components/common/Card';
 import { Table, TableHead, TableBody, TableRow, TableCell } from '../components/common/Table';
@@ -25,15 +32,28 @@ import { getCachedUser } from '../api/client';
 
 const TARGET_OPTIONS = [
   { id: 'all', label: 'All Active Users', desc: 'All registered users excluding suspended/blocked accounts.' },
+  { id: 'active', label: 'Active Status Only', desc: 'Users explicitly in ACTIVE standing.' },
   { id: 'buyers', label: 'Verified Buyers', desc: 'Users who have successfully completed at least one order.' },
   { id: 'with_balance', label: 'Users with Balance', desc: 'Users currently holding available BDT reward balance.' },
   { id: 'admins', label: 'Admins Only (Test)', desc: 'Authorized system administrators only.' },
+];
+
+const STATUS_FILTERS = [
+  { id: 'ALL', label: 'All' },
+  { id: 'COMPLETED', label: 'Completed' },
+  { id: 'SCHEDULED', label: 'Scheduled' },
+  { id: 'QUEUED', label: 'Queued' },
+  { id: 'DRAFT', label: 'Drafts' },
+  { id: 'CANCELLED', label: 'Cancelled' },
+  { id: 'FAILED', label: 'Failed' },
 ];
 
 export function BroadcastPage() {
   const [target, setTarget] = useState('all');
   const [message, setMessage] = useState('');
   const [parseMode, setParseMode] = useState('HTML');
+  const [isScheduled, setIsScheduled] = useState(false);
+  const [scheduledDate, setScheduledDate] = useState('');
 
   // Audience estimation
   const [audience, setAudience] = useState(null);
@@ -41,12 +61,31 @@ export function BroadcastPage() {
 
   // Campaign history
   const [campaigns, setCampaigns] = useState([]);
+  const [totalCampaigns, setTotalCampaigns] = useState(0);
   const [isLoadingCampaigns, setIsLoadingCampaigns] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
 
-  // States
+  // Metrics summary
+  const [metrics, setMetrics] = useState({
+    total_broadcasts: 0,
+    draft: 0,
+    scheduled: 0,
+    queued: 0,
+    completed: 0,
+    cancelled: 0,
+    failed: 0,
+    total_sent: 0,
+    total_failed: 0,
+    delivery_rate_percent: 100.0,
+  });
+
+  // Action states
   const [isSendingTest, setIsSendingTest] = useState(false);
-  const [isDispatching, setIsDispatching] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
+  const [cancelModalCampaign, setCancelModalCampaign] = useState(null);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
 
@@ -73,16 +112,24 @@ export function BroadcastPage() {
   const fetchCampaigns = useCallback(async () => {
     setIsLoadingCampaigns(true);
     try {
-      const res = await broadcastApi.listCampaigns();
-      if (res && res.campaigns) {
-        setCampaigns(res.campaigns);
+      const res = await broadcastApi.listCampaigns({
+        status: statusFilter,
+        search: searchQuery.trim(),
+        limit: 50,
+      });
+      if (res && res.ok !== false) {
+        setCampaigns(Array.isArray(res.campaigns) ? res.campaigns : []);
+        setTotalCampaigns(typeof res.total === 'number' ? res.total : (res.campaigns || []).length);
+        if (res.metrics) {
+          setMetrics(res.metrics);
+        }
       }
     } catch (err) {
       console.error('Failed to load campaigns:', err);
     } finally {
       setIsLoadingCampaigns(false);
     }
-  }, []);
+  }, [statusFilter, searchQuery]);
 
   useEffect(() => {
     fetchAudience();
@@ -98,7 +145,7 @@ export function BroadcastPage() {
     setError(null);
     try {
       await broadcastApi.sendTest({ message: message.trim(), parse_mode: parseMode });
-      setSuccessMsg('Test message sent to your Telegram account.');
+      setSuccessMsg('Test message sent to your Telegram account (dry-run safe).');
     } catch (err) {
       setError(err.message || 'Failed to send test announcement.');
     } finally {
@@ -106,33 +153,101 @@ export function BroadcastPage() {
     }
   };
 
-  const handleCreateAndDispatch = async () => {
-    if (!message.trim()) return;
-    setIsDispatching(true);
+  const handleSaveDraft = async () => {
+    if (!message.trim()) {
+      setError('Please provide message content to save a draft.');
+      return;
+    }
+    setIsSubmitting(true);
     setError(null);
     try {
-      // 1. Create campaign
-      const createRes = await broadcastApi.createCampaign({
+      await broadcastApi.createCampaign({
         target_audience: target,
         message: message.trim(),
         parse_mode: parseMode,
+        is_draft: true,
       });
+      setSuccessMsg('Campaign draft saved successfully.');
+      setMessage('');
+      setIsScheduled(false);
+      setScheduledDate('');
+      await fetchCampaigns();
+    } catch (err) {
+      setError(err.message || 'Failed to save campaign draft.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
+  const handleCreateAndDispatch = async () => {
+    if (!message.trim()) return;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const payload = {
+        target_audience: target,
+        message: message.trim(),
+        parse_mode: parseMode,
+        is_draft: false,
+      };
+
+      if (isScheduled && scheduledDate) {
+        payload.scheduled_at = scheduledDate;
+      }
+
+      // 1. Create campaign
+      const createRes = await broadcastApi.createCampaign(payload);
       const campaignId = createRes?.campaign?.id;
       if (!campaignId) throw new Error('Failed to create campaign record.');
 
-      // 2. Dispatch campaign
-      await broadcastApi.dispatchCampaign(campaignId);
+      // 2. Dispatch immediately if not scheduled
+      if (!isScheduled) {
+        await broadcastApi.dispatchCampaign(campaignId);
+        setSuccessMsg(`Broadcast campaign ${campaignId} successfully dispatched!`);
+      } else {
+        setSuccessMsg(`Broadcast campaign ${campaignId} successfully scheduled for ${scheduledDate}.`);
+      }
 
-      setSuccessMsg(`Broadcast campaign ${campaignId} successfully dispatched!`);
       setConfirmModalOpen(false);
       setMessage('');
+      setIsScheduled(false);
+      setScheduledDate('');
       await fetchCampaigns();
       await fetchAudience();
     } catch (err) {
       setError(err.message || 'Failed to dispatch broadcast campaign.');
     } finally {
-      setIsDispatching(false);
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCancelCampaign = async () => {
+    if (!cancelModalCampaign) return;
+    setIsCancelling(true);
+    setError(null);
+    try {
+      await broadcastApi.cancelCampaign(cancelModalCampaign.id);
+      setSuccessMsg(`Broadcast campaign ${cancelModalCampaign.id} cancelled.`);
+      setCancelModalCampaign(null);
+      await fetchCampaigns();
+    } catch (err) {
+      setError(err.message || 'Failed to cancel broadcast campaign.');
+    } finally {
+      setIsCancelling(false);
+    }
+  };
+
+  const handleDispatchExisting = async (campaignId) => {
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      await broadcastApi.dispatchCampaign(campaignId);
+      setSuccessMsg(`Campaign ${campaignId} dispatched successfully.`);
+      await fetchCampaigns();
+    } catch (err) {
+      setError(err.message || 'Failed to dispatch campaign.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -140,8 +255,11 @@ export function BroadcastPage() {
     const s = String(st || '').toUpperCase();
     if (s === 'COMPLETED') return 'success';
     if (s === 'SENDING') return 'primary';
+    if (s === 'SCHEDULED') return 'indigo';
     if (s === 'QUEUED') return 'warning';
+    if (s === 'DRAFT') return 'neutral';
     if (s === 'CANCELLED') return 'neutral';
+    if (s === 'FAILED') return 'danger';
     return 'neutral';
   };
 
@@ -160,11 +278,11 @@ export function BroadcastPage() {
         </div>
         <Button
           size="sm"
-          variant="ghost"
-          icon={RefreshCw}
+          variant="outline"
           onClick={() => { fetchAudience(); fetchCampaigns(); }}
           disabled={isLoadingCampaigns}
         >
+          <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${isLoadingCampaigns ? 'animate-spin' : ''}`} />
           Refresh
         </Button>
       </div>
@@ -175,15 +293,15 @@ export function BroadcastPage() {
           variant="error"
           title="Broadcast Error"
           message={error}
-          onClose={() => setError(null)}
+          onDismiss={() => setError(null)}
         />
       )}
       {successMsg && (
         <AlertBanner
           variant="success"
-          title="Success"
+          title="Operation Succeeded"
           message={successMsg}
-          onClose={() => setSuccessMsg(null)}
+          onDismiss={() => setSuccessMsg(null)}
         />
       )}
 
@@ -193,10 +311,44 @@ export function BroadcastPage() {
           <ShieldAlert className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
           <div className="text-xs text-amber-800">
             <span className="font-semibold">Restricted Access: </span>
-            You have view-only access to broadcast campaign history. Only Super Administrators can compose and dispatch announcements.
+            You have view-only access to broadcast campaign history. Only Super Administrators can compose, schedule, and dispatch announcements.
           </div>
         </div>
       )}
+
+      {/* Metric Cards (Section 4) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-slate-500 block">Total Campaigns</span>
+          <span className="text-xl font-bold text-slate-900 mt-1 block">{metrics.total_broadcasts}</span>
+          <span className="text-[10px] text-slate-400 mt-0.5 block">Recorded history</span>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-indigo-600 block">Scheduled / Queued</span>
+          <span className="text-xl font-bold text-indigo-700 mt-1 block">{(metrics.scheduled || 0) + (metrics.queued || 0)}</span>
+          <span className="text-[10px] text-indigo-500 mt-0.5 block">{metrics.scheduled} sched, {metrics.queued} queued</span>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-emerald-600 block">Completed</span>
+          <span className="text-xl font-bold text-emerald-700 mt-1 block">{metrics.completed}</span>
+          <span className="text-[10px] text-emerald-500 mt-0.5 block">{metrics.total_sent.toLocaleString()} sent</span>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-slate-500 block">Drafts</span>
+          <span className="text-xl font-bold text-slate-700 mt-1 block">{metrics.draft}</span>
+          <span className="text-[10px] text-slate-400 mt-0.5 block">Unsent drafts</span>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-slate-500 block">Cancelled</span>
+          <span className="text-xl font-bold text-slate-600 mt-1 block">{metrics.cancelled}</span>
+          <span className="text-[10px] text-slate-400 mt-0.5 block">Aborted before send</span>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-medium text-brand-600 block">Delivery Rate</span>
+          <span className="text-xl font-bold text-brand-700 mt-1 block">{metrics.delivery_rate_percent}%</span>
+          <span className="text-[10px] text-slate-400 mt-0.5 block">{metrics.total_failed} failed</span>
+        </div>
+      </div>
 
       {/* Grid: Composer & Safety Card */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -215,13 +367,13 @@ export function BroadcastPage() {
                     {isLoadingAudience ? (
                       'Calculating...'
                     ) : audience ? (
-                      `Eligible: ${audience.total_eligible.toLocaleString()} users (${audience.excluded_suspended} suspended excluded)`
+                      `Eligible: ${audience.total_eligible.toLocaleString()} users (${audience.excluded_suspended} suspended/blocked excluded)`
                     ) : (
                       'Audience ready'
                     )}
                   </span>
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                   {TARGET_OPTIONS.map((t) => (
                     <button
                       key={t.id}
@@ -247,17 +399,23 @@ export function BroadcastPage() {
                   <label className="block text-xs font-semibold text-slate-700">
                     Message Content
                   </label>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-slate-400">Parse Mode:</span>
-                    <select
-                      value={parseMode}
-                      onChange={(e) => setParseMode(e.target.value)}
-                      disabled={!isSuperAdmin}
-                      className="text-xs border border-slate-200 rounded px-2 py-0.5 bg-white text-slate-700"
-                    >
-                      <option value="HTML">HTML</option>
-                      <option value="MarkdownV2">MarkdownV2</option>
-                    </select>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-400 font-mono">
+                      {message.length} / 4096
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-400">Parse Mode:</span>
+                      <select
+                        value={parseMode}
+                        onChange={(e) => setParseMode(e.target.value)}
+                        disabled={!isSuperAdmin}
+                        className="text-xs border border-slate-200 rounded px-2 py-0.5 bg-white text-slate-700 font-medium"
+                      >
+                        <option value="HTML">HTML</option>
+                        <option value="MarkdownV2">MarkdownV2</option>
+                        <option value="PLAIN">Plain Text</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
                 <textarea
@@ -270,7 +428,37 @@ export function BroadcastPage() {
                 />
               </div>
 
-              {/* Message Preview */}
+              {/* Schedule For Later Option */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="schedule-toggle"
+                    checked={isScheduled}
+                    onChange={(e) => setIsScheduled(e.target.checked)}
+                    disabled={!isSuperAdmin}
+                    className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                  />
+                  <label htmlFor="schedule-toggle" className="font-semibold text-slate-800 cursor-pointer flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                    Schedule for later delivery
+                  </label>
+                </div>
+                {isScheduled && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-500 font-medium">Delivery Time (UTC):</span>
+                    <input
+                      type="datetime-local"
+                      value={scheduledDate}
+                      onChange={(e) => setScheduledDate(e.target.value)}
+                      disabled={!isSuperAdmin}
+                      className="border border-slate-300 rounded px-2 py-1 text-xs bg-white text-slate-800"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Message Live Preview */}
               {message.trim() && (
                 <div className="bg-slate-900 text-white rounded-lg p-3.5 text-xs font-sans space-y-1 shadow-sm">
                   <div className="text-[10px] text-slate-400 font-mono uppercase tracking-wider mb-1 flex items-center gap-1">
@@ -292,6 +480,14 @@ export function BroadcastPage() {
               {isSuperAdmin && (
                 <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                   <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleSaveDraft}
+                    disabled={!message.trim() || isSubmitting}
+                  >
+                    Save as Draft
+                  </Button>
+                  <Button
                     variant="outline"
                     size="sm"
                     onClick={handleSendTest}
@@ -301,11 +497,11 @@ export function BroadcastPage() {
                   </Button>
                   <Button
                     size="sm"
-                    icon={Send}
+                    variant="primary"
                     onClick={() => setConfirmModalOpen(true)}
-                    disabled={!message.trim() || isDispatching}
+                    disabled={!message.trim() || isSubmitting}
                   >
-                    Dispatch Broadcast
+                    {isScheduled ? 'Schedule Broadcast' : 'Dispatch Broadcast'}
                   </Button>
                 </div>
               )}
@@ -338,6 +534,16 @@ export function BroadcastPage() {
                 </p>
               </div>
 
+              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-slate-700">
+                <p className="font-semibold mb-1 flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 text-slate-500" />
+                  Dry-Run Mode Guarantee
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  <code>BROADCAST_LIVE_ENABLED=false</code> guarantees dry-run simulations. Zero unsolicited production Telegram messages are dispatched.
+                </p>
+              </div>
+
               <div className="text-[11px] text-slate-400 pt-2 border-t border-slate-100">
                 All broadcast dispatch operations are permanently recorded with institutional timestamps in the audit trail.
               </div>
@@ -348,20 +554,46 @@ export function BroadcastPage() {
 
       {/* Campaign History Table */}
       <Card>
-        <CardHeader
-          title="Broadcast Campaign History"
-          subtitle="Recent announcements, queue status, and delivery metrics"
-        />
+        <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row gap-3 items-center justify-between">
+          <div className="flex gap-1 bg-slate-100 p-1 rounded-lg w-full sm:w-auto overflow-x-auto">
+            {STATUS_FILTERS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  statusFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="w-full sm:w-64 relative">
+            <input
+              type="text"
+              placeholder="Search campaigns..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-brand-500"
+            />
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+          </div>
+        </div>
+
         {isLoadingCampaigns ? (
           <div className="flex items-center justify-center p-12">
-            <LoadingSpinner size="lg" />
+            <LoadingSpinner size="lg" text="Loading campaigns..." />
           </div>
         ) : campaigns.length === 0 ? (
           <div className="p-12 text-center text-slate-500">
             <Megaphone className="w-10 h-10 text-slate-300 mx-auto mb-3" />
             <p className="text-sm font-medium text-slate-700">No Broadcast Campaigns</p>
             <p className="text-xs text-slate-500 mt-1">
-              Zero announcement campaigns have been dispatched yet.
+              Zero announcement campaigns match the selected filters.
             </p>
           </div>
         ) : (
@@ -373,59 +605,102 @@ export function BroadcastPage() {
                 <TableCell isHeader>Message Preview</TableCell>
                 <TableCell isHeader>Status</TableCell>
                 <TableCell isHeader>Delivery (Sent / Total)</TableCell>
-                <TableCell isHeader>Created (BST)</TableCell>
+                <TableCell isHeader>Schedule / Created (UTC)</TableCell>
+                <TableCell isHeader className="text-right">Actions</TableCell>
               </tr>
             </TableHead>
             <TableBody>
-              {campaigns.map((c) => (
-                <TableRow key={c.id} className="hover:bg-slate-50/50">
-                  <TableCell className="font-mono text-xs font-semibold text-slate-900">
-                    {c.id}
-                  </TableCell>
-                  <TableCell className="text-xs capitalize font-medium text-slate-700">
-                    {String(c.target_audience || 'All').replace(/_/g, ' ')}
-                  </TableCell>
-                  <TableCell className="text-xs text-slate-600 max-w-xs truncate font-mono">
-                    {c.message}
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant={getStatusBadgeVariant(c.status)} dot>
-                      {c.status || 'QUEUED'}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="text-xs text-slate-700 font-mono">
-                    <strong>{c.sent_count || 0}</strong> / {c.total_targets || 0}
-                  </TableCell>
-                  <TableCell className="text-xs text-slate-500 whitespace-nowrap">
-                    {c.created_at ? c.created_at.slice(0, 16) : 'N/A'}
-                  </TableCell>
-                </TableRow>
-              ))}
+              {campaigns.map((c) => {
+                const canCancel = ['QUEUED', 'SCHEDULED', 'DRAFT'].includes(String(c.status || '').toUpperCase());
+                const canDispatch = ['QUEUED', 'SCHEDULED', 'DRAFT'].includes(String(c.status || '').toUpperCase());
+                return (
+                  <TableRow key={c.id} className="hover:bg-slate-50/50">
+                    <TableCell className="font-mono text-xs font-semibold text-slate-900">
+                      {c.id}
+                    </TableCell>
+                    <TableCell className="text-xs capitalize font-medium text-slate-700">
+                      {String(c.target_audience || 'All').replace(/_/g, ' ')}
+                    </TableCell>
+                    <TableCell className="text-xs text-slate-600 max-w-xs truncate font-mono">
+                      {c.message}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={getStatusBadgeVariant(c.status)} dot>
+                        {c.status || 'QUEUED'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-xs text-slate-700 font-mono">
+                      <strong>{c.sent_count || 0}</strong> / {c.total_targets || 0}
+                      {c.failed_count > 0 && (
+                        <span className="text-rose-600 ml-1.5">({c.failed_count} failed)</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-slate-500 whitespace-nowrap">
+                      {c.scheduled_at ? (
+                        <span className="text-indigo-600 font-medium flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          {c.scheduled_at.slice(0, 16)}
+                        </span>
+                      ) : (
+                        c.created_at ? c.created_at.slice(0, 16) : 'N/A'
+                      )}
+                    </TableCell>
+                    <TableCell className="text-right whitespace-nowrap">
+                      {isSuperAdmin && (
+                        <div className="flex items-center justify-end gap-1.5">
+                          {canDispatch && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => handleDispatchExisting(c.id)}
+                              disabled={isSubmitting}
+                            >
+                              Dispatch
+                            </Button>
+                          )}
+                          {canCancel && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-rose-600 hover:text-rose-700"
+                              onClick={() => setCancelModalCampaign(c)}
+                              disabled={isSubmitting}
+                            >
+                              Cancel
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         )}
       </Card>
 
-      {/* Confirmation Modal */}
+      {/* Confirmation Modal: Dispatch */}
       <Modal
         isOpen={confirmModalOpen}
         onClose={() => setConfirmModalOpen(false)}
-        title="Confirm Mass Broadcast Dispatch"
+        title={isScheduled ? "Confirm Scheduled Broadcast" : "Confirm Mass Broadcast Dispatch"}
         maxWidth="max-w-md"
       >
         <div className="space-y-4">
           <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
             <div>
-              You are about to dispatch this announcement to approximately{' '}
+              You are about to {isScheduled ? 'schedule' : 'dispatch'} this announcement to approximately{' '}
               <strong>{audience ? audience.total_eligible.toLocaleString() : 'all eligible'} users</strong>.
-              This action cannot be undone and will be executed at &le;30 msgs/second.
+              This operation executes within institutional dry-run mode (live delivery safely disabled).
             </div>
           </div>
 
           <div className="bg-slate-50 p-3 rounded border border-slate-200 text-xs text-slate-700 space-y-1">
             <div><strong>Target:</strong> {target.toUpperCase()}</div>
             <div><strong>Parse Mode:</strong> {parseMode}</div>
+            {isScheduled && <div><strong>Scheduled For:</strong> {scheduledDate} UTC</div>}
             <div className="truncate"><strong>Preview:</strong> {message.slice(0, 80)}...</div>
           </div>
 
@@ -434,20 +709,55 @@ export function BroadcastPage() {
               type="button"
               variant="ghost"
               onClick={() => setConfirmModalOpen(false)}
-              disabled={isDispatching}
+              disabled={isSubmitting}
             >
               Cancel
             </Button>
             <Button
               variant="primary"
               onClick={handleCreateAndDispatch}
-              disabled={isDispatching}
+              isLoading={isSubmitting}
             >
-              {isDispatching ? 'Dispatching...' : 'Confirm & Dispatch'}
+              {isScheduled ? 'Confirm & Schedule' : 'Confirm & Dispatch'}
             </Button>
           </div>
         </div>
       </Modal>
+
+      {/* Confirmation Modal: Cancel Campaign */}
+      {cancelModalCampaign && (
+        <Modal
+          isOpen={true}
+          onClose={() => setCancelModalCampaign(null)}
+          title="Confirm Campaign Cancellation"
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-slate-600">
+              Are you sure you want to cancel campaign{' '}
+              <strong className="font-mono text-slate-900">{cancelModalCampaign.id}</strong>?
+              This will transition the campaign status to <code>CANCELLED</code> and prevent execution.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setCancelModalCampaign(null)}
+                disabled={isCancelling}
+              >
+                Go Back
+              </Button>
+              <Button
+                variant="danger"
+                onClick={handleCancelCampaign}
+                isLoading={isCancelling}
+              >
+                Confirm Cancellation
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
