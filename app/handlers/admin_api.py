@@ -6979,6 +6979,7 @@ def handle_admin_api_request(
             export_fmt = str(query_params.get("format", ["csv"])[0]).strip().lower()
             start_d = query_params.get("start_date", [None])[0]
             end_d = query_params.get("end_date", [None])[0]
+            preset = query_params.get("preset", [None])[0]
 
             date_tag = datetime.now(timezone.utc).strftime("%Y%m%d")
 
@@ -6992,14 +6993,14 @@ def handle_admin_api_request(
                         category="SYSTEM_AND_CONFIGURATION",
                         entity_type="report",
                         entity_id=report_type,
-                        details={"format": export_fmt, "type": report_type},
+                        details={"format": export_fmt, "type": report_type, "preset": preset},
                         status="SUCCESS",
                     )
                 except Exception:
                     pass
 
             if export_fmt == "pdf":
-                pdf_data = rep_svc.export_pdf(report_type, start_date=start_d, end_date=end_d)
+                pdf_data = rep_svc.export_pdf(report_type, start_date=start_d, end_date=end_d, preset=preset)
                 pdf_headers = {
                     "Content-Type": "application/pdf",
                     "Content-Disposition": f'attachment; filename="report_{report_type}_{date_tag}.pdf"',
@@ -7008,7 +7009,7 @@ def handle_admin_api_request(
                 }
                 return (200, pdf_headers, pdf_data)
             else:
-                csv_data = rep_svc.export_csv(report_type, start_date=start_d, end_date=end_d)
+                csv_data = rep_svc.export_csv(report_type, start_date=start_d, end_date=end_d, preset=preset)
                 csv_bytes = csv_data.encode("utf-8")
                 csv_headers = {
                     "Content-Type": "text/csv; charset=utf-8",
@@ -7041,8 +7042,9 @@ def handle_admin_api_request(
             report_type = str(query_params.get("type", ["daily_summary"])[0]).strip().lower()
             start_d = query_params.get("start_date", [None])[0]
             end_d = query_params.get("end_date", [None])[0]
+            preset = query_params.get("preset", [None])[0]
 
-            report_data = rep_svc.generate_report(report_type, start_date=start_d, end_date=end_d)
+            report_data = rep_svc.generate_report(report_type, start_date=start_d, end_date=end_d, preset=preset)
             return (
                 200,
                 base_headers,
