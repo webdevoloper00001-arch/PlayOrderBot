@@ -245,7 +245,7 @@ class TestReportingServiceLiveIntegration(unittest.TestCase):
                 "amount_minor": 30000,
                 "amount_paisa": 30000,
                 "payment_method": "bkash",
-                "status": "APPROVED",
+                "status": "PAID",
                 "created_at": "2026-11-14T11:51:30+06:00",
                 "user_id": 1001,
             }
@@ -304,6 +304,31 @@ class TestReportingServiceLiveIntegration(unittest.TestCase):
         self.assertEqual(report["report_type"], "withdrawals_settlement")
         self.assertEqual(report["summary"]["total_withdrawals"], 1)
         self.assertEqual(report["summary"]["settled_payout_bdt"], "300.00")
+
+    def test_withdrawals_settlement_approved_is_pending_not_settled(self):
+        """Verifies Module 04/06/09 accounting invariant: APPROVED is pending disbursal, not settled payout."""
+        pending_withdrawals = [
+            {
+                "id": "w-2",
+                "withdrawal_id": "WTH-002",
+                "amount_minor": 15000,
+                "amount_paisa": 15000,
+                "payment_method": "nagad",
+                "status": "APPROVED",
+                "created_at": "2026-11-14T11:51:30+06:00",
+                "user_id": 1001,
+            }
+        ]
+        repo = FakeProductionFirestoreRepo(
+            orders=self.test_orders,
+            withdrawals=pending_withdrawals,
+            users=self.test_users,
+            ledger=self.test_ledger,
+        )
+        service = ReportingService(firestore_repo=repo)
+        report = service.generate_report("withdrawals_settlement")
+        self.assertEqual(report["summary"]["settled_payout_bdt"], "0.00")
+        self.assertEqual(report["summary"]["pending_payout_bdt"], "150.00")
 
     def test_ledger_reconciliation_report(self):
         report = self.service.generate_report("ledger_reconciliation")

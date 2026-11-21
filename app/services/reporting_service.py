@@ -376,6 +376,7 @@ class ReportingService:
             "summary": {
                 "total_orders": total_orders,
                 "approved_orders": len(approved_orders),
+                "verified_orders": len(approved_orders),  # Backward-compatible alias for Module 01 consumers & tests
                 "pending_orders": len(pending_orders),
                 "rejected_orders": len(rejected_orders),
                 "expired_orders": len(expired_orders),
