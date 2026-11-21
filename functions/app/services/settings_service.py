@@ -21,6 +21,49 @@ logger = logging.getLogger("PlayOrderBot.Services.Settings")
 # -----------------------------------------------------------------------------
 
 SETTING_DEFINITIONS: Dict[str, Dict[str, Any]] = {
+    # 0. General Bot Settings
+    "bot_display_name": {
+        "key": "bot_display_name",
+        "display_name": "Bot Display Name",
+        "description": "Public display name of the Telegram automated bot.",
+        "category": "general",
+        "data_type": "string",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "PlayOrderBot",
+        "is_read_only": False,
+    },
+    "default_language": {
+        "key": "default_language",
+        "display_name": "Default Interface Language",
+        "description": "Default localized language for bot messages and user interfaces.",
+        "category": "general",
+        "data_type": "string",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "bn",
+        "allowed_values": ["bn", "en"],
+        "is_read_only": False,
+    },
+    "timezone": {
+        "key": "timezone",
+        "display_name": "Standard Operational Timezone",
+        "description": "Standard business timezone for order evaluation and reporting (Asia/Dhaka, UTC+06:00).",
+        "category": "general",
+        "data_type": "string",
+        "runtime_behavior": "deployment_required",
+        "default": "Asia/Dhaka",
+        "is_read_only": True,
+    },
+    "enable_user_registration": {
+        "key": "enable_user_registration",
+        "display_name": "User Registration",
+        "description": "Allow new prospective sellers to initialize profiles and register via Telegram.",
+        "category": "general",
+        "data_type": "boolean",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "true",
+        "is_read_only": False,
+    },
+
     # 1. Operational & Availability Settings
     "maintenance_mode": {
         "key": "maintenance_mode",
@@ -51,6 +94,72 @@ SETTING_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "runtime_behavior": "runtime_dynamic",
         "default": "true",
         "is_read_only": False,
+    },
+
+    # 1b. Order & Verification Settings
+    "auto_verification_enabled": {
+        "key": "auto_verification_enabled",
+        "display_name": "Google Play Auto-Verification",
+        "description": "Automated order validation and status verification via Google Play Developer API.",
+        "category": "orders",
+        "data_type": "boolean",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "true",
+        "is_read_only": False,
+    },
+    "max_daily_orders_per_user": {
+        "key": "max_daily_orders_per_user",
+        "display_name": "Max Daily Orders Per User",
+        "description": "Daily ceiling for order submissions by a single verified user.",
+        "category": "orders",
+        "data_type": "integer",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "20",
+        "min_value": 1,
+        "max_value": 100,
+        "is_read_only": False,
+    },
+
+    # 1c. Notification & Alert Settings
+    "enable_telegram_notifications": {
+        "key": "enable_telegram_notifications",
+        "display_name": "Telegram Automated Alerts",
+        "description": "Global master toggle for operational Telegram automated notifications.",
+        "category": "notifications",
+        "data_type": "boolean",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "true",
+        "is_read_only": False,
+    },
+    "notify_admin_on_order": {
+        "key": "notify_admin_on_order",
+        "display_name": "Notify Admin on New Order",
+        "description": "Dispatch administrative alert when a new purchase order is submitted.",
+        "category": "notifications",
+        "data_type": "boolean",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "true",
+        "is_read_only": False,
+    },
+    "notify_admin_on_withdrawal": {
+        "key": "notify_admin_on_withdrawal",
+        "display_name": "Notify Admin on Withdrawal",
+        "description": "Dispatch administrative alert when a user initiates a payout request.",
+        "category": "notifications",
+        "data_type": "boolean",
+        "runtime_behavior": "runtime_dynamic",
+        "default": "true",
+        "is_read_only": False,
+    },
+    "broadcast_live_enabled": {
+        "key": "broadcast_live_enabled",
+        "display_name": "Live Telegram Broadcast Dispatch",
+        "description": "Fixed safety rule: Real Telegram broadcast transmission is locked to false.",
+        "category": "notifications",
+        "data_type": "boolean",
+        "runtime_behavior": "deployment_required",
+        "default": "false",
+        "is_read_only": True,
     },
 
     # 2. Financial & Withdrawal Limits (Integer Paisa)
@@ -263,6 +372,9 @@ class SettingsService:
     def __init__(self, db: Optional[Database] = None, firestore_repo: Optional[Any] = None) -> None:
         self.db = db
         self.firestore_repo = firestore_repo
+        self._runtime_settings: Dict[str, str] = {
+            k: str(v["default"]) for k, v in SETTING_DEFINITIONS.items()
+        }
 
     # -------------------------------------------------------------------------
     # BASIC ACCESSORS (100% Backward Compatible)
@@ -359,6 +471,40 @@ class SettingsService:
             return False
         return self.get_bool("enable_withdrawals", True)
 
+    def get_bot_display_name(self) -> str:
+        """Returns public bot display name."""
+        return self.get("bot_display_name", "PlayOrderBot")
+
+    def get_default_language(self) -> str:
+        """Returns default bot interface language (e.g. 'bn' or 'en')."""
+        return self.get("default_language", "bn")
+
+    def is_user_registration_enabled(self) -> bool:
+        """Returns True if new user onboarding is active and bot is not in maintenance mode."""
+        if self.is_maintenance_mode():
+            return False
+        return self.get_bool("enable_user_registration", True)
+
+    def is_auto_verification_enabled(self) -> bool:
+        """Returns True if Google Play automated verification is enabled."""
+        return self.get_bool("auto_verification_enabled", True)
+
+    def get_max_daily_orders_per_user(self) -> int:
+        """Returns daily order ceiling per user."""
+        return self.get_int("max_daily_orders_per_user", 20)
+
+    def is_telegram_notifications_enabled(self) -> bool:
+        """Returns True if automated Telegram notifications are active."""
+        return self.get_bool("enable_telegram_notifications", True)
+
+    def is_admin_order_notification_enabled(self) -> bool:
+        """Returns True if administrators should receive alerts on new orders."""
+        return self.is_telegram_notifications_enabled() and self.get_bool("notify_admin_on_order", True)
+
+    def is_admin_withdrawal_notification_enabled(self) -> bool:
+        """Returns True if administrators should receive alerts on new withdrawal requests."""
+        return self.is_telegram_notifications_enabled() and self.get_bool("notify_admin_on_withdrawal", True)
+
     def get_all(self) -> Dict[str, str]:
         """Returns all system settings as key-value string dictionary."""
         res = dict(self._runtime_settings)
@@ -451,6 +597,11 @@ class SettingsService:
         if not val_str:
             return False, f"Setting '{clean_key}' cannot be empty.", None
 
+        allowed = defn.get("allowed_values")
+        if allowed and isinstance(allowed, (list, set, tuple)):
+            if val_str not in allowed:
+                return False, f"Setting '{clean_key}' value must be one of {list(allowed)}. Got '{val_str}'.", None
+
         return True, None, val_str
 
     def get_setting_with_metadata(self, key: str) -> Optional[Dict[str, Any]]:
@@ -484,6 +635,17 @@ class SettingsService:
         record = dict(defn)
         record["value"] = raw_val
         record["typed_value"] = typed_val
+
+        # Sensitive settings masking
+        is_sensitive = defn.get("is_sensitive", False) or any(
+            p in clean_key.lower() for p in ("token", "secret", "password", "api_key", "credential")
+        )
+        if is_sensitive:
+            record["is_sensitive"] = True
+            record["value"] = "********"
+            record["typed_value"] = "********"
+        else:
+            record["is_sensitive"] = False
 
         # Enrich with stored document metadata if available
         if self.firestore_repo is not None and hasattr(self.firestore_repo, "get_setting_record"):

@@ -6467,7 +6467,7 @@ def handle_admin_api_request(
                     _safe_json_dumps({
                         "success": True,
                         "settings": settings_list,
-                        "categories": ["operations", "features", "limits", "rates", "system"],
+                        "categories": ["general", "operations", "features", "orders", "limits", "rates", "notifications", "system"],
                         "can_edit": user_is_super,
                     }),
                 )
