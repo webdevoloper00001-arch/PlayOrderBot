@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -73,6 +74,7 @@ class BroadcastService:
         )
         self.audit_service = audit_service
         self.admin_ids = admin_ids or set()
+        self._dispatch_lock = threading.Lock()
 
     def validate_message(
         self,
@@ -180,7 +182,12 @@ class BroadcastService:
                     eligible_ids.append(uid)
                 continue
 
-            # Default: 'all' or 'active'
+            if target == "active":
+                if status == "ACTIVE":
+                    eligible_ids.append(uid)
+                continue
+
+            # Default: 'all'
             eligible_ids.append(uid)
 
         return sorted(list(set(eligible_ids))), excluded_count
@@ -382,27 +389,25 @@ class BroadcastService:
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Executes campaign dispatch.
+        Guarantees cross-worker and cross-process idempotency using atomic claim.
         STRICT SAFETY: When BROADCAST_LIVE_ENABLED is false, executes dry-run simulation mode.
         """
-        campaign = self.dao.get(campaign_id)
-        if not campaign:
-            return False, f"Campaign '{campaign_id}' not found.", None
+        with self._dispatch_lock:
+            claimed, campaign = self.dao.atomic_claim_for_dispatch(campaign_id)
+            if not claimed or not campaign:
+                curr_st = (campaign.get("status") if campaign else "NOT_FOUND")
+                return False, f"Campaign '{campaign_id}' cannot be dispatched (already {curr_st}).", None
 
-        curr_status = str(campaign.get("status") or "").upper()
-        if curr_status in ("COMPLETED", "SENDING"):
-            return False, f"Campaign '{campaign_id}' is already {curr_status}.", None
-
-        if curr_status == "CANCELLED":
-            return False, f"Cannot dispatch a cancelled campaign '{campaign_id}'.", None
-
-        # Transition to SENDING
-        self.dao.update(campaign_id, {"status": "SENDING"})
-
+        initial_status = str(campaign.get("status") or "").upper()
         recipients, _ = self.get_eligible_recipients(campaign.get("target_audience", "all"))
+        already_delivered = set(campaign.get("delivered_recipients") or [])
+        recipients_to_send = [u for u in recipients if u not in already_delivered]
+
         total = len(recipients)
-        sent = 0
+        sent = len(already_delivered)
         failed = 0
-        error_details = []
+        error_details = list(campaign.get("errors") or [])
+        delivered_set = set(already_delivered)
 
         live_enabled = os.getenv("BROADCAST_LIVE_ENABLED", "").lower() in ("true", "1")
 
@@ -410,31 +415,53 @@ class BroadcastService:
             # Hermetic Dry-Run simulation: Zero real Telegram API calls
             sent = total
             failed = 0
-            final_status = "COMPLETED" if total > 0 else "COMPLETED"
+            final_status = "COMPLETED"
+            delivered_set = set(recipients)
         else:
             # Live dispatch with rate-limiting <= 30 msg/sec
             bot_app = None
             try:
-                from app.webhook import _bot_app
-                bot_app = _bot_app
+                from app.webhook import _bot_app, get_webhook_application
+                bot_app = _bot_app or get_webhook_application()
             except Exception:
                 pass
 
-            for uid in recipients:
-                if bot_app and hasattr(bot_app, "bot"):
+            for uid in recipients_to_send:
+                if bot_app and hasattr(bot_app, "bot") and bot_app.bot is not None:
                     success = False
                     for attempt in range(1, 4):  # Up to 3 retries
                         try:
-                            import asyncio
-                            asyncio.run(bot_app.bot.send_message(
+                            coro = bot_app.bot.send_message(
                                 chat_id=uid,
                                 text=campaign["message"],
                                 parse_mode=campaign.get("parse_mode") if campaign.get("parse_mode") in ("HTML", "MarkdownV2") else None,
-                            ))
+                            )
+                            try:
+                                from app.webhook import _run_coro
+                                _run_coro(coro, timeout=15.0)
+                            except Exception:
+                                import asyncio
+                                try:
+                                    loop = asyncio.get_event_loop()
+                                    if loop.is_running():
+                                        import concurrent.futures
+                                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                                            pool.submit(asyncio.run, coro).result(timeout=15.0)
+                                    else:
+                                        loop.run_until_complete(coro)
+                                except RuntimeError:
+                                    asyncio.run(coro)
                             success = True
                             break
                         except Exception as exc:
                             err_str = str(exc)
+                            retry_after = getattr(exc, "retry_after", None)
+                            if retry_after is not None:
+                                try:
+                                    time.sleep(float(retry_after) + 0.5)
+                                    continue
+                                except Exception:
+                                    pass
                             if "blocked by the user" in err_str.lower():
                                 error_details.append({"user_id": uid, "error": "BLOCKED_BY_USER"})
                                 break
@@ -445,21 +472,34 @@ class BroadcastService:
 
                     if success:
                         sent += 1
+                        delivered_set.add(uid)
                     else:
                         failed += 1
                 else:
-                    sent += 1
-                time.sleep(0.035)  # Rate limiting cap
+                    failed += 1
+                    error_details.append({"user_id": uid, "error": "BOT_NOT_INITIALIZED"})
+                time.sleep(0.035)  # Rate limiting cap (<= 30 msg/sec)
 
-            final_status = "COMPLETED" if sent > 0 else ("FAILED" if failed > 0 else "COMPLETED")
+            if total == 0:
+                final_status = "COMPLETED"
+            elif sent == total:
+                final_status = "COMPLETED"
+            elif sent > 0 and failed > 0:
+                final_status = "PARTIAL_FAILURE"
+            elif failed > 0 and sent == 0:
+                final_status = "FAILED"
+            else:
+                final_status = "COMPLETED"
 
         updated = self.dao.update(campaign_id, {
             "status": final_status,
             "sent_count": sent,
             "failed_count": failed,
+            "delivered_recipients": sorted(list(delivered_set)),
             "dispatched_at": _get_utc_now_str(),
             "dispatch_mode": "live" if live_enabled else "dry_run_simulated",
-            "errors": error_details[:20],
+            "errors": error_details[:50],
+            "retry_count": int(campaign.get("retry_count") or 0) + (1 if initial_status in ("FAILED", "PARTIAL_FAILURE") else 0),
         })
 
         self._record_audit(
@@ -484,8 +524,8 @@ class BroadcastService:
             return False, f"Campaign '{campaign_id}' not found."
 
         st = str(campaign.get("status") or "").upper()
-        if st == "COMPLETED":
-            return False, "Cannot cancel an already completed campaign."
+        if st in ("COMPLETED", "SENDING"):
+            return False, f"Cannot cancel campaign in '{st}' status."
         if st == "CANCELLED":
             return False, "Campaign is already cancelled."
 
@@ -497,6 +537,22 @@ class BroadcastService:
             details={"campaign_id": campaign_id, "previous_status": st},
         )
         return True, ""
+
+    def process_scheduled_campaigns(self, actor_id: str = "SYSTEM_CRON") -> List[Dict[str, Any]]:
+        """Scans and dispatches scheduled campaigns whose scheduled_at <= now_utc."""
+        now_utc = _get_utc_now()
+        dispatched: List[Dict[str, Any]] = []
+        all_campaigns, _ = self.dao.list_paginated(status="SCHEDULED", limit=100)
+        for c in all_campaigns:
+            s_at = c.get("scheduled_at")
+            if not s_at:
+                continue
+            parsed_dt = _parse_iso_or_sql_datetime(s_at)
+            if parsed_dt and parsed_dt <= now_utc:
+                ok, _, updated = self.dispatch_campaign(c["id"], actor_id=actor_id)
+                if ok and updated:
+                    dispatched.append(updated)
+        return dispatched
 
     def list_campaigns(
         self,
@@ -511,7 +567,10 @@ class BroadcastService:
         return self.dao.get(campaign_id)
 
     def get_metrics(self) -> Dict[str, Any]:
-        return self.dao.get_metrics()
+        metrics = self.dao.get_metrics()
+        live_enabled = os.getenv("BROADCAST_LIVE_ENABLED", "").lower() in ("true", "1")
+        metrics["live_enabled"] = live_enabled
+        return metrics
 
     def _record_audit(self, actor_id: str, action: str, target: str, details: Dict[str, Any]) -> None:
         if not self.audit_service:

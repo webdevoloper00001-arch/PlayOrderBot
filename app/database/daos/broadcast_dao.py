@@ -8,6 +8,7 @@ Encapsulates data access and persistence for the authoritative
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -39,6 +40,7 @@ class BroadcastDAO:
         self._mock_storage: Dict[str, Dict[str, Any]] = (
             mock_storage if mock_storage is not None else {}
         )
+        self._lock = threading.Lock()
 
     def get_collection_name(self) -> str:
         if self.collection_resolver and callable(self.collection_resolver):
@@ -132,6 +134,64 @@ class BroadcastDAO:
             return dict(self._mock_storage[cid])
         return None
 
+    def atomic_claim_for_dispatch(
+        self,
+        campaign_id: str,
+        expected_statuses: Optional[List[str]] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """
+        Atomically claims a campaign for dispatch by transitioning status to 'SENDING'.
+        Guarantees cross-worker and cross-process safety using Firestore transactions
+        or storage locks.
+        """
+        cid = str(campaign_id).strip()
+        allowed = [s.upper() for s in (expected_statuses or ["QUEUED", "SCHEDULED", "DRAFT", "FAILED", "PARTIAL_FAILURE"])]
+
+        if self.client is not None:
+            try:
+                from google.cloud import firestore
+                cname = self.get_collection_name()
+                doc_ref = self.client.collection(cname).document(cid)
+
+                @firestore.transactional
+                def _claim_txn(txn):
+                    snap = doc_ref.get(transaction=txn)
+                    if not snap.exists:
+                        return False, None
+                    doc_data = snap.to_dict()
+                    curr = str(doc_data.get("status") or "").upper()
+                    if curr not in allowed:
+                        return False, doc_data
+                    payload = {
+                        "status": "SENDING",
+                        "claim_time": _get_utc_now_str(),
+                        "updated_at": _get_utc_now_str(),
+                    }
+                    txn.update(doc_ref, payload)
+                    doc_data.update(payload)
+                    return True, doc_data
+
+                txn = self.client.transaction()
+                return _claim_txn(txn)
+            except Exception as exc:
+                logger.error("Atomic dispatch claim failed for %s: %s", cid, exc)
+                return False, None
+
+        with self._lock:
+            doc_data = self._mock_storage.get(cid)
+            if not doc_data:
+                return False, None
+            curr = str(doc_data.get("status") or "").upper()
+            if curr not in allowed:
+                return False, dict(doc_data)
+            payload = {
+                "status": "SENDING",
+                "claim_time": _get_utc_now_str(),
+                "updated_at": _get_utc_now_str(),
+            }
+            doc_data.update(payload)
+            return True, dict(doc_data)
+
     def delete(self, campaign_id: str) -> bool:
         cid = str(campaign_id).strip()
         if self.client is not None:
@@ -154,6 +214,7 @@ class BroadcastDAO:
         completed_count = 0
         cancelled_count = 0
         failed_count = 0
+        partial_failure_count = 0
         total_sent = 0
         total_failed = 0
 
@@ -173,6 +234,8 @@ class BroadcastDAO:
                 cancelled_count += 1
             elif st == "FAILED":
                 failed_count += 1
+            elif st == "PARTIAL_FAILURE":
+                partial_failure_count += 1
 
             total_sent += int(c.get("sent_count") or 0)
             total_failed += int(c.get("failed_count") or 0)
@@ -189,6 +252,7 @@ class BroadcastDAO:
             "completed": completed_count,
             "cancelled": cancelled_count,
             "failed": failed_count,
+            "partial_failure": partial_failure_count,
             "total_sent": total_sent,
             "total_failed": total_failed,
             "delivery_rate_percent": delivery_rate,

@@ -7275,6 +7275,37 @@ def handle_admin_api_request(
                 }),
             )
 
+        # POST /api/admin/broadcast/process-scheduled
+        if norm_path == "/api/admin/broadcast/process-scheduled":
+            if norm_method != "POST":
+                return (
+                    405,
+                    base_headers,
+                    json.dumps({"ok": False, "error": "method_not_allowed", "message": "Method not allowed."}).encode("utf-8"),
+                )
+
+            if not is_super_admin(auth_user_id, user_data=getattr(session, "user_data", None), admin_ids=admin_ids):
+                return (
+                    403,
+                    base_headers,
+                    json.dumps({
+                        "success": False,
+                        "error": "forbidden_insufficient_permissions",
+                        "message": "Access denied: Only Super Administrators can trigger scheduled broadcast processing.",
+                    }).encode("utf-8"),
+                )
+
+            dispatched = bc_svc.process_scheduled_campaigns(actor_id=f"admin_{auth_user_id}")
+            return (
+                200,
+                base_headers,
+                _safe_json_dumps({
+                    "success": True,
+                    "dispatched_count": len(dispatched),
+                    "campaigns": dispatched,
+                }),
+            )
+
         # GET / POST /api/admin/broadcast/campaigns
         if norm_path == "/api/admin/broadcast/campaigns":
             if norm_method == "GET":

@@ -45,6 +45,7 @@ const STATUS_FILTERS = [
   { id: 'QUEUED', label: 'Queued' },
   { id: 'DRAFT', label: 'Drafts' },
   { id: 'CANCELLED', label: 'Cancelled' },
+  { id: 'PARTIAL_FAILURE', label: 'Partial Failure' },
   { id: 'FAILED', label: 'Failed' },
 ];
 
@@ -75,6 +76,8 @@ export function BroadcastPage() {
     completed: 0,
     cancelled: 0,
     failed: 0,
+    partial_failure: 0,
+    live_enabled: false,
     total_sent: 0,
     total_failed: 0,
     delivery_rate_percent: 100.0,
@@ -85,6 +88,8 @@ export function BroadcastPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
   const [cancelModalCampaign, setCancelModalCampaign] = useState(null);
+  const [dispatchExistingCampaign, setDispatchExistingCampaign] = useState(null);
+  const [errorModalCampaign, setErrorModalCampaign] = useState(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
@@ -259,6 +264,7 @@ export function BroadcastPage() {
     if (s === 'QUEUED') return 'warning';
     if (s === 'DRAFT') return 'neutral';
     if (s === 'CANCELLED') return 'neutral';
+    if (s === 'PARTIAL_FAILURE') return 'warning';
     if (s === 'FAILED') return 'danger';
     return 'neutral';
   };
@@ -534,15 +540,27 @@ export function BroadcastPage() {
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-slate-700">
-                <p className="font-semibold mb-1 flex items-center gap-1.5">
-                  <ShieldAlert className="w-4 h-4 text-slate-500" />
-                  Dry-Run Mode Guarantee
-                </p>
-                <p className="text-[11px] leading-relaxed">
-                  <code>BROADCAST_LIVE_ENABLED=false</code> guarantees dry-run simulations. Zero unsolicited production Telegram messages are dispatched.
-                </p>
-              </div>
+              {metrics.live_enabled ? (
+                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-rose-900">
+                  <p className="font-semibold mb-1 flex items-center gap-1.5">
+                    <Radio className="w-4 h-4 text-rose-600 animate-pulse" />
+                    Live Telegram Broadcast Active
+                  </p>
+                  <p className="text-[11px] leading-relaxed">
+                    <code>BROADCAST_LIVE_ENABLED=true</code> is currently active. Dispatched announcements are delivered directly to real user Telegram accounts.
+                  </p>
+                </div>
+              ) : (
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 text-slate-700">
+                  <p className="font-semibold mb-1 flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-slate-500" />
+                    Dry-Run Mode Guarantee
+                  </p>
+                  <p className="text-[11px] leading-relaxed">
+                    <code>BROADCAST_LIVE_ENABLED=false</code> guarantees dry-run simulations. Zero unsolicited production Telegram messages are dispatched.
+                  </p>
+                </div>
+              )}
 
               <div className="text-[11px] text-slate-400 pt-2 border-t border-slate-100">
                 All broadcast dispatch operations are permanently recorded with institutional timestamps in the audit trail.
@@ -612,7 +630,8 @@ export function BroadcastPage() {
             <TableBody>
               {campaigns.map((c) => {
                 const canCancel = ['QUEUED', 'SCHEDULED', 'DRAFT'].includes(String(c.status || '').toUpperCase());
-                const canDispatch = ['QUEUED', 'SCHEDULED', 'DRAFT'].includes(String(c.status || '').toUpperCase());
+                const canDispatch = ['QUEUED', 'SCHEDULED', 'DRAFT', 'FAILED', 'PARTIAL_FAILURE'].includes(String(c.status || '').toUpperCase());
+                const isRetry = ['FAILED', 'PARTIAL_FAILURE'].includes(String(c.status || '').toUpperCase());
                 return (
                   <TableRow key={c.id} className="hover:bg-slate-50/50">
                     <TableCell className="font-mono text-xs font-semibold text-slate-900">
@@ -632,7 +651,14 @@ export function BroadcastPage() {
                     <TableCell className="text-xs text-slate-700 font-mono">
                       <strong>{c.sent_count || 0}</strong> / {c.total_targets || 0}
                       {c.failed_count > 0 && (
-                        <span className="text-rose-600 ml-1.5">({c.failed_count} failed)</span>
+                        <button
+                          type="button"
+                          onClick={() => setErrorModalCampaign(c)}
+                          className="text-rose-600 ml-1.5 hover:underline font-semibold"
+                          title="Click to view failure details"
+                        >
+                          ({c.failed_count} failed)
+                        </button>
                       )}
                     </TableCell>
                     <TableCell className="text-xs text-slate-500 whitespace-nowrap">
@@ -651,11 +677,11 @@ export function BroadcastPage() {
                           {canDispatch && (
                             <Button
                               size="xs"
-                              variant="ghost"
-                              onClick={() => handleDispatchExisting(c.id)}
+                              variant={isRetry ? "outline" : "ghost"}
+                              onClick={() => setDispatchExistingCampaign(c)}
                               disabled={isSubmitting}
                             >
-                              Dispatch
+                              {isRetry ? "Retry" : "Dispatch"}
                             </Button>
                           )}
                           {canCancel && (
@@ -688,14 +714,25 @@ export function BroadcastPage() {
         maxWidth="max-w-md"
       >
         <div className="space-y-4">
-          <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
-            <div>
-              You are about to {isScheduled ? 'schedule' : 'dispatch'} this announcement to approximately{' '}
-              <strong>{audience ? audience.total_eligible.toLocaleString() : 'all eligible'} users</strong>.
-              This operation executes within institutional dry-run mode (live delivery safely disabled).
+          {metrics.live_enabled ? (
+            <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-600 mt-0.5 flex-shrink-0" />
+              <div>
+                <strong>🚨 LIVE TELEGRAM BROADCAST:</strong> You are about to {isScheduled ? 'schedule' : 'dispatch'} this announcement to approximately{' '}
+                <strong>{audience ? audience.total_eligible.toLocaleString() : 'all eligible'} users</strong>.
+                Real Telegram messages will be delivered directly to users' Telegram accounts!
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+              <div>
+                You are about to {isScheduled ? 'schedule' : 'dispatch'} this announcement to approximately{' '}
+                <strong>{audience ? audience.total_eligible.toLocaleString() : 'all eligible'} users</strong>.
+                This operation executes within institutional dry-run mode (live delivery safely disabled).
+              </div>
+            </div>
+          )}
 
           <div className="bg-slate-50 p-3 rounded border border-slate-200 text-xs text-slate-700 space-y-1">
             <div><strong>Target:</strong> {target.toUpperCase()}</div>
@@ -753,6 +790,106 @@ export function BroadcastPage() {
                 isLoading={isCancelling}
               >
                 Confirm Cancellation
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Confirmation Modal: Dispatch Existing / Retry */}
+      {dispatchExistingCampaign && (
+        <Modal
+          isOpen={true}
+          onClose={() => setDispatchExistingCampaign(null)}
+          title={
+            ['FAILED', 'PARTIAL_FAILURE'].includes(String(dispatchExistingCampaign.status || '').toUpperCase())
+              ? "Confirm Campaign Retry"
+              : "Confirm Campaign Dispatch"
+          }
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-4">
+            {metrics.live_enabled ? (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 mt-0.5 flex-shrink-0" />
+                <div>
+                  <strong>🚨 LIVE TELEGRAM BROADCAST:</strong> You are about to dispatch campaign{' '}
+                  <strong className="font-mono">{dispatchExistingCampaign.id}</strong>.
+                  Real Telegram messages will be delivered directly to users' Telegram accounts!
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+                <div>
+                  You are about to dispatch campaign <strong className="font-mono">{dispatchExistingCampaign.id}</strong>.
+                  This operation executes within institutional dry-run mode (live delivery safely disabled).
+                </div>
+              </div>
+            )}
+
+            <div className="bg-slate-50 p-3 rounded border border-slate-200 text-xs text-slate-700 space-y-1">
+              <div><strong>Campaign ID:</strong> <span className="font-mono">{dispatchExistingCampaign.id}</span></div>
+              <div><strong>Target Audience:</strong> {String(dispatchExistingCampaign.target_audience || 'ALL').toUpperCase()}</div>
+              <div><strong>Current Status:</strong> {dispatchExistingCampaign.status}</div>
+              <div><strong>Delivered / Total:</strong> {dispatchExistingCampaign.sent_count || 0} / {dispatchExistingCampaign.total_targets || 0}</div>
+              <div className="truncate"><strong>Preview:</strong> {dispatchExistingCampaign.message?.slice(0, 80)}...</div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setDispatchExistingCampaign(null)}
+                disabled={isSubmitting}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant={['FAILED', 'PARTIAL_FAILURE'].includes(String(dispatchExistingCampaign.status || '').toUpperCase()) ? "warning" : "primary"}
+                onClick={async () => {
+                  const cid = dispatchExistingCampaign.id;
+                  setDispatchExistingCampaign(null);
+                  await handleDispatchExisting(cid);
+                }}
+                isLoading={isSubmitting}
+              >
+                {['FAILED', 'PARTIAL_FAILURE'].includes(String(dispatchExistingCampaign.status || '').toUpperCase())
+                  ? "Confirm & Retry"
+                  : "Confirm & Dispatch"}
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Error Details Modal */}
+      {errorModalCampaign && (
+        <Modal
+          isOpen={true}
+          onClose={() => setErrorModalCampaign(null)}
+          title={`Delivery Errors — Campaign ${errorModalCampaign.id}`}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3">
+            <p className="text-xs text-slate-600">
+              Recorded failure details ({errorModalCampaign.failed_count || 0} failed out of {errorModalCampaign.total_targets || 0}):
+            </p>
+            {errorModalCampaign.errors && errorModalCampaign.errors.length > 0 ? (
+              <div className="max-h-60 overflow-y-auto space-y-1.5 border border-slate-200 rounded p-2 bg-slate-50 font-mono text-[11px]">
+                {errorModalCampaign.errors.map((err, idx) => (
+                  <div key={idx} className="flex items-center justify-between py-1 border-b border-slate-200/60 last:border-b-0">
+                    <span className="text-slate-800">User ID: {err.user_id}</span>
+                    <Badge variant="danger">{err.error}</Badge>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-xs text-slate-500 italic">No detailed error logs recorded for this campaign.</div>
+            )}
+            <div className="flex justify-end pt-2 border-t border-slate-100">
+              <Button size="sm" variant="ghost" onClick={() => setErrorModalCampaign(null)}>
+                Close
               </Button>
             </div>
           </div>

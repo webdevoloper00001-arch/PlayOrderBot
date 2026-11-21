@@ -253,6 +253,8 @@ _bg_loop: Optional[asyncio.AbstractEventLoop] = None
 _bg_thread: Optional[threading.Thread] = None
 _firestore_repo: Optional[Any] = None
 _bot_app: Optional[Any] = None
+_scheduler_stop_event = threading.Event()
+_scheduler_thread: Optional[threading.Thread] = None
 
 HEALTH_JSON = json.dumps({"status": "ok", "service": "PlayOrderBot"}).encode("utf-8")
 
@@ -356,9 +358,47 @@ def reset_webhook_runtime() -> None:
         _bg_thread = None
 
 
+def _run_scheduled_broadcast_worker(interval_seconds: float = 30.0) -> None:
+    """Daemon thread worker that checks and dispatches past-due scheduled broadcasts."""
+    logger.info("Started PlayOrderBot scheduled broadcast worker (interval=%ss).", interval_seconds)
+    while not _scheduler_stop_event.is_set():
+        try:
+            repo = get_webhook_repository()
+            if repo is not None:
+                from app.services.broadcast_service import BroadcastService
+                bc_svc = BroadcastService(firestore_repo=repo)
+                dispatched = bc_svc.process_scheduled_campaigns(actor_id="SYSTEM_SCHEDULER")
+                if dispatched:
+                    logger.info("Scheduled broadcast worker dispatched %d campaign(s).", len(dispatched))
+        except Exception as exc:
+            logger.warning("Scheduled broadcast worker check error: %s", exc)
+        _scheduler_stop_event.wait(timeout=interval_seconds)
+
+
+def _start_broadcast_scheduler() -> None:
+    global _scheduler_thread, _scheduler_stop_event
+    if os.getenv("DISABLE_BROADCAST_SCHEDULER", "").lower() in ("true", "1"):
+        return
+    if _scheduler_thread is not None and _scheduler_thread.is_alive():
+        return
+    _scheduler_stop_event.clear()
+    _scheduler_thread = threading.Thread(
+        target=_run_scheduled_broadcast_worker,
+        name="playorderbot-broadcast-scheduler",
+        daemon=True,
+    )
+    _scheduler_thread.start()
+
+
+def _stop_broadcast_scheduler() -> None:
+    global _scheduler_stop_event
+    _scheduler_stop_event.set()
+
+
 def _shutdown_webhook_runtime() -> None:
     """Gracefully shuts down initialized Application instance and resets background loop."""
     global _bot_app
+    _stop_broadcast_scheduler()
     with _state_lock:
         app = _bot_app
         if app is not None and getattr(app, "_initialized", False) and hasattr(app, "shutdown"):
@@ -832,6 +872,7 @@ def run_webhook_server(host: str = "0.0.0.0", port: int = 8080) -> None:
             signal.signal(signal.SIGTERM, _handle_stop_signal)
 
     logger.info("PlayOrderBot HTTP webhook server listening on %s:%s", host, port)
+    _start_broadcast_scheduler()
     try:
         server.serve_forever()
     finally:
