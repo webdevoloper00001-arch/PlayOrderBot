@@ -49,7 +49,7 @@ const STATUS_FILTERS = [
   { id: 'FAILED', label: 'Failed' },
 ];
 
-export function BroadcastPage() {
+export function BroadcastPage({ adminUser: propAdminUser }) {
   const [target, setTarget] = useState('all');
   const [message, setMessage] = useState('');
   const [parseMode, setParseMode] = useState('HTML');
@@ -93,12 +93,18 @@ export function BroadcastPage() {
   const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
+  const [serverCanDispatch, setServerCanDispatch] = useState(false);
 
   // RBAC
-  const currentUser = useMemo(() => getCachedUser(), []);
   const isSuperAdmin = useMemo(() => {
-    return (currentUser?.role || '').toLowerCase() === 'super_admin';
-  }, [currentUser]);
+    if (serverCanDispatch === true) return true;
+    const user = propAdminUser || getCachedUser();
+    if (!user) return false;
+    if (user.is_super_admin === true) return true;
+    const r = String(user.role || '').toLowerCase().replace(/[\s-]/g, '_');
+    const rd = String(user.role_display || '').toLowerCase().replace(/[\s-]/g, '_');
+    return ['super_admin', 'superadmin', 'owner'].includes(r) || ['super_admin', 'superadmin', 'owner'].includes(rd);
+  }, [propAdminUser, serverCanDispatch]);
 
   const fetchAudience = useCallback(async () => {
     setIsLoadingAudience(true);
@@ -127,6 +133,9 @@ export function BroadcastPage() {
         setTotalCampaigns(typeof res.total === 'number' ? res.total : (res.campaigns || []).length);
         if (res.metrics) {
           setMetrics(res.metrics);
+        }
+        if (res.can_dispatch !== undefined) {
+          setServerCanDispatch(Boolean(res.can_dispatch));
         }
       }
     } catch (err) {

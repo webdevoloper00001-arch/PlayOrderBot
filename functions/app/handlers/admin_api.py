@@ -2031,12 +2031,22 @@ def handle_admin_api_request(
         rem_abs = max(0, int((session.created_at + mgr._absolute_lifetime) - now))
 
         u_data = dict(session.user_data or {})
-        if not u_data.get("role_display"):
-            u_data["role_display"] = resolve_admin_role_display(
-                session.user_id, repo=firestore_repo, admin_ids=admin_ids, user_data=u_data
-            )
-            u_data.setdefault("role", u_data["role_display"])
-            session.user_data = u_data
+        user_is_super = is_super_admin(session.user_id, user_data=u_data, admin_ids=admin_ids)
+        role_display = resolve_admin_role_display(
+            session.user_id, repo=firestore_repo, admin_ids=admin_ids, user_data=u_data
+        )
+        u_data["role_display"] = role_display
+        u_data["is_super_admin"] = user_is_super
+        raw_role = str(u_data.get("role") or "").strip().lower().replace(" ", "_").replace("-", "_")
+        if raw_role in ("super_admin", "superadmin", "owner") or (user_is_super and raw_role in ("", "admin", "super_admin")):
+            u_data["role"] = "super_admin"
+        elif raw_role in ("support_agent", "support", "operator"):
+            u_data["role"] = "support_agent"
+        elif raw_role in ("auditor", "compliance"):
+            u_data["role"] = "auditor"
+        else:
+            u_data["role"] = "super_admin" if user_is_super else "support_agent"
+        session.user_data = u_data
 
         resp_headers = dict(base_headers)
         resp_headers["Set-Cookie"] = make_session_cookie(raw_token, max_age=int(mgr._idle_timeout), secure=is_secure)
@@ -2181,14 +2191,17 @@ def handle_admin_api_request(
         # Password verified! Reset rate limiter
         pwd_mgr.rate_limiter.record_success(rate_key)
 
+        user_is_super = is_super_admin(resolved_admin_id, admin_ids=admin_ids)
         user_role = resolve_admin_role_display(resolved_admin_id, repo=firestore_repo, admin_ids=admin_ids)
+        canonical_role = "super_admin" if user_is_super else "support_agent"
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
-            "role": user_role,
+            "role": canonical_role,
             "role_display": user_role,
+            "is_super_admin": user_is_super,
             "auth_source": "login",
         }
 
@@ -2304,14 +2317,17 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
+        user_is_super = is_super_admin(resolved_admin_id, admin_ids=admin_ids)
         user_role = resolve_admin_role_display(resolved_admin_id, repo=firestore_repo, admin_ids=admin_ids)
+        canonical_role = "super_admin" if user_is_super else "support_agent"
         user_data = {
             "id": resolved_admin_id,
             "first_name": "Admin",
             "username": str(identifier or "Admin"),
             "is_admin": True,
-            "role": user_role,
+            "role": canonical_role,
             "role_display": user_role,
+            "is_super_admin": user_is_super,
             "auth_source": "setup",
         }
         raw_token, session = mgr.create_session(
@@ -2719,13 +2735,17 @@ def handle_admin_api_request(
 
         # Step 7: Atomically revoke prior session and create new session
         tma_user_data = dict(verified.user or {})
-        tma_user_data["role"] = resolve_admin_role_display(
+        user_is_super = is_super_admin(verified.user_id, admin_ids=admin_ids, user_data=tma_user_data)
+        user_role_display = resolve_admin_role_display(
             verified.user_id,
             repo=firestore_repo,
             admin_ids=admin_ids,
             user_data=tma_user_data,
         )
-        tma_user_data["role_display"] = tma_user_data["role"]
+        canonical_role = "super_admin" if user_is_super else "support_agent"
+        tma_user_data["role"] = canonical_role
+        tma_user_data["role_display"] = user_role_display
+        tma_user_data["is_super_admin"] = user_is_super
         raw_token, session = mgr.create_session(
             user_id=verified.user_id,
             user_data=tma_user_data,

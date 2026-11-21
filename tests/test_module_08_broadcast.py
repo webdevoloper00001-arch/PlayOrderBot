@@ -608,6 +608,33 @@ class TestModule08BroadcastSystem(unittest.TestCase):
         dispatched = new_service.process_scheduled_campaigns(actor_id="RESTART_CHECK")
         self.assertEqual(len(dispatched), 0)
 
+    # 35. Session role normalization & super admin resolution
+    def test_35_session_role_normalization_and_super_admin_resolution(self) -> None:
+        """Session endpoint returns canonical snake_case role, role_display, and is_super_admin boolean."""
+        token, _ = self.session_manager.create_session(
+            user_id=self.super_admin_id,
+            user_data={"id": self.super_admin_id, "username": "superadmin", "role": "Super Admin"},
+            password_verified=True,
+        )
+        status, _, body = self._call_api("GET", "/api/admin/auth/session", token=token)
+        self.assertEqual(status, 200)
+        self.assertTrue(body.get("ok"))
+        user = body.get("user") or {}
+        self.assertEqual(user.get("role"), "super_admin")
+        self.assertEqual(user.get("role_display"), "Super Admin")
+        self.assertTrue(user.get("is_super_admin"))
+
+    # 36. Campaigns list endpoint returns authoritative can_dispatch capability
+    def test_36_campaigns_list_returns_can_dispatch_flag(self) -> None:
+        """GET /api/admin/broadcast/campaigns returns can_dispatch=True for Super Admin, False for Support."""
+        status_super, _, body_super = self._call_api("GET", "/api/admin/broadcast/campaigns", token=self.super_token)
+        self.assertEqual(status_super, 200)
+        self.assertIs(body_super.get("can_dispatch"), True)
+
+        status_support, _, body_support = self._call_api("GET", "/api/admin/broadcast/campaigns", token=self.support_token)
+        self.assertEqual(status_support, 200)
+        self.assertIs(body_support.get("can_dispatch"), False)
+
 
 if __name__ == "__main__":
     unittest.main()
