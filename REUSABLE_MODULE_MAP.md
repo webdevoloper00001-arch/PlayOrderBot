@@ -11,7 +11,7 @@
 
 ## Modularity Strategy
 
-To achieve true reusability across future bots and applications, each of the **12 core modules** is analyzed across 6 architectural dimensions:
+To achieve true reusability across future bots and applications, each of the **11 core modules** (with Admin Roles & RBAC removed from project scope, and Audit Trail established as Module 11) is analyzed across 6 architectural dimensions:
 1. **Core Reusable Functionality:** Domain-agnostic business logic.
 2. **PlayOrderBot-Specific Dependencies:** Code coupled to Telegram, Google Play, or Bangladesh rails.
 3. **Required Configuration Variables:** Settings injected from Layer 0 / Layer 2.
@@ -23,9 +23,9 @@ To achieve true reusability across future bots and applications, each of the **1
 flowchart TD
     subgraph FoundationEngines["Layer 2: Generic Reusable Engines (100% Portable)"]
         M1_LEDGER["Module 6: Financial Ledger"]
-        M2_AUDIT["Module 12: Audit Trail"]
+        M2_AUDIT["Module 11: Audit Trail"]
         M3_AUTH["Module 4: Admin Auth & Sessions"]
-        M4_RBAC["Module 11: Roles & RBAC"]
+        M4_RBAC["Built-in RBAC (Core Security Engine)"]
         M5_SETTINGS["Module 10: App Settings Engine"]
     end
 
@@ -139,7 +139,11 @@ flowchart TD
 
 ---
 
-### 5. Roles & Permissions (RBAC Engine)
+### 5. Roles & Permissions (Built-in Security Engine)
+
+> [!IMPORTANT]
+> **REMOVED FROM PROJECT SCOPE:** A separate standalone Admin Roles & RBAC UI/management module (formerly planned as Module 11) has been permanently removed from the project development roadmap per explicit user decision. The existing built-in authentication, Super Admin/Admin permission enforcement, security decorators, and role verification remain 100% intact as fundamental Layer 2 infrastructure. The Admin Panel roadmap consists of exactly 11 modules, with Audit Trail as Module 11.
+
 - **Primary Source Code:** [app/handlers/admin_api.py:250-300](file:///C:/Users/UseR/PlayOrderBot/app/handlers/admin_api.py#L250-L300) (`is_super_admin`, `is_authorized_admin`).
 - **Core Reusable Functionality:**
   - Strict hierarchical permission enforcement: `SUPER_ADMIN` > `OPERATOR` > `AUDITOR` > `SUPPORT`.

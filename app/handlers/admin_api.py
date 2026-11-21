@@ -41,8 +41,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -2142,6 +2144,17 @@ def handle_admin_api_request(
 
         if not pwd_mgr.verify_password(password):
             lockout_sec = pwd_mgr.rate_limiter.record_failure(rate_key, now_ts=now_ts)
+            try:
+                if audit_service and hasattr(audit_service, "log_action"):
+                    audit_service.log_action(
+                        admin_id=resolved_admin_id,
+                        action="ADMIN_LOGIN_FAILED",
+                        category="AUTHENTICATION",
+                        status="DENIED" if lockout_sec > 0 else "FAILED",
+                        details={"admin_id": resolved_admin_id, "source": "login", "reason": "incorrect_password", "lockout_sec": lockout_sec},
+                    )
+            except Exception:
+                pass
             if lockout_sec > 0:
                 return (
                     429,
@@ -5857,9 +5870,22 @@ def handle_admin_api_request(
                 }).encode("utf-8"),
             )
 
-        # GET /api/admin/audit-logs — Paginated audit logs list
-        if len(parts) == 3:
+        # Check if export requested: GET /api/admin/audit-logs/export or ?format=csv / ?export=csv
+        is_export = (len(parts) == 4 and parts[3] == "export") or (
+            len(parts) == 3 and (
+                str(query_params.get("format", [None])[0] or "").strip().lower() == "csv" or
+                str(query_params.get("export", [None])[0] or "").strip().lower() == "csv"
+            )
+        )
+
+        # GET /api/admin/audit-logs or GET /api/admin/audit-logs/export
+        if is_export or len(parts) == 3:
             # 1. Parameter Validation
+            # Filter: event_id / id
+            event_id = query_params.get("event_id", [query_params.get("id", [None])[0]])[0]
+            if event_id:
+                event_id = str(event_id).strip()
+
             # Pagination: page
             raw_page = query_params.get("page", [None])[0]
             if raw_page is not None and str(raw_page).strip() != "":
@@ -5882,7 +5908,8 @@ def handle_admin_api_request(
 
             # Pagination: page_size / limit
             raw_ps = query_params.get("page_size", [query_params.get("limit", [None])[0]])[0]
-            max_limit = getattr(getattr(repo, "config", None), "pagination_max_limit", 100) or 100
+            max_limit = 1000 if is_export else (getattr(getattr(repo, "config", None), "pagination_max_limit", 100) or 100)
+            default_limit = 500 if is_export else 20
             if raw_ps is not None and str(raw_ps).strip() != "":
                 try:
                     parsed_ps = int(raw_ps)
@@ -5900,7 +5927,7 @@ def handle_admin_api_request(
                         "message": f"Parameter 'page_size' must be an integer, got '{raw_ps}'.",
                     }).encode("utf-8"))
             else:
-                page_size = min(20, max_limit)
+                page_size = min(default_limit, max_limit)
 
             # Pagination: offset
             raw_offset = query_params.get("offset", [None])[0]
@@ -5920,7 +5947,7 @@ def handle_admin_api_request(
                         "message": f"Parameter 'offset' must be an integer, got '{raw_offset}'.",
                     }).encode("utf-8"))
             else:
-                offset = (page - 1) * page_size
+                offset = 0 if is_export else ((page - 1) * page_size)
 
             # Filter: actor_telegram_id
             raw_tid = query_params.get("actor_telegram_id", [None])[0]
@@ -5987,19 +6014,24 @@ def handle_admin_api_request(
 
             # 2. Query Execution via AuditService / AuditDAO
             try:
-                logs_list, total = aud_svc.list_logs_paginated(
-                    actor_id=actor_id,
-                    actor_telegram_id=target_tid,
-                    action=action,
-                    category=category,
-                    status=log_status,
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    start_date=norm_start,
-                    end_date=norm_end,
-                    limit=page_size,
-                    offset=offset,
-                )
+                if event_id:
+                    single_log = aud_svc.get_log_by_id(event_id)
+                    logs_list = [single_log] if single_log else []
+                    total = len(logs_list)
+                else:
+                    logs_list, total = aud_svc.list_logs_paginated(
+                        actor_id=actor_id,
+                        actor_telegram_id=target_tid,
+                        action=action,
+                        category=category,
+                        status=log_status,
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        start_date=norm_start,
+                        end_date=norm_end,
+                        limit=page_size,
+                        offset=offset,
+                    )
             except Exception as exc:
                 logger.exception("Failed to query audit logs: %s", exc)
                 return (500, base_headers, json.dumps({
@@ -6010,6 +6042,76 @@ def handle_admin_api_request(
 
             # 3. Automated PII Sanitization
             sanitized_logs = [_sanitize_audit_log_record(l) for l in logs_list]
+
+            # 4. Handle CSV Export
+            if is_export:
+                csv_buffer = io.StringIO()
+                csv_writer = csv.writer(csv_buffer)
+                csv_writer.writerow([
+                    "Event ID",
+                    "Timestamp (UTC)",
+                    "Actor ID",
+                    "Actor Telegram ID",
+                    "Actor Role",
+                    "Action",
+                    "Category",
+                    "Entity Type",
+                    "Entity ID",
+                    "Status",
+                    "IP Address",
+                    "User Agent",
+                    "Details",
+                ])
+                for entry in sanitized_logs:
+                    dt_payload = entry.get("raw_details") or entry.get("details") or {}
+                    if isinstance(dt_payload, (dict, list)):
+                        dt_text = json.dumps(dt_payload)
+                    else:
+                        dt_text = str(dt_payload)
+                    csv_writer.writerow([
+                        entry.get("id", ""),
+                        entry.get("created_at", ""),
+                        entry.get("actor_id", ""),
+                        entry.get("actor_telegram_id", "") if entry.get("actor_telegram_id") is not None else "",
+                        entry.get("actor_role", ""),
+                        entry.get("action", ""),
+                        entry.get("category", ""),
+                        entry.get("entity_type", ""),
+                        entry.get("entity_id", "") if entry.get("entity_id") is not None else "",
+                        entry.get("status", ""),
+                        entry.get("ip_address", ""),
+                        entry.get("user_agent", ""),
+                        dt_text,
+                    ])
+
+                csv_bytes = csv_buffer.getvalue().encode("utf-8")
+                now_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                export_headers = dict(base_headers)
+                export_headers["Content-Type"] = "text/csv; charset=utf-8"
+                export_headers["Content-Disposition"] = f'attachment; filename="audit_trail_{now_tag}.csv"'
+                export_headers["Content-Length"] = str(len(csv_bytes))
+
+                # Log the export action itself
+                try:
+                    if aud_svc and hasattr(aud_svc, "log"):
+                        aud_svc.log(
+                            actor_telegram_id=auth_user_id,
+                            actor_id=f"telegram:{auth_user_id}",
+                            action="AUDIT_LOGS_EXPORTED",
+                            category="SECURITY",
+                            entity_type="audit_logs",
+                            details={
+                                "exported_count": len(sanitized_logs),
+                                "category_filter": category,
+                                "status_filter": log_status,
+                                "action_filter": action,
+                            },
+                        )
+                except Exception:
+                    pass
+
+                return (200, export_headers, csv_bytes)
+
             total_pages = ((total + page_size - 1) // page_size) if total > 0 else 1
 
             return (
@@ -6032,7 +6134,7 @@ def handle_admin_api_request(
             )
 
         # GET /api/admin/audit-logs/{log_id} — Single log details
-        if len(parts) == 4:
+        if len(parts) == 4 and parts[3] != "export":
             log_id = parts[3]
             try:
                 log_entry = aud_svc.get_log_by_id(log_id)

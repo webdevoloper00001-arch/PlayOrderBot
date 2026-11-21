@@ -18,7 +18,6 @@ import { RefundsPage } from './pages/RefundsPage';
 import { BroadcastPage } from './pages/BroadcastPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { RolesPage } from './pages/RolesPage';
 import { AuditTrailPage } from './pages/AuditTrailPage';
 
 export function App() {
@@ -109,8 +108,6 @@ export function App() {
         return <ReportsPage />;
       case 'settings':
         return <SettingsPage />;
-      case 'roles':
-        return <RolesPage />;
       case 'audit-trail':
         return <AuditTrailPage />;
       default:

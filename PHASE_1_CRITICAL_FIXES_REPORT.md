@@ -163,7 +163,7 @@ All mirrored files exhibit **100% SHA-256 parity**.
 ## 7. Unresolved Risks & Next Phase Dependencies
 
 1. **Historical Orders Missing BDT Reward Amounts:** For legacy orders in Firestore where neither `reward_amount_bdt` nor `reward_amount_minor` was recorded upon creation, the fallback evaluates to `0.00 BDT`. In Phase 2 or a data backfill script, historical orders can be backfilled based on the historical reward formula if required.
-2. **Remaining 7 Mock Modules:** Modules 5 (Payment Methods), 6 (Financial Ledger), 7 (Refunds & Disputes), 8 (Broadcast), 9 (Reports & Analytics), 11 (Admin Roles & RBAC), and 12 (Audit Trail) still render placeholder tables and require live Firestore service integration in Phases 2–4.
+2. **Remaining 6 Mock Modules:** Modules 5 (Payment Methods), 6 (Financial Ledger), 7 (Refunds & Disputes), 8 (Broadcast), 9 (Reports & Analytics), and 11 (Audit Trail, formerly Module 12) still render placeholder tables and require live Firestore service integration in Phases 2–4. *(Note: Module 11 Admin Roles & RBAC was permanently REMOVED FROM PROJECT SCOPE per user decision; Audit Trail is renumbered as Module 11).*
 
 ---
 

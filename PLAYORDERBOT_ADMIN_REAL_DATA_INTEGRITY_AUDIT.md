@@ -28,7 +28,7 @@ $$\text{Production Firestore} \longrightarrow \text{Backend Service / Repo} \lon
 
 ---
 
-## 1. Master Data Integrity Classification Matrix (All 12 Modules)
+## 1. Master Data Integrity Classification Matrix (All 11 Active Modules)
 
 | # | Module Name | UI Component / Metric | Data Source | Classification | Primary Integrity Issue / Evidence |
 |---|---|---|---|:---:|---|
@@ -66,8 +66,8 @@ $$\text{Production Firestore} \longrightarrow \text{Backend Service / Repo} \lon
 | 10| **Bot Settings** | Min Withdrawal `৳100` | Hardcoded in JSX | **`INCORRECT DATA`** | Fictional default; backend default is `৳300` (`min_payout_bdt_paisa: 30000`). |
 | 10| **Bot Settings** | Maintenance Mode Checkbox | Local React state | **`MOCK / HARDCODED DATA`** | Disconnected from Firestore `settings` collection. Save button dead. |
 | 10| **Bot Settings** | Change Admin Password | `/auth/password/change` | **`VERIFIED REAL DATA`** | Real backend verification, hash rotation, session revocation. |
-| 11| **Roles & RBAC** | Admin Table (`Zubair`, `Operator A`) | Hardcoded in JSX | **`MOCK / HARDCODED DATA`** | Fictional admin ID `987654321`. Zero API calls. |
-| 12| **Audit Trail** | Event Logs (`LOG-771..769`) | Hardcoded in JSX | **`MOCK / HARDCODED DATA`** | Fictional IPs & actors (`Security Guard`, `System Worker`). Zero API calls. |
+| 11| **Audit Trail** (formerly Mod 12) | Event Logs (`LOG-771..769`) | Hardcoded in JSX | **`MOCK / HARDCODED DATA`** | Fictional IPs & actors (`Security Guard`, `System Worker`). Zero API calls. |
+| - | ~~**Roles & RBAC**~~ | Admin Table (`Zubair`, `Operator A`) | Hardcoded in JSX | **`REMOVED FROM PROJECT SCOPE`** | Permanently removed from development scope per user decision. Built-in auth/RBAC preserved. |
 
 ---
 
@@ -381,24 +381,14 @@ $$\text{Production Firestore} \longrightarrow \text{Backend Service / Repo} \lon
 
 ---
 
-### Module 11: Admin Roles & RBAC (`RolesPage.jsx`)
+### Module 11 [REMOVED FROM PROJECT SCOPE]: Admin Roles & RBAC (`RolesPage.jsx`)
 
-#### Data Point 11.1: Administrators Table
-- **Frontend Code:** [RolesPage.jsx](file:///C:/Users/UseR/PlayOrderBot/web/src/pages/RolesPage.jsx#L9-L12)
-  ```javascript
-  const admins = [
-    { id: 1815918735, name: 'Zubair (Owner)', role: 'Super Admin', permissions: 'Full System Access', status: 'active' },
-    { id: 987654321, name: 'Support Operator A', role: 'Support Agent', permissions: 'Orders & Disputes Only', status: 'active' },
-  ];
-  ```
-- **API Call:** None.
-- **Backend Route:** `/api/admin/roles` returns `501 Not Implemented`.
-- **Classification:** **`MOCK / HARDCODED DATA`**
-- **Root Cause Evidence:** `Support Operator A` with ID `987654321` is completely fabricated sample data. The "Add Admin" and "Edit Role" buttons do nothing.
+> [!IMPORTANT]
+> **REMOVED FROM PROJECT SCOPE:** The planned Admin Roles & RBAC module has been permanently removed from the PlayOrderBot Admin Panel development scope per explicit user decision. Existing built-in administrator authentication, session token management, Super Admin / Admin role enforcement, and security decorators remain fully intact.
 
 ---
 
-### Module 12: Audit Trail (`AuditTrailPage.jsx`)
+### Module 11: Audit Trail (formerly Module 12) (`AuditTrailPage.jsx`)
 
 #### Data Point 12.1: Audit Event Logs
 - **Frontend Code:** [AuditTrailPage.jsx](file:///C:/Users/UseR/PlayOrderBot/web/src/pages/AuditTrailPage.jsx#L8-L12)

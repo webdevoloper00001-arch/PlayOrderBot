@@ -318,7 +318,7 @@ class MasterAppConfig:
 ## 5. Phase-by-Phase Execution Roadmap
 
 ### Phase 2: Live Financial Ledger & Audit Trail Integration (Next Step)
-- **Objective:** Connect Module 6 (Financial Ledger) and Module 12 (Audit Trail) to real Firestore collections, completely replacing the static mock arrays identified in the audit.
+- **Objective:** Connect Module 6 (Financial Ledger) and Module 11 (Audit Trail, formerly Module 12) to real Firestore collections, completely replacing the static mock arrays identified in the audit. *(Note: Standalone Admin Roles & RBAC was permanently removed from project scope per user decision; Audit Trail is renumbered as Module 11).*
 - **Variable-Driven Architecture Actions:**
   1. Wrap `LedgerService` and `AuditService` with generic query methods (`list_ledger_entries_paginated`, `list_audit_logs_paginated`).
   2. Implement backend endpoints `GET /api/admin/ledger` and `GET /api/admin/audit-logs` using configurable pagination limits from `config.server`.

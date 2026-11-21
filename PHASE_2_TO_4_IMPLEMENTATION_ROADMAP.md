@@ -90,7 +90,7 @@ flowchart TD
 ---
 
 ### Phase 2: Live Financial Ledger & Audit Trail Integration
-*Replaces mock arrays in Module 6 (Ledger) and Module 12 (Audit Trail).*
+*Replaces mock arrays in Module 6 (Ledger) and Module 11 (Audit Trail, formerly Module 12; Admin Roles & RBAC removed from scope).*
 
 #### 1. Phase Objectives
 - Eliminate static mock arrays (`TX-4901..4899` in `LedgerPage.jsx` and `LOG-771..769` in `AuditTrailPage.jsx`).
@@ -202,7 +202,7 @@ flowchart TD
    - Wire real-time delivery progress bar in `BroadcastPage.jsx`.
 
 #### 4. Verification Gate
-- Zero mock data remains across all 12 modules.
+- Zero mock data remains across all 11 modules (Admin Roles & RBAC module removed from roadmap; Audit Trail renumbered to Module 11).
 - End-to-end regression tests verify the entire Admin Control Center.
 - Production build passes clean compilation.
 
